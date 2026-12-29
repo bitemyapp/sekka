@@ -8,7 +8,7 @@
 //! downloaded and pictures shrunk on other threads, and their results
 //! come back as messages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,10 +19,11 @@ use aizome_kit::WindowState;
 use aizome_kit::prelude::*;
 use tasuke_models::{
     ApiKey, Bytes, Catalog, CloudModelInfo, CloudModelRef, CloudProvider, Hardware, McpServerConfig, Measured, ModelId,
-    Preferences, Speeds, ToolsConfig, parse_csv_list,
+    PermissionMode, Preferences, Speeds, ToolsConfig, parse_csv_list,
 };
 
 use crate::agent::{Decision, Event, Level};
+use crate::attachments::{self, Attachment, PasteOutcome, PreparedClip};
 use crate::fixture;
 use crate::models::{self, Install, Installs, Progress};
 use crate::script::Player;
@@ -30,6 +31,11 @@ use crate::thumb::{self, Thumb};
 use crate::time::Clock;
 use crate::transcript::{Millis, Transcript};
 use crate::widgets::follow::Reading;
+
+mod picker;
+pub use picker::{
+    ComposerPanel, ModelChoice, ModelPicker, PickerAction, PickerProvider, split_effort_suffix, strip_effort_label,
+};
 
 pub const APP_ID: &str = "org.aizome.Tasuke";
 
@@ -49,6 +55,17 @@ pub fn title_of(text: &str) -> String {
     }
     let cut: String = line.chars().take(MOST - 1).collect();
     format!("{}…", cut.trim_end())
+}
+
+pub(crate) fn suggested_title_or_short(text: &str) -> String {
+    #[cfg(feature = "live")]
+    {
+        tasuke_agent::session::suggested_title(text)
+    }
+    #[cfg(not(feature = "live"))]
+    {
+        title_of(text)
+    }
 }
 
 /// Turn a picked folder basename (like `wow-quest-pilot` or `QuestPilot`) into
@@ -85,7 +102,10 @@ pub struct ConvId(pub u64);
 pub enum Page {
     Conversation(ConvId),
     Projects,
+    Machines,
     Models,
+    /// Token usage history, API-equivalent cost estimates, and provider rate limits.
+    Usage,
     /// Every measured model side by side, with the cloud ones for reference.
     Compare,
     Memory,
@@ -99,6 +119,198 @@ pub enum Page {
     Voice,
     /// Generic & cloud provider-specific tool exposure + command auto-approval defaults.
     Tools,
+    /// GitHub issues pane with master-detail reader and Back return to conversation.
+    Issues,
+    /// Full-pane Git Activity overview across projects (PRs, commits, changes, branches).
+    GitActivity,
+}
+
+/// Metadata binding a window conversation to a peer `tasuke-daemon` across the
+/// tailnet instead of local disk/in-process execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConv {
+    pub machine: String,
+    pub address: String,
+    pub session_id: Option<String>,
+    pub model_label: Option<String>,
+    /// True while the initial `start_turn` RPC is in flight before peer session assignment.
+    pub starting: bool,
+    /// True while fetching the full remote transcript from the peer daemon.
+    pub loading: bool,
+    /// True when the peer event subscription dropped.
+    pub disconnected: bool,
+}
+
+/// Summary of one saved or running session on a peer machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSessionItem {
+    pub id: String,
+    pub title: String,
+    pub project: Option<String>,
+    pub created: Millis,
+    pub updated: Millis,
+    pub running: bool,
+}
+
+/// UI-facing discovery and capability view for one peer machine.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachineEntry {
+    pub name: String,
+    pub dns_name: Option<String>,
+    pub address: String,
+    pub online: bool,
+    pub reachable: bool,
+    pub configured: bool,
+    pub hostname: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<CloudProvider>,
+    pub has_model: bool,
+    pub remote_tools: bool,
+    pub hardware: Option<String>,
+    pub projects: Vec<String>,
+    pub active_turns: usize,
+    pub error: Option<String>,
+    pub sessions: Vec<RemoteSessionItem>,
+    pub subscribed: bool,
+    pub shared_models_port: Option<u16>,
+    pub shared_models: Vec<tasuke_models::SharedModelInfo>,
+    pub telemetry: Option<tasuke_models::MachineTelemetry>,
+    /// True when the peer daemon rejected `GetTelemetry` as an unknown op (older build).
+    pub telemetry_unsupported: bool,
+}
+
+impl MachineEntry {
+    pub fn model_display(&self) -> Option<String> {
+        let model = self.model.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        Some(match self.provider {
+            Some(p) => format!("{}/{}", p.as_str(), model),
+            None => model.to_owned(),
+        })
+    }
+
+    pub fn can_host_chat(&self) -> bool {
+        self.reachable && self.has_model
+    }
+}
+
+/// Full fleet probe snapshot returned from a background thread.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MachinesSnapshot {
+    pub machines: Vec<MachineEntry>,
+    pub local_remote_enabled: bool,
+    pub local_port: u16,
+    pub local_share_models: bool,
+    pub local_models_port: u16,
+    pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
+}
+
+/// Incremental live telemetry poll for local + reachable peer machines.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MachinesTelemetryUpdate {
+    pub local: Option<tasuke_models::MachineTelemetry>,
+    /// `(machine_name, telemetry, unsupported_by_peer_daemon)`
+    pub peers: Vec<(String, Option<tasuke_models::MachineTelemetry>, bool)>,
+}
+
+/// Maximum rolling samples kept per machine while viewing `Page::Machines`
+/// (~3 minutes at the 5 s poll interval).
+pub const TELEMETRY_HISTORY_CAP: usize = 36;
+
+/// Rolling percentage history (`0..=100`) drawn as inline sparklines on `Page::Machines`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MachineHistory {
+    pub cpu: std::collections::VecDeque<u8>,
+    pub ram: std::collections::VecDeque<u8>,
+    /// Primary GPU utilization (VRAM % when reported, else busy %).
+    pub gpu: std::collections::VecDeque<u8>,
+}
+
+impl MachineHistory {
+    pub fn push_cpu(&mut self, pct: u8) {
+        push_capped(&mut self.cpu, pct.min(100));
+    }
+
+    pub fn push_ram(&mut self, pct: u8) {
+        push_capped(&mut self.ram, pct.min(100));
+    }
+
+    pub fn push_gpu(&mut self, pct: u8) {
+        push_capped(&mut self.gpu, pct.min(100));
+    }
+
+    pub fn record(&mut self, tel: &tasuke_models::MachineTelemetry) {
+        if let Some(p) = tel.cpu.usage_percent {
+            self.push_cpu(p.clamp(0.0, 100.0).round() as u8);
+        }
+        if let Some(m) = &tel.memory {
+            self.push_ram(m.used_percent().clamp(0.0, 100.0).round() as u8);
+        }
+        if let Some(p) = tel.gpus.first().and_then(|g| g.vram_used_percent().or(g.busy_percent)) {
+            self.push_gpu(p.clamp(0.0, 100.0).round() as u8);
+        }
+    }
+}
+
+fn push_capped(buf: &mut std::collections::VecDeque<u8>, val: u8) {
+    if buf.len() >= TELEMETRY_HISTORY_CAP {
+        buf.pop_front();
+    }
+    buf.push_back(val);
+}
+
+/// Live fleet panel state rendered on [`Page::Machines`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MachinesPanel {
+    pub machines: Vec<MachineEntry>,
+    pub loading: bool,
+    pub telemetry_loading: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub last_checked: Option<Millis>,
+    pub local_name: Option<String>,
+    pub local_remote_enabled: bool,
+    pub local_port: u16,
+    pub local_share_models: bool,
+    pub local_models_port: u16,
+    pub local_telemetry: Option<tasuke_models::MachineTelemetry>,
+    /// Keys (`"__local__"` or lowercased peer name) whose PC-life details are expanded.
+    pub expanded_health: std::collections::HashSet<String>,
+    /// Rolling sparkline history per machine key (`"__local__"` or lowercased peer name).
+    pub history: HashMap<String, MachineHistory>,
+    /// Inline add/edit form for `[remote.machines]` entries on [`Page::Machines`].
+    pub editor_open: bool,
+    pub editor_editing: Option<String>,
+    pub editor_name: String,
+    pub editor_address: String,
+    pub editor_error: Option<String>,
+    pub editor_saving: bool,
+}
+
+impl MachinesPanel {
+    /// Short display label for this computer (its hostname when known, else `"Local"`).
+    pub fn local_label(&self) -> &str {
+        self.local_name.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Local")
+    }
+
+    pub fn reachable_count(&self) -> usize {
+        self.machines.iter().filter(|m| m.reachable).count()
+    }
+
+    pub fn by_name(&self, name: &str) -> Option<&MachineEntry> {
+        self.machines.iter().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn by_name_mut(&mut self, name: &str) -> Option<&mut MachineEntry> {
+        self.machines.iter_mut().find(|m| m.name.eq_ignore_ascii_case(name))
+    }
+
+    pub fn history_for(&self, key: &str) -> Option<&MachineHistory> {
+        self.history.get(&key.to_ascii_lowercase())
+    }
+
+    pub fn record_history(&mut self, key: &str, tel: &tasuke_models::MachineTelemetry) {
+        self.history.entry(key.to_ascii_lowercase()).or_default().record(tel);
+    }
 }
 
 /// A turn under way.
@@ -112,68 +324,157 @@ pub enum Turn {
 pub struct Conversation {
     pub id: ConvId,
     pub title: String,
+    /// True once the user explicitly saved a custom name for this conversation.
+    pub title_manual: bool,
+    /// True once an LLM title has been persisted or requested for this conversation.
+    pub title_generated: bool,
+    /// True while a background title-generation request is currently running.
+    pub title_in_flight: bool,
     /// When it last changed: the sidebar's order.
     pub updated: Millis,
     pub transcript: Transcript,
     pub draft: EditorContent,
+    /// Photos and files staged to send with the next message.
+    pub draft_attachments: Vec<Attachment>,
+    /// Inline feedback when a paste/drop/attach skipped a folder or failed.
+    pub draft_notice: Option<String>,
     /// Where it was read to, for when it shows again.
     pub reading: Reading,
     /// Bumped by sending: the transcript goes to its end.
     pub sent: u64,
     /// The items and runs opened (by key).
     pub open: HashSet<u64>,
+    /// Active category filter per expanded work-log bundle key.
+    pub run_filters: HashMap<u64, crate::fold::WorkFilter>,
     pub act: bool,
-    /// Automatically approve non-refused commands without prompting (requires `act`).
+    /// Legacy flag kept in sync with `permission_mode != PermissionMode::Manual` (requires `act`).
     pub auto_approve: bool,
+    /// Per-conversation approval policy (`Manual`, `Auto`, or `Bypass`).
+    pub permission_mode: PermissionMode,
     pub screen_vision: bool,
     pub clipboard: bool,
     pub desktop: bool,
     /// Project slug attached to this conversation, if any.
     pub project: Option<String>,
+    /// True when the user marked this conversation completed (grouped under Completed).
+    pub completed: bool,
+    /// True when the user pinned this conversation to the top of the sidebar.
+    pub pinned: bool,
     /// Revision of `Tasuke::last_project_rev` when the user explicitly set or
     /// detached this conversation's project (keeps an explicit "No project"
     /// choice on an empty conversation from snapping back until another
     /// project is interacted with).
     project_set_rev: Option<u64>,
     pub turn: Option<Turn>,
-    /// True while `tasuke-daemon` (voice / CLI) is actively running a turn on
-    /// this conversation's session.
+    /// A successful background reply not yet opened in this window.
+    pub unseen_reply: bool,
+    /// Identity captured before dispatch, for filtering late status updates.
+    turn_model: Option<ModelChoice>,
+    /// When the active turn began: keeps "Working" ordered newest-to-oldest
+    /// instead of jumping on every streamed event.
+    pub turn_started: Option<Millis>,
+    /// True while `tasuke-daemon` (voice / CLI / remote peer) is actively running
+    /// a turn on this conversation's session.
     pub daemon_running: bool,
+    /// True when this window dispatched the active local `tasuke-daemon` turn
+    /// (so chip speed/state, fallback, and auto-title treat it like a GUI turn).
+    pub local_daemon_turn: bool,
+    /// Peer daemon binding when this conversation runs on another machine.
+    pub remote: Option<RemoteConv>,
+    /// Pull / merge request linked to or detected for this conversation.
+    pub pr: Option<PrInfo>,
+    /// Tracker issue linked to this conversation (e.g. from Issues pane or `link_issue`).
+    pub issue: Option<IssueInfo>,
     #[cfg(feature = "live")]
     pub session: Option<tasuke_agent::Session>,
 }
 
 impl Conversation {
+    pub fn latest_model(&self) -> Option<&ModelChoice> {
+        self.transcript.model.as_ref().or_else(|| self.turn.as_ref().and(self.turn_model.as_ref()))
+    }
+
+    fn apply_event(&mut self, mut event: Event, at: Millis) {
+        // Only a window-dispatched turn can inherit its selection. An older
+        // daemon may send a new turn on the same session without metadata.
+        if (!self.daemon_running || self.local_daemon_turn)
+            && let Event::TurnStarted { model: slot @ None, .. } = &mut event
+        {
+            slot.clone_from(&self.turn_model);
+        }
+        self.transcript.apply(event, at);
+    }
+
+    fn sync_command_mode(&self) {
+        #[cfg(feature = "live")]
+        if let Some(Turn::Live(live)) = &self.turn {
+            live.set_command_mode(self.act, self.permission_mode);
+        } else if self.daemon_running {
+            if let Some(r) = &self.remote {
+                if let Some(sid) = r.session_id.clone() {
+                    crate::live::remote_set_turn_mode(r.address.clone(), sid, self.act, self.permission_mode);
+                }
+            } else if let Some(sid) = self.session.as_ref().map(|s| s.id().clone()) {
+                crate::live::daemon_set_turn_mode(sid, self.act, self.permission_mode);
+            }
+        }
+    }
+
     fn new(
         id: ConvId,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> Conversation {
+        let effective_mode = if act { permission_mode } else { PermissionMode::Manual };
         Conversation {
             id,
             title: String::new(),
+            title_manual: false,
+            title_generated: false,
+            title_in_flight: false,
             updated: at,
             transcript: Transcript::new(),
             draft: EditorContent::new(""),
+            draft_attachments: Vec::new(),
+            draft_notice: None,
             reading: Reading::default(),
             sent: 0,
             open: HashSet::new(),
+            run_filters: HashMap::new(),
             act,
-            auto_approve: act && auto_approve,
+            auto_approve: effective_mode != PermissionMode::Manual,
+            permission_mode: effective_mode,
             screen_vision,
             clipboard,
             desktop,
             project: None,
+            completed: false,
+            pinned: false,
             project_set_rev: None,
             turn: None,
+            unseen_reply: false,
+            turn_model: None,
+            turn_started: None,
             daemon_running: false,
+            local_daemon_turn: false,
+            remote: None,
+            pr: None,
+            issue: None,
             #[cfg(feature = "live")]
             session: None,
         }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn remote_machine(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.machine.as_str())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -184,10 +485,161 @@ impl Conversation {
         self.turn.is_some() || self.daemon_running
     }
 
+    /// Stable timestamp for ordering active threads under "Working" (newest first).
+    pub fn working_since(&self) -> Millis {
+        self.turn_started.or_else(|| self.transcript.last_user_at()).unwrap_or(self.updated)
+    }
+
     /// A call is waiting for the person.
     pub fn needs_you(&self) -> bool {
         self.transcript.pending_approval().is_some()
     }
+
+    /// Scan this conversation's transcript (newest first) for a forge PR URL
+    /// (`.../pull/<n>`, `.../pulls/<n>`, or `.../-/merge_requests/<n>`).
+    pub fn detected_pr_link(&self) -> Option<DetectedForgeRef> {
+        self.transcript.links.pr(&self.transcript.items)
+    }
+
+    /// Scan this conversation's transcript (newest first) for a forge PR `(repo, number)`.
+    pub fn detected_pr_ref(&self) -> Option<(Option<String>, u64)> {
+        self.detected_pr_link().map(|r| (r.repo, r.number))
+    }
+
+    /// Scan this conversation's transcript (newest first) for a forge issue URL
+    /// (`.../issues/<n>` or `.../-/issues/<n>`).
+    pub fn detected_issue_link(&self) -> Option<DetectedForgeRef> {
+        self.transcript.links.issue(&self.transcript.items)
+    }
+
+    /// Effective pull request badge for this conversation: explicit/live `pr`,
+    /// else a PR URL referenced in its transcript, else the project's branch PR.
+    pub fn effective_pr<'a>(&'a self, project: Option<&'a ProjectItem>) -> Option<PrInfo> {
+        if let Some(pr) = &self.pr {
+            let mut out = pr.clone();
+            if out.url.is_none()
+                && let Some(link) = self.detected_pr_link()
+                && link.number == out.number
+            {
+                out.url = Some(link.url);
+            }
+            return Some(out);
+        }
+        if let Some(link) = self.detected_pr_link() {
+            return Some(PrInfo { number: link.number, state: PrState::Open, url: Some(link.url) });
+        }
+        project.and_then(|p| p.paths.first()).and_then(|root| root.git_pr.clone())
+    }
+}
+
+/// A forge PR or issue URL extracted from transcript text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedForgeRef {
+    pub repo: Option<String>,
+    pub number: u64,
+    pub url: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes looked through for links on this thread, for tests of what a redraw costs.
+    static LINK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn scan_https_urls<'a>(text: &'a str) -> impl Iterator<Item = &'a str> {
+    #[cfg(test)]
+    LINK_BYTES.set(LINK_BYTES.get() + text.len());
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let idx = rest.find("https://")?;
+        let candidate = &rest[idx..];
+        let end = candidate
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\'' | '`'))
+            .unwrap_or(candidate.len());
+        let raw = &candidate[..end];
+        rest = &candidate[end..];
+        Some(raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?')))
+    })
+}
+
+/// Extract a GitHub / Codeberg / GitLab PR URL from `text` (last match wins).
+pub(crate) fn find_pr_link(text: &str) -> Option<DetectedForgeRef> {
+    let mut best = None;
+    for url in scan_https_urls(text) {
+        if let Some((repo, number)) = parse_pr_url_path(&url["https://".len()..]) {
+            best = Some(DetectedForgeRef { repo, number, url: url.to_owned() });
+        }
+    }
+    best
+}
+
+/// Extract a GitHub / Codeberg / GitLab issue URL from `text` (last match wins).
+pub(crate) fn find_issue_link(text: &str) -> Option<DetectedForgeRef> {
+    let mut best = None;
+    for url in scan_https_urls(text) {
+        if let Some((repo, number)) = parse_issue_url_path(&url["https://".len()..]) {
+            best = Some(DetectedForgeRef { repo, number, url: url.to_owned() });
+        }
+    }
+    best
+}
+
+fn parse_pr_url_path(host_and_path: &str) -> Option<(Option<String>, u64)> {
+    let (_, path) = host_and_path.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // GitHub / Forgejo / Codeberg: owner/repo/pull(s)/<num>
+    if segs.len() >= 4 && matches!(segs[2], "pull" | "pulls") {
+        let num_str = segs[3].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    // GitLab: owner/repo/-/merge_requests/<num>
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "merge_requests" {
+        let num_str = segs[4].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
+}
+
+fn parse_issue_url_path(host_and_path: &str) -> Option<(Option<String>, u64)> {
+    let (_, path) = host_and_path.split_once('/')?;
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    // GitHub / Forgejo / Codeberg: owner/repo/issues/<num>
+    if segs.len() >= 4 && segs[2] == "issues" {
+        let num_str = segs[3].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    // GitLab: owner/repo/-/issues/<num>
+    if segs.len() >= 5 && segs[2] == "-" && segs[3] == "issues" {
+        let num_str = segs[4].split(['#', '?', '/']).next()?;
+        if let Ok(num) = num_str.parse::<u64>()
+            && num > 0
+        {
+            return Some((Some(format!("{}/{}", segs[0], segs[1])), num));
+        }
+    }
+    None
+}
+
+fn is_owner_repo_slug(slug: &str) -> bool {
+    let trimmed = slug.trim();
+    let Some((owner, repo)) = trimmed.split_once('/') else { return false };
+    !owner.is_empty()
+        && !repo.is_empty()
+        && !repo.contains('/')
+        && !trimmed.contains("://")
+        && !trimmed.chars().any(char::is_whitespace)
 }
 
 /// The model the assistant uses, as the composer's chip shows it.
@@ -214,6 +666,8 @@ pub enum ModelState {
     Cloud(CloudProvider),
     /// A cloud model whose account isn't connected (or was disconnected).
     NoAccount(CloudProvider),
+    /// A local model served by a peer GPU across the tailnet.
+    Peer,
 }
 
 impl ModelState {
@@ -227,7 +681,9 @@ impl ModelState {
             ModelState::Failed => "couldn't load",
             ModelState::Cloud(CloudProvider::Anthropic) => "in Anthropic's cloud",
             ModelState::Cloud(CloudProvider::OpenAi) => "in OpenAI's cloud",
+            ModelState::Cloud(CloudProvider::Google) => "via Google Antigravity (ACP)",
             ModelState::NoAccount(_) => "account not connected",
+            ModelState::Peer => "on peer GPU",
         }
     }
 
@@ -254,15 +710,59 @@ pub enum Account {
         plan_usage: bool,
         api_key_hint: Option<String>,
     },
+    /// Official ACP agent (Google Antigravity) owning its own sign-in.
+    Acp {
+        agent_name: String,
+        connected: bool,
+        binary_missing: bool,
+        error: Option<String>,
+        /// Live models discovered by the same `acp::probe` that checked auth,
+        /// avoiding a second ACP subprocess launch on startup.
+        models: Vec<CloudModelInfo>,
+    },
+    /// Official Claude Code CLI (`claude auth login --claudeai`) owning its
+    /// own subscription login.
+    ClaudeCli {
+        label: String,
+        connected: bool,
+        binary_missing: bool,
+        error: Option<String>,
+        api_key_hint: Option<String>,
+        /// Live models reported by `claude_cli::probe`.
+        models: Vec<CloudModelInfo>,
+    },
 }
 
 impl Account {
     pub fn connected(&self) -> bool {
-        matches!(self, Account::Connected { .. } | Account::Subscription { plan_usage: true, .. })
+        matches!(
+            self,
+            Account::Connected { .. }
+                | Account::Subscription { plan_usage: true, .. }
+                | Account::Acp { connected: true, .. }
+                | Account::ClaudeCli { connected: true, .. }
+        )
     }
 
     pub fn has_api_key(&self) -> bool {
-        matches!(self, Account::Connected { .. } | Account::Subscription { api_key_hint: Some(_), .. })
+        matches!(
+            self,
+            Account::Connected { .. }
+                | Account::Subscription { api_key_hint: Some(_), .. }
+                | Account::ClaudeCli { api_key_hint: Some(_), .. }
+        )
+    }
+
+    pub fn limit_auth_kind(&self) -> Option<tasuke_models::LimitAuthKind> {
+        match self {
+            Account::Connected { .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::Subscription { plan_usage: true, .. } => Some(tasuke_models::LimitAuthKind::Subscription),
+            Account::Subscription { api_key_hint: Some(_), .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::ClaudeCli { connected: true, .. } => Some(tasuke_models::LimitAuthKind::ClaudeCli),
+            Account::ClaudeCli { api_key_hint: Some(_), .. } => Some(tasuke_models::LimitAuthKind::ApiKey),
+            Account::Acp { connected: true, .. } => Some(tasuke_models::LimitAuthKind::Acp),
+            _ => None,
+        }
     }
 }
 
@@ -324,15 +824,32 @@ pub struct Models {
     pub catalog: Catalog,
     pub prefs: Preferences,
     pub installs: Installs,
-    /// The local model in use (none while a cloud model is).
+    pub recent_models: Vec<ModelChoice>,
+    /// Preferred thinking / reasoning effort (`None` uses model/provider default).
+    pub effort: Option<tasuke_models::ThinkingEffort>,
+    /// Optional explicit fast/title model (`None` = Auto fastest available).
+    pub title_model: Option<ModelChoice>,
+    /// Whether the Fast model popover on `Page::Models` is open.
+    pub show_title_model_picker: bool,
+    /// The local model in use (or peer model id when `peer_host` is `Some`).
     pub in_use: Option<ModelId>,
+    /// Peer machine hosting `in_use` across the tailnet, if any.
+    pub peer_host: Option<String>,
+    /// Local models shared by reachable fleet peers `(host, model)`.
+    pub peer_models: Vec<(String, tasuke_models::SharedModelInfo)>,
     /// The cloud model in use, when it's one.
     pub cloud: Option<CloudModelRef>,
     pub accounts: Vec<(CloudProvider, Account)>,
+    /// Live Anthropic models exposed by the signed-in official Claude Code CLI.
+    pub anthropic_models: Vec<CloudModelInfo>,
     /// Live OpenAI models returned for the connected account (ChatGPT subscription or API key).
     pub openai_models: Vec<CloudModelInfo>,
+    /// Live Google models exposed by the signed-in official Antigravity ACP binary.
+    pub google_models: Vec<CloudModelInfo>,
     /// Speeds timed on this computer (`speeds.toml`).
     pub speeds: Speeds,
+    /// Passively observed provider rate-limit and quota windows (`limits.json`).
+    pub rate_limits: tasuke_models::RateLimitStore,
     pub timing: Option<Timing>,
     /// The last timing that failed: its key and why.
     pub timing_failed: Option<(String, String)>,
@@ -343,6 +860,13 @@ pub struct Models {
     pub idle_minutes: u32,
     /// Something went wrong with the last action (a download, a removal).
     pub problem: Option<String>,
+    /// The role being browsed, or None for Cloud. Independent of the model in use.
+    pub browse_role: Option<tasuke_models::Role>,
+    pub show_hardware: bool,
+    pub show_origins: bool,
+    pub expanded_model: Option<ModelId>,
+    /// Cloud providers whose model list is currently expanded on `Page::Models`.
+    pub expanded_cloud_providers: HashSet<CloudProvider>,
     /// How the Compare page is sorted and filtered, and its selection.
     pub compare: crate::compare::View,
 }
@@ -385,21 +909,42 @@ impl Models {
         }
     }
 
+    /// Latest passively observed rate-limit snapshot for `provider`'s active auth channel.
+    pub fn rate_limit_for(&self, provider: CloudProvider) -> Option<&tasuke_models::RateLimitSnapshot> {
+        let auth = self.account(provider).limit_auth_kind();
+        self.rate_limits.for_provider(provider, auth)
+    }
+
     /// A cloud model's name, as the catalog (or live OpenAI account list) has it.
     pub fn cloud_name(&self, r: &CloudModelRef) -> String {
         if let Some(c) = self.catalog.cloud.iter().find(|c| c.provider == r.provider && c.id == r.id) {
             return c.name.clone();
+        }
+        if r.provider == CloudProvider::Anthropic
+            && let Some(m) = self.anthropic_models.iter().find(|m| m.id == r.id)
+        {
+            return m.name.clone();
         }
         if r.provider == CloudProvider::OpenAi
             && let Some(m) = self.openai_models.iter().find(|m| m.id == r.id)
         {
             return m.name.clone();
         }
+        if r.provider == CloudProvider::Google {
+            if let Some(m) = self.google_models.iter().find(|m| m.id == r.id) {
+                return m.name.clone();
+            }
+            if r.id == tasuke_models::acp::DEFAULT_MODEL_ID {
+                return "Antigravity Default".into();
+            }
+        }
         r.id.clone()
     }
 
     /// The provider's model that did best in Sekka's evaluations; of equals,
-    /// the catalog's first.
+    /// the catalog's first. The catalog has none of Google's, whose models
+    /// Antigravity lists once it's signed in: its first, or until then its own
+    /// choice.
     pub fn best_cloud(&self, p: CloudProvider) -> Option<CloudModelRef> {
         self.catalog
             .cloud
@@ -412,6 +957,15 @@ impl Models {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .map(|c| CloudModelRef { provider: p, id: c.id.clone() })
+            .or_else(|| {
+                (p == CloudProvider::Google).then(|| CloudModelRef {
+                    provider: p,
+                    id: self
+                        .google_models
+                        .first()
+                        .map_or_else(|| tasuke_models::acp::DEFAULT_MODEL_ID.to_owned(), |m| m.id.clone()),
+                })
+            })
     }
 }
 
@@ -438,12 +992,46 @@ pub struct Note {
     pub sessions: Vec<String>,
 }
 
+/// State of a pull / merge request shown on a sidebar session card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrState {
+    Open,
+    Merged,
+    Draft,
+    Closed,
+}
+
+/// Compact pull / merge request badge metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrInfo {
+    pub number: u64,
+    pub state: PrState,
+    pub url: Option<String>,
+}
+
+impl PrInfo {
+    pub fn new(number: u64, state: PrState) -> Self {
+        Self { number, state, url: None }
+    }
+}
+
+/// Compact issue badge metadata shown on a sidebar session card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueInfo {
+    pub number: u64,
+    pub state: crate::issues::IssueState,
+    pub url: Option<String>,
+    pub repo: Option<String>,
+}
+
 /// One workspace/repository path belonging to a Project.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectPathItem {
     pub path: String,
     pub exists: bool,
     pub git_branch: Option<String>,
+    pub git_repo: Option<String>,
+    pub git_pr: Option<PrInfo>,
 }
 
 /// A named project grouping code/repository roots and project-scoped memories.
@@ -767,10 +1355,147 @@ pub enum ToolsField {
     AnthropicMcpAllowed,
 }
 
+/// Window-only defaults, independent of voice and daemon policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChatPermissions {
+    pub act: bool,
+    pub mode: PermissionMode,
+    pub screen: bool,
+    pub clipboard: bool,
+    pub desktop: bool,
+}
+
+impl Conversation {
+    pub fn permissions(&self) -> ChatPermissions {
+        ChatPermissions {
+            act: self.act,
+            mode: self.permission_mode,
+            screen: self.screen_vision,
+            clipboard: self.clipboard,
+            desktop: self.desktop,
+        }
+    }
+
+    pub(crate) fn set_permissions(&mut self, p: ChatPermissions) {
+        self.act = p.act;
+        self.permission_mode = if p.act { p.mode } else { PermissionMode::Manual };
+        self.auto_approve = self.act && self.permission_mode != PermissionMode::Manual;
+        self.screen_vision = p.screen;
+        self.clipboard = p.clipboard;
+        self.desktop = p.desktop;
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PermissionChange {
+    Mode { act: bool, mode: PermissionMode },
+    Screen(bool),
+    Clipboard(bool),
+    Desktop(bool),
+}
+
+/// Active tab on [`Page::Usage`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageTab {
+    #[default]
+    Limits,
+    Tokens,
+    Cost,
+}
+
+impl UsageTab {
+    pub const ALL: [UsageTab; 3] = [UsageTab::Limits, UsageTab::Tokens, UsageTab::Cost];
+
+    pub fn index(self) -> usize {
+        match self {
+            UsageTab::Limits => 0,
+            UsageTab::Tokens => 1,
+            UsageTab::Cost => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> UsageTab {
+        match i {
+            1 => UsageTab::Tokens,
+            2 => UsageTab::Cost,
+            _ => UsageTab::Limits,
+        }
+    }
+}
+
+/// Background load result delivered by [`Msg::UsageLoaded`].
+#[derive(Clone, Debug)]
+pub struct UsageLoadResult {
+    /// `None` = this machine; `Some(name)` = queried peer machine over `tasuke-daemon`.
+    pub machine: Option<String>,
+    pub report: tasuke_models::UsageReport,
+    pub limits: tasuke_models::RateLimitStore,
+    pub outcomes: Vec<tasuke_models::ProviderProbeOutcome>,
+    /// True when the user explicitly clicked Refresh (controls inline probe status summary).
+    pub explicit_refresh: bool,
+}
+
+/// How stacked bars in the `Usage & Limits` activity/spend charts are grouped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsageChartMode {
+    /// Stack each bar by model so you immediately see which model drove each spike.
+    #[default]
+    ByModel,
+    /// Stack each bar by token composition (Cached / Fresh / Output) or total spend.
+    ByType,
+}
+
+impl UsageChartMode {
+    pub fn index(self) -> usize {
+        match self {
+            UsageChartMode::ByModel => 0,
+            UsageChartMode::ByType => 1,
+        }
+    }
+
+    pub fn from_index(i: usize) -> UsageChartMode {
+        match i {
+            1 => UsageChartMode::ByType,
+            _ => UsageChartMode::ByModel,
+        }
+    }
+}
+
+/// State rendered on [`Page::Usage`].
+#[derive(Clone, Debug, Default)]
+pub struct UsagePanel {
+    pub tab: UsageTab,
+    pub range: tasuke_models::UsageRange,
+    /// `None` = this machine; `Some(name)` = selected peer machine from `app.machines`.
+    pub machine: Option<String>,
+    pub report: Option<tasuke_models::UsageReport>,
+    /// Stored limits for the selected remote machine (kept separate from local `models.rate_limits`).
+    pub remote_limits: Option<tasuke_models::RateLimitStore>,
+    pub probe_outcomes: Vec<tasuke_models::ProviderProbeOutcome>,
+    pub probe_notice: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub last_refreshed: Option<Millis>,
+    /// Whether the activity/spend chart stacks by model (default) or by token type / total.
+    pub chart_mode: UsageChartMode,
+    /// Active `(provider, model)` filter when the user clicks a model row to focus it.
+    pub selected_model: Option<(Option<CloudProvider>, String)>,
+    /// Pinned bucket index in `report.buckets` when the user clicks a chart bar to inspect it.
+    pub selected_bucket: Option<usize>,
+    /// Whether the Top conversations table is expanded beyond the initial preview count.
+    pub show_all_sessions: bool,
+}
+
 /// Editable generic & cloud-provider tool configuration shown on `Page::Tools`.
 #[derive(Clone, Debug, Default)]
 pub struct ToolsPanel {
+    pub chat_defaults: Option<ChatPermissions>,
+    /// Report save failures in the permissions panel independently of draft and paste notices.
+    pub chat_default_error: Option<String>,
+    pub act_default: bool,
+    pub desktop_default: bool,
     pub auto_approve_default: bool,
+    pub permission_mode_default: PermissionMode,
     pub clipboard_default: bool,
     pub confirm_reset: bool,
     pub config: ToolsConfig,
@@ -792,9 +1517,11 @@ pub struct ToolsPanel {
 }
 
 impl ToolsPanel {
-    pub fn from_config(auto_approve: bool, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
+    pub fn from_config(permission_mode: PermissionMode, clipboard: bool, config: ToolsConfig) -> ToolsPanel {
         let mut p = ToolsPanel {
-            auto_approve_default: auto_approve,
+            act_default: true,
+            auto_approve_default: permission_mode != PermissionMode::Manual,
+            permission_mode_default: permission_mode,
             clipboard_default: clipboard,
             config,
             ..ToolsPanel::default()
@@ -816,7 +1543,34 @@ impl ToolsPanel {
 pub enum Msg {
     Show(Page),
     NewConversation,
+    Rename(ConvId),
+    RenameDraft(String),
+    RenameSave,
+    RenameCancel,
+    RegenerateTitle(ConvId),
+    TitleGenerated(ConvId, String, bool),
+    TitleFailed(ConvId),
+    /// Mark a conversation completed (moves it to the Completed sidebar section) or reopen it.
+    SetCompleted(ConvId, bool),
+    /// Pin a conversation to the top of the sidebar, or unpin it back into its group.
+    SetPinned(ConvId, bool),
+    /// Expand or collapse the sidebar's Completed section.
+    ToggleCompletedSection,
     Edit(ConvId, EditorAction),
+    /// Paste from the system clipboard into `ConvId` (plain_text_only when true).
+    Paste(ConvId, bool),
+    /// Worker-thread result of reading the clipboard for `ConvId`.
+    PasteReady(ConvId, PasteOutcome),
+    /// Files or text dropped onto `ConvId`.
+    Drop(ConvId, aizome_kit::widgets::interact::Dropped),
+    /// Open Hako's file picker to attach photos or files to `ConvId`.
+    AttachPick(ConvId),
+    /// Paths returned by Hako's file picker.
+    AttachPicked(ConvId, Result<Vec<PathBuf>, String>),
+    /// Remove staged attachment at `usize` from `ConvId`'s composer.
+    AttachRemove(ConvId, usize),
+    /// Dismiss the composer's inline attachment/paste notice.
+    DismissDraftNotice(ConvId),
     Send(ConvId),
     /// A suggestion pressed: sent as written.
     Suggest(ConvId, String),
@@ -825,11 +1579,27 @@ pub enum Msg {
     Decide(ConvId, String, Decision),
     /// Open or close an item or run of the transcript.
     Toggle(ConvId, u64),
+    /// Filter steps inside an expanded work-log bundle.
+    SetRunFilter(ConvId, u64, crate::fold::WorkFilter),
+    /// Expand a work-log bundle directly to a specific category filter.
+    OpenRunFiltered(ConvId, u64, crate::fold::WorkFilter),
     Read(ConvId, Reading),
     Act(ConvId, bool),
     AutoApprove(ConvId, bool),
-    /// Unified command mode switch: 0 = Look only, 1 = Ask first, 2 = Auto-run.
+    /// Unified command mode switch: 0 = Look only, 1 = Manual approve, 2 = Auto, 3 = Bypass permissions.
     CommandMode(ConvId, u8),
+    /// Open the switcher for the shared model used for upcoming turns.
+    ModelPickerOpen,
+    ModelPickerProvider(PickerProvider),
+    ModelPickerQuery(String),
+    ModelPickerMove(i32),
+    ModelPickerHover(Option<usize>),
+    ModelPickerSubmit,
+    ModelPickerSelect(PickerAction),
+    SetThinkingEffort(tasuke_models::ThinkingEffort),
+    PermissionsOpen(ConvId),
+    ContextOpen(ConvId),
+    ComposerPanelClose,
     ScreenVision(ConvId, bool),
     Clipboard(ConvId, bool),
     Desktop(ConvId, bool),
@@ -845,6 +1615,13 @@ pub enum Msg {
     Thumb(PathBuf, Thumb),
     OpenLink(String),
     Copy(String),
+    /// Copy an image file to the system clipboard (prepared on a worker thread).
+    CopyImage(PathBuf),
+    CopyFile(PathBuf),
+    /// Worker-prepared multi-MIME clipboard payload ready to publish.
+    ClipboardPrepared(Result<PreparedClip, String>),
+    /// The pointer came onto a suggestion, or left them.
+    Hover(Option<&'static str>),
     /// Time to look at the model server again.
     Poll,
     /// What the look found.
@@ -855,12 +1632,31 @@ pub enum Msg {
     /// Live push event from `tasuke-daemon` (voice turns, errors, streaming output).
     #[cfg(feature = "live")]
     DaemonEvent(Box<tasuke_daemon::DaemonEvent>),
+    /// Local `tasuke-daemon` subscription established.
+    DaemonConnected {
+        thin_client: bool,
+    },
     /// Subscription to `tasuke-daemon` closed (stopped, restarted, or crashed).
     DaemonDisconnected,
+    /// Result of dispatching a window-initiated turn to the local `tasuke-daemon`.
+    #[cfg(feature = "live")]
+    LocalDaemonTurnStarted {
+        conv_id: ConvId,
+        text: String,
+        attachments: Vec<crate::attachments::Attachment>,
+        result: Result<(), crate::live::LocalDaemonStartErr>,
+    },
     /// The clock moved on: relative times say so.
     Tick,
     // Models.
     Hardware(Box<Hardware>),
+    BrowseModels(Option<tasuke_models::Role>),
+    ShowHardware(bool),
+    ShowOrigins(bool),
+    ShowTitleModelPicker(bool),
+    SetTitleModel(Option<ModelChoice>),
+    ToggleModel(ModelId),
+    ToggleCloudProvider(CloudProvider),
     HideOrigin(String, bool),
     Download(ModelId),
     Pause,
@@ -903,6 +1699,14 @@ pub enum Msg {
     ConnectAuthUrl(String),
     /// Result of "Sign in with ChatGPT": account label + available models, or error.
     ConnectChatGptDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// Start official Google Antigravity ACP sign-in (`authenticate` over ACP stdio).
+    ConnectGoogleAcp,
+    /// Result of official Google Antigravity ACP sign-in: agent name + models, or error.
+    ConnectGoogleAcpDone(Result<(String, Vec<CloudModelInfo>), String>),
+    /// Start official Claude Code CLI sign-in (`claude auth login --claudeai`).
+    ConnectClaudeCli,
+    /// Result of official Claude Code CLI sign-in: account label + models, or error.
+    ConnectClaudeCliDone(Result<(String, Vec<CloudModelInfo>), String>),
     /// The provider's answer: the models the key can use, or why not.
     ConnectChecked(CloudProvider, Result<Vec<String>, String>),
     ConnectClose,
@@ -943,6 +1747,8 @@ pub enum Msg {
     ProjectDelete(String),
     ProjectDeleteConfirm(String),
     ProjectDeleteCancel,
+    ToggleProjectGroup(String),
+    NewUnassignedConversation,
     NewProjectConversation(String),
     SetConversationProject(ConvId, Option<String>),
     ProjectPickerOpen(ProjectPickerTarget),
@@ -953,6 +1759,60 @@ pub enum Msg {
     ProjectPickerSubmit,
     ProjectPickerClose,
     ProjectListFilter(String),
+    GitPrsUpdated {
+        project_prs: Vec<(String, PrInfo)>,
+        conv_prs: Vec<(ConvId, PrInfo)>,
+    },
+    GitRailToggle,
+    GitRailClose,
+    GitRailWidth(f64),
+    GitRailScope(crate::git::GitRailScope),
+    GitRailSelectProject(String),
+    GitRailToggleBranch(String, String),
+    GitRailToggleStale(String),
+    GitRailRefresh,
+    GitRailFixCi(crate::git::GitFixCiRequest),
+    GitRailFixCiReady {
+        req: crate::git::GitFixCiRequest,
+        logs: Result<String, String>,
+    },
+    GitReposUpdated {
+        repos: Vec<(String, crate::git::GitRepoSnapshot)>,
+        fingerprints: HashMap<String, u64>,
+    },
+    GitRepoPrsUpdated {
+        repo_prs: Vec<(String, Vec<crate::git::GitPrDetail>)>,
+        project_prs: Vec<(String, PrInfo)>,
+        conv_prs: Vec<(ConvId, PrInfo)>,
+    },
+    IssuesOpen {
+        project: Option<String>,
+        number: Option<u64>,
+    },
+    IssuesBack,
+    PageBack,
+    SettingsMenuToggle,
+    SettingsMenuClose,
+    GitActivityOpen {
+        project: Option<String>,
+    },
+    GitActivitySelectProject(Option<String>),
+    GitActivityFilter(crate::git::GitActivityFilter),
+    GitActivityQuery(String),
+    GitActivityStartConversation {
+        project_id: String,
+        draft: Option<String>,
+    },
+    IssuesSelectProject(String),
+    IssuesFilter(crate::issues::IssueFilter),
+    IssuesQuery(String),
+    IssuesSelect(u64),
+    IssuesRefresh,
+    IssuesStartConversation(u64),
+    GitIssuesUpdated {
+        repos: Vec<crate::issues::RepoIssues>,
+        notice: Option<String>,
+    },
     // Voice.
     VoiceTrigger(u8),
     VoiceWakePhrases(String),
@@ -1003,6 +1863,7 @@ pub enum Msg {
     VoiceOpenKeyboardSettings,
     // Tools & Settings page.
     ToolsSetDefaultAutoApprove(bool),
+    ToolsSetDefaultPermissionMode(PermissionMode),
     ToolsSetDefaultClipboard(bool),
     ToolsToggleGeneric(&'static str, bool),
     ToolsToggleOpenAi(&'static str, bool),
@@ -1028,6 +1889,61 @@ pub enum Msg {
     ToolsRequestReset,
     ToolsCancelReset,
     ToolsConfirmReset,
+    ToolsResetChatDefaults,
+    // Machines / multi-machine fleet.
+    MachinesRefresh,
+    MachinesLoaded(Result<MachinesSnapshot, String>),
+    MachinesTelemetryLoaded(MachinesTelemetryUpdate),
+    MachinesToggleHealth(String),
+    MachinesOpenAdd,
+    MachinesOpenEdit(String),
+    MachinesEditorCancel,
+    MachinesEditorName(String),
+    MachinesEditorAddress(String),
+    MachinesEditorSave,
+    MachinesSaved(Result<(String, MachinesSnapshot), String>),
+    MachinesRemove(String),
+    MachinesRemoved(Result<(String, MachinesSnapshot), String>),
+    MachinesSetRemoteEnabled(bool),
+    MachinesRemoteEnabledUpdated(Result<(bool, u16, String), String>),
+    MachinesSetShareModels(bool),
+    MachinesShareModelsUpdated(Result<(bool, u16, String), String>),
+    UsePeerModel(String, ModelId),
+    UsageTab(UsageTab),
+    UsageRange(tasuke_models::UsageRange),
+    UsageMachine(Option<String>),
+    UsageChartMode(UsageChartMode),
+    UsageSelectModel(Option<(Option<CloudProvider>, String)>),
+    UsageSelectBucket(Option<usize>),
+    UsageToggleSessions,
+    UsageOpenSession(String),
+    UsageRefresh,
+    UsageLoaded(Result<UsageLoadResult, String>),
+    NewRemoteConversation(String),
+    OpenRemoteSession {
+        machine: String,
+        session_id: String,
+    },
+    AskLocalAboutMachine(String),
+    SetConversationMachine(ConvId, Option<String>),
+    MachinePickerOpen(ConvId),
+    RemoteTurnStarted {
+        conv_id: ConvId,
+        result: Result<String, String>,
+    },
+    RemoteTranscriptLoaded {
+        conv_id: ConvId,
+        result: Result<(Transcript, Option<String>, Option<String>, Millis, bool), String>,
+    },
+    RemoteActionError(ConvId, String),
+    #[cfg(feature = "live")]
+    RemoteDaemonEvent {
+        machine: String,
+        address: String,
+        event: Box<tasuke_daemon::DaemonEvent>,
+    },
+    RemotePeerConnected(String),
+    RemotePeerDisconnected(String),
     // First run.
     FirstRunDownload,
     /// Sign in with ChatGPT, and use its best model.
@@ -1084,12 +2000,18 @@ pub struct Tasuke {
     pub tables: Vec<TableItem>,
     pub snapshots: Vec<SnapshotItem>,
     pub projects: Vec<ProjectItem>,
+    /// Project slugs, with the empty string reserved for unassigned threads.
+    pub collapsed_projects: BTreeSet<String>,
+    /// Whether the sidebar's Completed section is expanded (collapsed by default).
+    pub completed_open: bool,
+    pub sidebar_error: Option<String>,
     /// Slug of the last project started or interacted with, used as the
     /// default when starting a new conversation and persisted in `config.toml`.
     pub last_project: Option<String>,
     /// Monotonically incremented each time `last_project` is recorded or cleared.
     last_project_rev: u64,
     pub project_picker: Option<ProjectPickerState>,
+    pub composer_panel: Option<ComposerPanel>,
     pub project_filter: String,
     pub project_editor_open: bool,
     pub project_editing_id: Option<String>,
@@ -1099,6 +2021,12 @@ pub struct Tasuke {
     pub project_picking: bool,
     pub project_pending_delete: Option<String>,
     pub project_notice: Option<String>,
+    pub git_rail: crate::git::GitRailState,
+    pub git_activity: crate::git::GitActivityState,
+    pub issues: crate::issues::IssuesState,
+    pub settings_menu_open: bool,
+    pub return_page: Option<Page>,
+    prev_rail_open: bool,
     /// What was just done to the memory, or what went wrong.
     pub memory_notice: Option<Result<String, String>>,
     pub memory_undo: Option<MemoryUndo>,
@@ -1106,10 +2034,17 @@ pub struct Tasuke {
     pub prompt: crate::prompt::Prompt,
     pub memory_search: String,
     pub memory_scope_filter: Option<String>,
+    pub renaming: Option<ConvId>,
+    pub rename_draft: String,
+    pub rename_error: Option<String>,
     pub memory_draft: String,
     pub memory_draft_project: Option<String>,
     pub voice: VoicePanel,
     pub tools_panel: ToolsPanel,
+    pub machines: MachinesPanel,
+    pub usage_panel: UsagePanel,
+    #[cfg(feature = "live")]
+    pub(crate) peer_subs: HashMap<String, crate::live::PeerSub>,
     pub chip: Chip,
     /// The last finished turn's speed, in tokens a second.
     pub speed: Option<f32>,
@@ -1123,6 +2058,8 @@ pub struct Tasuke {
     pub fixture: Option<String>,
     /// What's open over the composer.
     pub composer_menu: Option<ComposerMenu>,
+    /// What suggestion card the pointer is over.
+    pub hovered: Option<&'static str>,
     /// What the sidebar's conversations are narrowed to.
     pub conversation_search: String,
     /// The model server, polled: a look under way, when the last ended,
@@ -1131,10 +2068,15 @@ pub struct Tasuke {
     polling: bool,
     last_poll: Option<Instant>,
     suspended: bool,
+    pub(crate) build: Option<crate::build_info::BuildInfo>,
     /// The window's title as last set.
     title: String,
     /// Conversations still being read from disk.
     pub loading: bool,
+    /// Whether the local `tasuke-daemon` subscription is connected, and whether
+    /// it advertises full thin-client turn override parity (`thin_client_turns`).
+    pub daemon_connected: bool,
+    pub daemon_thin_client: bool,
     /// The account being connected, on its sheet.
     pub connect: Option<Connect>,
 }
@@ -1165,6 +2107,7 @@ pub const FIXTURES: &[&str] = &[
     "memory-table",
     "prompt",
     "voice",
+    "machines",
 ];
 
 impl Tasuke {
@@ -1183,17 +2126,31 @@ impl Tasuke {
                 catalog: Catalog::load_default(),
                 prefs: Preferences::default(),
                 installs: Installs::new(),
+                recent_models: Vec::new(),
+                effort: None,
+                title_model: None,
+                show_title_model_picker: false,
                 in_use: None,
+                peer_host: None,
+                peer_models: Vec::new(),
                 cloud: None,
                 accounts: Vec::new(),
+                anthropic_models: Vec::new(),
                 openai_models: Vec::new(),
+                google_models: Vec::new(),
                 speeds: Speeds::default(),
+                rate_limits: tasuke_models::RateLimitStore::default(),
                 timing: None,
                 timing_failed: None,
                 download: None,
                 server: String::new(),
                 idle_minutes: 10,
                 problem: None,
+                browse_role: Some(tasuke_models::Role::Assistant),
+                show_hardware: false,
+                show_origins: false,
+                expanded_model: None,
+                expanded_cloud_providers: HashSet::new(),
                 compare: crate::compare::View::default(),
             },
             expanded_model_notes: HashSet::new(),
@@ -1204,9 +2161,13 @@ impl Tasuke {
             tables: Vec::new(),
             snapshots: Vec::new(),
             projects: Vec::new(),
+            collapsed_projects: BTreeSet::new(),
+            completed_open: false,
+            sidebar_error: None,
             last_project: None,
             last_project_rev: 0,
             project_picker: None,
+            composer_panel: None,
             project_filter: String::new(),
             project_editor_open: false,
             project_editing_id: None,
@@ -1216,16 +2177,29 @@ impl Tasuke {
             project_picking: false,
             project_pending_delete: None,
             project_notice: None,
+            git_rail: crate::git::GitRailState::default(),
+            git_activity: crate::git::GitActivityState::default(),
+            issues: crate::issues::IssuesState::default(),
+            settings_menu_open: false,
+            return_page: None,
+            prev_rail_open: false,
             memory_notice: None,
             memory_undo: None,
             looking: crate::memory::Looking::default(),
             prompt: crate::prompt::Prompt::default(),
             memory_search: String::new(),
             memory_scope_filter: None,
+            renaming: None,
+            rename_draft: String::new(),
+            rename_error: None,
             memory_draft: String::new(),
             memory_draft_project: None,
             voice: VoicePanel::default(),
-            tools_panel: ToolsPanel::from_config(false, false, ToolsConfig::default()),
+            tools_panel: ToolsPanel::from_config(PermissionMode::Manual, false, ToolsConfig::default()),
+            machines: MachinesPanel { local_port: 8739, ..MachinesPanel::default() },
+            usage_panel: UsagePanel::default(),
+            #[cfg(feature = "live")]
+            peer_subs: HashMap::new(),
             chip: Chip { name: String::new(), state: ModelState::Missing },
             speed: None,
             first_run: None,
@@ -1235,12 +2209,16 @@ impl Tasuke {
             wanted: Vec::new(),
             fixture: None,
             composer_menu: None,
+            hovered: None,
             conversation_search: String::new(),
             polling: false,
             last_poll: None,
             suspended: false,
+            build: None,
             title: String::new(),
             loading: false,
+            daemon_connected: false,
+            daemon_thin_client: false,
             connect: None,
         }
     }
@@ -1268,6 +2246,16 @@ impl Tasuke {
         };
         t.models.set_account(CloudProvider::Anthropic, anthropic);
         t.models.set_account(CloudProvider::OpenAi, Account::Absent);
+        t.models.set_account(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: false,
+                binary_missing: false,
+                error: None,
+                models: Vec::new(),
+            },
+        );
         if matches!(name, "compare" | "compare-cloud") {
             for key in
                 ["gemma-4-31b", "anthropic/claude-sonnet-5-5"].into_iter().take(if name == "compare" { 1 } else { 2 })
@@ -1346,8 +2334,10 @@ impl Tasuke {
             _ => {}
         }
         for c in all {
-            let id = t.add_conversation(c.at, c.act, false, false, false, c.desktop);
+            let id = t.add_conversation(c.at, c.act, PermissionMode::Manual, false, false, c.desktop);
+            let choice = t.models.current_choice();
             let conv = t.conversation_mut(id).expect("just added");
+            conv.turn_model = choice;
             conv.title = c.title.to_owned();
             conv.transcript.user(c.text, c.at);
             let mut player = Player::new(c.script);
@@ -1356,7 +2346,7 @@ impl Tasuke {
                 while let Some(d) = player.next_in() {
                     at += d.as_millis() as Millis;
                     if let Some(e) = player.advance() {
-                        conv.transcript.apply(e, at);
+                        conv.apply_event(e, at);
                     }
                 }
                 // Earlier conversations were answered Run; the latest two
@@ -1443,6 +2433,66 @@ impl Tasuke {
                 };
                 Page::Voice
             }
+            "machines" => {
+                t.machines = MachinesPanel {
+                    machines: fixture::remote_machines(),
+                    last_checked: Some(n),
+                    local_name: Some("sekka-laptop".into()),
+                    local_remote_enabled: false,
+                    local_port: 8739,
+                    local_telemetry: Some(fixture::local_telemetry()),
+                    history: fixture::machines_history(),
+                    ..MachinesPanel::default()
+                };
+                // Settled remote conversation on `sekka-5090`.
+                let settled_id = t.add_conversation(n - 2 * 3_600_000, true, PermissionMode::Manual, false, false, false);
+                let (settled_transcript, _) = fixture::remote_session_replay("rem-s1", n);
+                if let Some(conv) = t.conversation_mut(settled_id) {
+                    conv.title = "Is my graphics card running hot?".into();
+                    conv.project = Some("sekka".into());
+                    conv.transcript = settled_transcript;
+                    conv.remote = Some(RemoteConv {
+                        machine: "sekka-5090".into(),
+                        address: "100.85.67.110:8739".into(),
+                        session_id: Some("rem-s1".into()),
+                        model_label: Some("Gemma 4 31B".into()),
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                // Active remote conversation on `sekka-5090` waiting on an approval card.
+                let waiting_id = t.add_conversation(n - 45_000, true, PermissionMode::Manual, false, false, false);
+                if let Some(conv) = t.conversation_mut(waiting_id) {
+                    conv.title = "Clean up journal logs on 5090".into();
+                    conv.project = Some("infra".into());
+                    conv.transcript.user("Clean up journal logs on 5090", n - 45_000);
+                }
+                let mut waiting_player = Player::new(fixture::remote_cleanup());
+                let mut at = n - 45_000;
+                while let Some(d) = waiting_player.next_in() {
+                    at += d.as_millis() as Millis;
+                    if let Some(e) = waiting_player.advance()
+                        && let Some(conv) = t.conversation_mut(waiting_id)
+                    {
+                        conv.apply_event(e, at);
+                    }
+                }
+                if let Some(conv) = t.conversation_mut(waiting_id) {
+                    conv.updated = at.min(n);
+                    conv.turn = Some(Turn::Script(waiting_player));
+                    conv.remote = Some(RemoteConv {
+                        machine: "sekka-5090".into(),
+                        address: "100.85.67.110:8739".into(),
+                        session_id: Some("rem-s2".into()),
+                        model_label: Some("Gemma 4 31B".into()),
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                Page::Machines
+            }
             _ => Page::Conversation(t.new_conversation_id()),
         };
         // Pending fixtures stay busy (their turns wait on a card): the
@@ -1521,6 +2571,7 @@ impl Tasuke {
     pub fn live() -> Tasuke {
         let env = crate::live::Env::new();
         let mut t = Tasuke::empty(Backend::Live(env), Clock::system(), false);
+        t.build = Some(crate::build_info::BuildInfo::running());
         crate::live::load(&mut t);
         t
     }
@@ -1538,6 +2589,9 @@ impl Tasuke {
     }
 
     pub fn is_voice_target(&self, c: &Conversation) -> bool {
+        if c.is_remote() {
+            return false;
+        }
         let Some(pinned) = self.voice.voice_session.as_deref() else {
             return false;
         };
@@ -1549,6 +2603,9 @@ impl Tasuke {
     }
 
     pub fn can_pin_for_voice(&self, c: &Conversation) -> bool {
+        if c.is_remote() {
+            return false;
+        }
         match &self.backend {
             Backend::Fixture => !c.is_empty(),
             #[cfg(feature = "live")]
@@ -1564,14 +2621,14 @@ impl Tasuke {
         &mut self,
         at: Millis,
         act: bool,
-        auto_approve: bool,
+        permission_mode: PermissionMode,
         screen_vision: bool,
         clipboard: bool,
         desktop: bool,
     ) -> ConvId {
         self.next_id += 1;
         let id = ConvId(self.next_id);
-        self.conversations.push(Conversation::new(id, at, act, auto_approve, screen_vision, clipboard, desktop));
+        self.conversations.push(Conversation::new(id, at, act, permission_mode, screen_vision, clipboard, desktop));
         id
     }
 
@@ -1581,32 +2638,104 @@ impl Tasuke {
         self.conversations.iter().any(|c| c.turn.is_some() && !c.needs_you())
     }
 
+    pub(crate) fn chat_defaults(&self) -> ChatPermissions {
+        self.tools_panel.chat_defaults.unwrap_or(ChatPermissions {
+            act: self.tools_panel.act_default,
+            mode: self.tools_panel.permission_mode_default,
+            screen: !self.backend.is_fixture(),
+            clipboard: self.tools_panel.clipboard_default,
+            desktop: self.tools_panel.desktop_default,
+        })
+    }
+
+    fn apply_chat_permission(&mut self, id: ConvId, change: PermissionChange) {
+        let mut touched = false;
+        let mut is_remote = false;
+        if let Some(c) = self.conversation_mut(id) {
+            touched = true;
+            is_remote = c.is_remote();
+            let mut mode_changed = false;
+            match change {
+                PermissionChange::Mode { act, mode } => {
+                    c.act = act;
+                    let clamped = if is_remote && mode == PermissionMode::Bypass {
+                        PermissionMode::Auto
+                    } else {
+                        mode
+                    };
+                    c.permission_mode = if act { clamped } else { PermissionMode::Manual };
+                    c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
+                    mode_changed = true;
+                }
+                PermissionChange::Screen(on) if !is_remote => c.screen_vision = on,
+                PermissionChange::Clipboard(on) if !is_remote => c.clipboard = on,
+                PermissionChange::Desktop(on) if !is_remote => c.desktop = on,
+                PermissionChange::Screen(_) | PermissionChange::Clipboard(_) | PermissionChange::Desktop(_) => {}
+            }
+            if mode_changed {
+                c.sync_command_mode();
+            }
+        }
+        // Remote chats clamp Bypass->Auto, keep desktop/screen/clipboard off, and
+        // never overwrite the user's local chat defaults.
+        if !touched || is_remote {
+            return;
+        }
+        let mut next = self.chat_defaults();
+        match change {
+            PermissionChange::Mode { act, mode } => {
+                next.act = act;
+                next.mode = if act { mode } else { PermissionMode::Manual };
+            }
+            PermissionChange::Screen(on) => next.screen = on,
+            PermissionChange::Clipboard(on) => next.clipboard = on,
+            PermissionChange::Desktop(on) => next.desktop = on,
+        }
+        self.tools_panel.chat_default_error = None;
+        if self.tools_panel.chat_defaults == Some(next) {
+            return;
+        }
+        let result = match &self.backend {
+            Backend::Fixture => Ok(()),
+            #[cfg(feature = "live")]
+            Backend::Live(env) => crate::live::save_chat_permissions(env, Some(next)),
+        };
+        match result {
+            Ok(()) => self.tools_panel.chat_defaults = Some(next),
+            Err(e) => self.tools_panel.chat_default_error = Some(e),
+        }
+    }
+
+    fn add_new_chat(&mut self) -> ConvId {
+        let p = self.chat_defaults();
+        self.add_conversation(self.now(), p.act, p.mode, p.screen, p.clipboard, p.desktop)
+    }
+
     /// The empty conversation New shows: the one there is, or a new one.
     pub(crate) fn new_conversation_id(&mut self) -> ConvId {
         let default_project = self.default_new_conversation_project();
-        if let Some(existing_id) =
-            self.conversations.iter().rev().find(|c| c.is_empty() && c.turn.is_none()).map(|c| c.id)
+        let defaults = self.chat_defaults();
+        if let Some(existing_id) = self
+            .conversations
+            .iter()
+            .rev()
+            .find(|c| c.is_empty() && c.turn.is_none() && !c.daemon_running && c.remote.is_none())
+            .map(|c| c.id)
         {
             let last_rev = self.last_project_rev;
             if let Some(c) = self.conversation_mut(existing_id)
                 && c.draft.text().trim().is_empty()
-                && c.project_set_rev.is_none_or(|rev| rev < last_rev)
+                && c.draft_attachments.is_empty()
             {
-                c.project = default_project;
-                c.project_set_rev = None;
+                c.set_permissions(defaults);
+                if c.project_set_rev.is_none_or(|rev| rev < last_rev) {
+                    c.project = default_project;
+                    c.project_set_rev = None;
+                }
             }
             return existing_id;
         }
-        let default_vision = !self.backend.is_fixture();
-        let default_clipboard = self.tools_panel.clipboard_default;
-        let default_auto = self.tools_panel.auto_approve_default;
-        let (act, screen_vision, desktop) = self
-            .recent()
-            .first()
-            .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
-            .unwrap_or((true, default_vision, false));
-        let now = self.now();
-        let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
+        let id = self.add_new_chat();
         if let Some(c) = self.conversation_mut(id) {
             c.project = default_project;
         }
@@ -1619,6 +2748,125 @@ impl Tasuke {
 
     pub fn conversation_mut(&mut self, id: ConvId) -> Option<&mut Conversation> {
         self.conversations.iter_mut().find(|c| c.id == id)
+    }
+
+    fn start_group_chat(&mut self, project: Option<String>, cx: &mut Cx<Msg>) {
+        self.project_picker = None;
+        self.set_group_collapsed(project.clone().unwrap_or_default(), false);
+        if let Some(pid) = &project {
+            self.record_last_project(pid);
+        }
+        let set_rev = self.last_project_rev;
+        let id = self.add_new_chat();
+        if let Some(c) = self.conversation_mut(id) {
+            c.project = project;
+            c.project_set_rev = Some(set_rev);
+        }
+        self.page = Page::Conversation(id);
+        cx.focus("composer");
+    }
+
+    fn set_group_collapsed(&mut self, key: String, collapsed: bool) {
+        let changed =
+            if collapsed { self.collapsed_projects.insert(key) } else { self.collapsed_projects.remove(&key) };
+        if !changed {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.sidebar_error = crate::live::save_collapsed_projects(env, &self.collapsed_projects).err();
+        }
+    }
+
+    fn set_completed_open(&mut self, open: bool) {
+        if self.completed_open == open {
+            return;
+        }
+        self.completed_open = open;
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.sidebar_error = crate::live::save_completed_open(env, self.completed_open).err();
+        }
+    }
+
+    fn set_conversation_completed(&mut self, id: ConvId, completed: bool) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        if c.is_remote() || c.is_empty() {
+            return;
+        }
+        if completed && (c.is_busy() || c.needs_you()) {
+            return;
+        }
+        if c.completed == completed {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Some(session) = c.session.as_mut() {
+            if completed && c.pinned && let Err(e) = session.set_pinned(false) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+            if let Err(e) = session.set_completed(completed) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+        }
+        c.completed = completed;
+        if completed {
+            c.pinned = false;
+            c.unseen_reply = false;
+        }
+        self.sidebar_error = None;
+        if !completed {
+            self.reveal_group(id);
+        }
+    }
+
+    fn set_conversation_pinned(&mut self, id: ConvId, pinned: bool) {
+        let Some(c) = self.conversation_mut(id) else { return };
+        if c.is_remote() || c.is_empty() {
+            return;
+        }
+        if c.pinned == pinned && !(pinned && c.completed) {
+            return;
+        }
+        #[cfg(feature = "live")]
+        if let Some(session) = c.session.as_mut() {
+            if pinned && c.completed && let Err(e) = session.set_completed(false) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+            if let Err(e) = session.set_pinned(pinned) {
+                self.sidebar_error = Some(format!("Couldn't save: {e}"));
+                return;
+            }
+        }
+        c.pinned = pinned;
+        if pinned {
+            c.completed = false;
+        }
+        self.sidebar_error = None;
+        if !pinned {
+            self.reveal_group(id);
+        }
+    }
+
+    fn reveal_group(&mut self, id: ConvId) {
+        let Some(c) = self.conversation(id) else { return };
+        if c.pinned {
+            return;
+        }
+        if c.completed {
+            self.set_completed_open(true);
+            return;
+        }
+        if !self.collapsed_projects.is_empty() {
+            let key = match &c.remote {
+                Some(r) => format!("machine:{}", r.machine),
+                None => c.project.clone().unwrap_or_default(),
+            };
+            self.set_group_collapsed(key, false);
+        }
     }
 
     /// The conversations with something in them, the most recent first.
@@ -1639,6 +2887,16 @@ impl Tasuke {
             .max()
             .unwrap_or(0);
         p.last_used.max(conv_recent)
+    }
+
+    /// Folder roots configured on `project_id`, used for shortening tool log paths.
+    pub fn project_roots(&self, project_id: Option<&str>) -> Vec<String> {
+        let Some(pid) = project_id else { return Vec::new() };
+        self.projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.paths.iter().map(|pp| pp.path.clone()).collect())
+            .unwrap_or_default()
     }
 
     fn max_project_recency(&self) -> Millis {
@@ -1724,6 +2982,191 @@ impl Tasuke {
     /// Look up a project's human display name by slug.
     pub fn project_name<'a>(&'a self, id: &'a str) -> &'a str {
         self.projects.iter().find(|p| p.id == id).map(|p| p.name.as_str()).unwrap_or(id)
+    }
+
+    /// Resolve a browser URL for a conversation's pull request badge: explicit
+    /// `pr.url`, else matching `GitPrDetail.url` from the project's Git rail
+    /// snapshot, else `https://github.com/{slug}/pull/{number}` when the project
+    /// has an `owner/repo` slug.
+    pub fn resolve_pr_url(&self, pr: &PrInfo, project: Option<&ProjectItem>) -> Option<String> {
+        if let Some(url) = pr.url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            return Some(url.to_owned());
+        }
+        if let Some(p) = project {
+            if let Some(url) = self
+                .git_rail
+                .repo_for_project(p)
+                .and_then(|snap| snap.prs.values().find(|d| d.number == pr.number))
+                .and_then(|d| d.url.as_deref())
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            {
+                return Some(url.to_owned());
+            }
+            if let Some(slug) = p
+                .paths
+                .iter()
+                .find_map(|r| r.git_repo.as_deref())
+                .filter(|s| is_owner_repo_slug(s))
+            {
+                return Some(format!("https://github.com/{slug}/pull/{}", pr.number));
+            }
+        }
+        None
+    }
+
+    /// Action triggered when clicking a sidebar PR badge: open the PR URL in
+    /// the browser, or fall back to Git Activity for the thread's project.
+    pub fn pr_click_action(&self, c: &Conversation, project: Option<&ProjectItem>, pr: &PrInfo) -> Option<Msg> {
+        if let Some(url) = self.resolve_pr_url(pr, project) {
+            return Some(Msg::OpenLink(url));
+        }
+        project.map(|p| Msg::GitActivityOpen { project: Some(p.id.clone()) }).or_else(|| {
+            c.project
+                .as_deref()
+                .filter(|pid| self.has_project(pid))
+                .map(|pid| Msg::GitActivityOpen { project: Some(pid.to_owned()) })
+        })
+    }
+
+    /// Effective issue badge for a sidebar conversation:
+    /// 1. Explicit `c.issue` (started from Issues pane or linked via `link_issue`),
+    /// 2. An issue URL referenced in its transcript,
+    /// 3. An issue linked to the conversation's PR (`closingIssuesReferences` / head branch),
+    /// 4. An explicit `#N` / `issue-N` / `gh-N` marker in the conversation title.
+    pub fn effective_issue(
+        &self,
+        c: &Conversation,
+        project: Option<&ProjectItem>,
+        pr: Option<&PrInfo>,
+    ) -> Option<IssueInfo> {
+        use crate::issues::{IssueState, extract_issue_numbers};
+
+        let repo_issues = project.and_then(|p| self.issues.repo_for_project(p));
+        let repo_snap = project.and_then(|p| self.git_rail.repo_for_project(p));
+        let project_slug = repo_issues
+            .and_then(|r| r.repo_slug.as_deref())
+            .or_else(|| repo_snap.and_then(|s| s.repo_slug.as_deref()))
+            .or_else(|| project.and_then(|p| p.paths.first()).and_then(|r| r.git_repo.as_deref()));
+        let pr_num = pr.map(|p| p.number);
+
+        let mut candidate = if let Some(issue) = &c.issue {
+            Some(issue.clone())
+        } else if let Some(link) = c.detected_issue_link() {
+            Some(IssueInfo {
+                number: link.number,
+                state: IssueState::Open,
+                url: Some(link.url),
+                repo: link.repo,
+            })
+        } else if let (Some(pr_info), Some(snap)) = (pr, repo_snap) {
+            snap.prs
+                .values()
+                .find(|d| d.number == pr_info.number)
+                .and_then(|d| d.linked_issues.iter().copied().find(|&n| n != pr_info.number))
+                .map(|number| IssueInfo {
+                    number,
+                    state: IssueState::Open,
+                    url: None,
+                    repo: snap.repo_slug.clone().or_else(|| project_slug.map(str::to_owned)),
+                })
+        } else {
+            None
+        };
+
+        if candidate.is_none() {
+            let from_title = extract_issue_numbers(&c.title);
+            if !from_title.is_empty() {
+                let chosen = if let Some(ri) = repo_issues
+                    && !ri.items.is_empty()
+                {
+                    from_title
+                        .into_iter()
+                        .find(|&n| Some(n) != pr_num && ri.items.iter().any(|item| item.number == n))
+                } else if project.is_some() {
+                    from_title.into_iter().find(|&n| Some(n) != pr_num)
+                } else {
+                    None
+                };
+                if let Some(number) = chosen {
+                    candidate = Some(IssueInfo {
+                        number,
+                        state: IssueState::Open,
+                        url: None,
+                        repo: project_slug.map(str::to_owned),
+                    });
+                }
+            }
+        }
+
+        let mut info = candidate?;
+        let same_repo = match (info.repo.as_deref(), project_slug) {
+            (None, _) | (_, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        };
+        if same_repo
+            && let Some(ri) = repo_issues
+            && let Some(item) = ri.items.iter().find(|i| i.number == info.number)
+        {
+            info.state = item.state;
+            if info.url.is_none() {
+                info.url = item.url.clone();
+            }
+            if info.repo.is_none() {
+                info.repo = ri.repo_slug.clone().or_else(|| project_slug.map(str::to_owned));
+            }
+        }
+        if info.url.is_none()
+            && let Some(slug) = info.repo.as_deref().filter(|s| is_owner_repo_slug(s))
+        {
+            info.url = Some(format!("https://github.com/{slug}/issues/{}", info.number));
+        }
+        Some(info)
+    }
+
+    /// Action triggered when clicking a sidebar issue badge: open Tasuke's
+    /// Issues pane on that project & issue when it matches a registered project,
+    /// otherwise open the issue URL in the browser.
+    pub fn issue_click_action(
+        &self,
+        _c: &Conversation,
+        project: Option<&ProjectItem>,
+        issue: &IssueInfo,
+    ) -> Option<Msg> {
+        let project_matches = |p: &ProjectItem, repo: &str| {
+            p.paths.iter().any(|r| r.git_repo.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(repo)))
+                || self
+                    .issues
+                    .repo_for_project(p)
+                    .and_then(|ri| ri.repo_slug.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+                || self
+                    .git_rail
+                    .repo_for_project(p)
+                    .and_then(|snap| snap.repo_slug.as_deref())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(repo))
+        };
+
+        if let Some(p) = project {
+            let repo_ok = match issue.repo.as_deref() {
+                None => true,
+                Some(repo) => {
+                    let has_any_slug = p.paths.iter().any(|r| r.git_repo.is_some())
+                        || self.issues.repo_for_project(p).and_then(|ri| ri.repo_slug.as_ref()).is_some()
+                        || self.git_rail.repo_for_project(p).and_then(|s| s.repo_slug.as_ref()).is_some();
+                    !has_any_slug || project_matches(p, repo)
+                }
+            };
+            if repo_ok {
+                return Some(Msg::IssuesOpen { project: Some(p.id.clone()), number: Some(issue.number) });
+            }
+        }
+        if let Some(repo) = issue.repo.as_deref()
+            && let Some(matched) = self.projects.iter().find(|p| project_matches(p, repo))
+        {
+            return Some(Msg::IssuesOpen { project: Some(matched.id.clone()), number: Some(issue.number) });
+        }
+        issue.url.clone().map(Msg::OpenLink)
     }
 
     pub fn has_project(&self, id: &str) -> bool {
@@ -1820,6 +3263,7 @@ impl Tasuke {
         for c in &mut self.conversations {
             if c.is_empty()
                 && c.turn.is_none()
+                && c.remote.is_none()
                 && c.draft.text().trim().is_empty()
                 && c.project_set_rev.is_none()
             {
@@ -1838,20 +3282,310 @@ impl Tasuke {
     }
 
     /// The picture at `path`, shrunk: asked for once, then kept.
-    pub fn thumb(&self, path: &PathBuf) -> Option<&Thumb> {
+    pub fn thumb(&self, path: &std::path::Path) -> Option<&Thumb> {
         self.thumbs.get(path)
+    }
+
+    #[cfg(feature = "live")]
+    fn spawn_git_repo_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.git_rail.refreshing {
+            return;
+        }
+        let mut seen = HashSet::new();
+        let mut targets: Vec<(String, HashMap<String, String>)> = Vec::new();
+        for p in &self.projects {
+            for root in &p.paths {
+                if !root.exists || !seen.insert(root.path.clone()) {
+                    continue;
+                }
+                let pr_bases = self
+                    .git_rail
+                    .repos
+                    .get(&root.path)
+                    .map(|snap| {
+                        snap.prs
+                            .iter()
+                            .filter_map(|(head, pr)| pr.base_branch.as_ref().map(|b| (head.clone(), b.clone())))
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default();
+                targets.push((root.path.clone(), pr_bases));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        self.git_rail.refreshing = true;
+        if force {
+            self.git_rail.last_forced_refresh = Some(Instant::now());
+        }
+        let prev_fps = self.git_rail.fingerprints.clone();
+        cx.spawn(move || {
+            let (repos, fingerprints) = crate::live::inspect_git_repos(&targets, &prev_fps, force);
+            Msg::GitReposUpdated { repos, fingerprints }
+        });
+    }
+
+    #[cfg(feature = "live")]
+    fn spawn_git_pr_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.git_rail.pr_refreshing {
+            return;
+        }
+        if !force && self.git_rail.last_pr_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            return;
+        }
+        let mut seen_roots = HashSet::new();
+        let repo_queries: Vec<(String, String)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.paths.iter())
+            .filter(|root| root.exists && root.git_repo.is_some() && seen_roots.insert(root.path.clone()))
+            .take(12)
+            .map(|root| (root.path.clone(), root.git_repo.clone().unwrap_or_default()))
+            .collect();
+        let branch_queries: Vec<(String, String, String)> = self
+            .projects
+            .iter()
+            .filter_map(|p| {
+                let first = p.paths.first()?;
+                if !first.exists {
+                    return None;
+                }
+                let branch = first.git_branch.as_deref()?;
+                if matches!(branch, "main" | "master" | "HEAD") || branch.starts_with("detached@") {
+                    return None;
+                }
+                Some((p.id.clone(), first.path.clone(), branch.to_owned()))
+            })
+            .take(12)
+            .collect();
+        let conv_queries: Vec<(ConvId, String, u64)> = self
+            .conversations
+            .iter()
+            .filter_map(|c| {
+                let (repo, num) = c.detected_pr_ref()?;
+                let repo = repo.or_else(|| {
+                    c.project
+                        .as_deref()
+                        .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                        .and_then(|p| p.paths.first())
+                        .and_then(|root| root.git_repo.clone())
+                })?;
+                Some((c.id, repo, num))
+            })
+            .take(16)
+            .collect();
+        if repo_queries.is_empty() && branch_queries.is_empty() && conv_queries.is_empty() {
+            return;
+        }
+        self.git_rail.pr_refreshing = true;
+        cx.spawn(move || {
+            let (repo_prs, project_prs, conv_prs) =
+                crate::live::refresh_git_prs_batched(&repo_queries, &branch_queries, &conv_queries);
+            Msg::GitRepoPrsUpdated { repo_prs, project_prs, conv_prs }
+        });
+    }
+
+    #[cfg(feature = "live")]
+    fn spawn_git_issues_refresh(&mut self, force: bool, cx: &mut Cx<Msg>) {
+        if !matches!(self.backend, Backend::Live(_)) || self.issues.loading {
+            return;
+        }
+        if !force && self.issues.last_refresh.is_some_and(|t| t.elapsed() < Duration::from_secs(90)) {
+            return;
+        }
+        let mut seen_roots = HashSet::new();
+        let repo_queries: Vec<(String, String)> = self
+            .projects
+            .iter()
+            .flat_map(|p| p.paths.iter())
+            .filter(|root| root.exists && root.git_repo.is_some() && seen_roots.insert(root.path.clone()))
+            .take(12)
+            .map(|root| (root.path.clone(), root.git_repo.clone().unwrap_or_default()))
+            .collect();
+        if repo_queries.is_empty() {
+            return;
+        }
+        self.issues.loading = true;
+        cx.spawn(move || {
+            let (repos, notice) = crate::live::refresh_git_issues(&repo_queries);
+            Msg::GitIssuesUpdated { repos, notice }
+        });
+    }
+
+    fn resolve_issues_project(&self, explicit: Option<String>) -> Option<String> {
+        let is_git_proj = |p: &ProjectItem| {
+            self.issues.repo_for_project(p).is_some()
+                || self.git_rail.repo_for_project(p).is_some()
+                || p.paths.iter().any(|r| r.git_repo.is_some() || r.git_branch.is_some())
+        };
+        if let Some(pid) = explicit
+            && self.projects.iter().any(|p| p.id == pid)
+        {
+            return Some(pid);
+        }
+        if let Some(pid) = self.issues.project.as_deref()
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        if let Page::Conversation(id) = self.page
+            && let Some(pid) = self.conversation(id).and_then(|c| c.project.as_deref())
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        if let Some(pid) = self.git_rail.selected_project.as_deref()
+            && self.projects.iter().any(|p| p.id == pid && is_git_proj(p))
+        {
+            return Some(pid.to_owned());
+        }
+        self.projects.iter().find(|p| is_git_proj(p)).map(|p| p.id.clone())
+    }
+
+    fn enter_issues(&mut self, project: Option<String>, number: Option<u64>, cx: &mut Cx<Msg>) {
+        self.composer_panel = None;
+        self.models.show_origins = false;
+        self.project_picker = None;
+        self.composer_menu = None;
+        self.settings_menu_open = false;
+        if matches!(self.page, Page::Conversation(_)) {
+            self.return_page = Some(self.page);
+            self.prev_rail_open = self.git_rail.open;
+            self.git_rail.open = false;
+        } else if self.page != Page::Issues && self.git_rail.open {
+            self.prev_rail_open = true;
+            self.git_rail.open = false;
+        }
+        self.issues.project = self.resolve_issues_project(project);
+        if let Some(num) = number {
+            self.issues.selected = Some(num);
+            self.issues.query.clear();
+            let is_closed = self
+                .issues
+                .project
+                .as_deref()
+                .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                .and_then(|p| self.issues.repo_for_project(p))
+                .and_then(|r| r.items.iter().find(|i| i.number == num))
+                .is_some_and(|i| i.state == crate::issues::IssueState::Closed);
+            self.issues.filter = if is_closed {
+                crate::issues::IssueFilter::Closed
+            } else {
+                crate::issues::IssueFilter::Open
+            };
+        }
+        self.page = Page::Issues;
+        #[cfg(feature = "live")]
+        self.spawn_git_issues_refresh(false, cx);
+    }
+
+    fn enter_git_activity(&mut self, project: Option<String>, cx: &mut Cx<Msg>) {
+        self.composer_panel = None;
+        self.models.show_origins = false;
+        self.project_picker = None;
+        self.composer_menu = None;
+        self.settings_menu_open = false;
+        if matches!(self.page, Page::Conversation(_)) {
+            self.return_page = Some(self.page);
+            self.prev_rail_open = self.git_rail.open;
+            self.git_rail.open = false;
+        } else if self.page != Page::GitActivity && self.git_rail.open {
+            self.prev_rail_open = true;
+            self.git_rail.open = false;
+        }
+        if let Some(pid) = project {
+            self.git_activity.project = Some(pid);
+        }
+        self.page = Page::GitActivity;
+        #[cfg(feature = "live")]
+        {
+            let force = self.git_rail.repos.is_empty()
+                || self.git_rail.last_local_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            self.spawn_git_repo_refresh(force, cx);
+            self.spawn_git_pr_refresh(false, cx);
+        }
+        let _ = cx;
+    }
+
+    fn leave_page(&mut self, cx: &mut Cx<Msg>) {
+        self.settings_menu_open = false;
+        self.composer_panel = None;
+        self.project_picker = None;
+        self.composer_menu = None;
+        self.voice.recording_shortcut = None;
+        self.voice.shortcut_conflict = None;
+        let target = self
+            .return_page
+            .take()
+            .filter(|p| matches!(p, Page::Conversation(_)))
+            .or_else(|| self.recent().first().map(|c| Page::Conversation(c.id)))
+            .unwrap_or_else(|| Page::Conversation(self.new_conversation_id()));
+        if self.prev_rail_open {
+            self.git_rail.open = true;
+            self.prev_rail_open = false;
+        }
+        self.page = target;
+        if matches!(target, Page::Conversation(_)) {
+            cx.focus("composer");
+        }
+    }
+
+    /// True when the sidebar `‹ Back` button should answer Escape without
+    /// shadowing a higher-priority inline modal/editor Cancel button.
+    pub fn sidebar_back_answers_escape(&self) -> bool {
+        if matches!(self.page, Page::Conversation(_))
+            || self.project_picker.is_some()
+            || self.composer_panel.is_some()
+            || self.connect.is_some()
+            || self.voice.recording_shortcut.is_some()
+        {
+            return false;
+        }
+        if self.page == Page::Projects
+            && (self.project_editor_open || self.project_editing_id.is_some())
+        {
+            return false;
+        }
+        if self.page == Page::Memory && self.looking.edit.is_some() {
+            return false;
+        }
+        true
     }
 
     fn want_thumbs(&mut self, cx: &mut Cx<Msg>) {
         let mut paths: Vec<PathBuf> = std::mem::take(&mut self.wanted);
+        let mut push_path = |p: PathBuf| {
+            if !self.thumbs.contains_key(&p) && !paths.contains(&p) {
+                paths.push(p);
+            }
+        };
         for c in &self.conversations {
+            for att in &c.draft_attachments {
+                if att.is_image() {
+                    push_path(att.path.clone());
+                }
+            }
             for i in &c.transcript.items {
-                if let crate::transcript::Body::Tool(t) = &i.body
-                    && let Some(p) = t.output.as_ref().and_then(|o| o.image.clone())
-                    && !self.thumbs.contains_key(&p)
-                    && !paths.contains(&p)
-                {
-                    paths.push(p);
+                match &i.body {
+                    crate::transcript::Body::Tool(t) => {
+                        if let Some(p) = t.output.as_ref().and_then(|o| o.image.clone()) {
+                            push_path(p);
+                        }
+                    }
+                    crate::transcript::Body::User { attachments, .. } => {
+                        for att in attachments {
+                            if att.is_image() {
+                                push_path(att.path.clone());
+                            }
+                        }
+                    }
+                    crate::transcript::Body::Answer(a) => {
+                        for p in a.doc.image_paths() {
+                            push_path(p);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1875,11 +3609,23 @@ impl Tasuke {
         let now = self.now();
         let Some(c) = self.conversation_mut(id) else { return };
         let mut finished = false;
+        let mut finished_done = false;
         // The model answering (thinking, writing, asking for a tool) means
         // it's loaded.
         let mut answering = false;
         let mut starting = false;
+        let mut tps = None;
+        let mut rate_limit_updates = Vec::new();
         for e in events {
+            if let Event::RateLimitUpdated { snapshot } = &e {
+                rate_limit_updates.push(snapshot.clone());
+            }
+            if let Event::TurnFinished { decode_tps, reason, .. } = &e {
+                tps = *decode_tps;
+                if *reason == crate::agent::FinishReason::Done {
+                    finished_done = true;
+                }
+            }
             if let Event::Notice { text, .. } = &e
                 && text.starts_with("Starting the model server")
             {
@@ -1887,28 +3633,67 @@ impl Tasuke {
             }
             if matches!(e, Event::TurnFinished { .. } | Event::Error { .. }) {
                 finished = true;
+                c.unseen_reply = matches!(e, Event::TurnFinished { reason: crate::agent::FinishReason::Done, .. });
             }
-            if matches!(e, Event::ReasoningDelta { .. } | Event::TextDelta { .. } | Event::ToolCall { .. }) {
+            if matches!(
+                e,
+                Event::ReasoningDelta { .. }
+                    | Event::TextDelta { .. }
+                    | Event::ToolCall { .. }
+                    | Event::UsageUpdate { .. }
+            ) {
                 answering = true;
             }
-            c.transcript.apply(e, now);
+            c.apply_event(e, now);
         }
         c.updated = now;
         let memory_changed = std::mem::take(&mut c.transcript.memory_changed);
-        let tps = c.transcript.decode_tps;
+        let turn_model = c.turn_model.clone();
+        let gui_turn = c.turn.is_some() || c.local_daemon_turn;
+        let want_auto_title = finished_done
+            && gui_turn
+            && c.remote.is_none()
+            && !c.title_manual
+            && !c.title_generated
+            && !c.title_in_flight;
+        let finish_git_refresh = finished && c.remote.is_none() && c.project.is_some();
         if finished {
             c.turn = None;
+            c.local_daemon_turn = false;
+            c.turn_started = None;
         }
-        if let Some(tps) = tps {
-            self.speed = Some(tps);
+        for snap in rate_limit_updates {
+            self.models.rate_limits.upsert(snap);
         }
-        if (finished || answering) && self.chip.state == ModelState::Loading {
-            self.chip.state = ModelState::Ready;
-        } else if starting && !matches!(self.chip.state, ModelState::Missing) {
-            self.chip.state = ModelState::Loading;
+        if gui_turn && turn_model == self.models.current_choice() {
+            if let Some(tps) = tps {
+                self.speed = Some(tps);
+            }
+            if (finished || answering) && self.chip.state == ModelState::Loading {
+                self.chip.state = ModelState::Ready;
+            } else if starting && !matches!(self.chip.state, ModelState::Missing) {
+                self.chip.state = ModelState::Loading;
+            }
+        }
+        if want_auto_title {
+            #[cfg(feature = "live")]
+            if crate::live::generate_title(self, id, false, cx)
+                && let Some(c) = self.conversation_mut(id)
+            {
+                c.title_in_flight = true;
+            }
+            let _ = cx;
         }
         if memory_changed {
             self.reload_notes(cx);
+        }
+        if finish_git_refresh {
+            #[cfg(feature = "live")]
+            self.spawn_git_repo_refresh(true, cx);
+        }
+        if finished {
+            #[cfg(feature = "live")]
+            crate::live::sync_session_links(self, id);
         }
         self.want_thumbs(cx);
     }
@@ -1949,7 +3734,7 @@ impl Tasuke {
         if let Backend::Live(env) = &self.backend
             && let Err(e) = crate::live::save_tools(
                 env,
-                self.tools_panel.auto_approve_default,
+                self.tools_panel.permission_mode_default,
                 self.tools_panel.clipboard_default,
                 &self.tools_panel.config,
             )
@@ -1962,12 +3747,16 @@ impl Tasuke {
         let stuck: Vec<(ConvId, bool)> = self
             .conversations
             .iter()
-            .filter(|c| c.daemon_running)
+            .filter(|c| c.daemon_running && c.remote.is_none())
             .map(|c| (c.id, c.turn.is_none() && c.transcript.busy))
             .collect();
         for (id, was_busy) in stuck {
             if let Some(c) = self.conversation_mut(id) {
                 c.daemon_running = false;
+                c.local_daemon_turn = false;
+                if c.turn.is_none() {
+                    c.turn_started = None;
+                }
             }
             if was_busy {
                 self.apply(
@@ -1978,6 +3767,7 @@ impl Tasuke {
                             text: "Background service stopped before this reply finished.".into(),
                         },
                         Event::TurnFinished {
+                            resolved_model: None,
                             reason: crate::agent::FinishReason::Cancelled,
                             usage: crate::agent::Usage::default(),
                             decode_tps: None,
@@ -2041,6 +3831,7 @@ impl Tasuke {
                     format!("Added Anthropic MCP server {label:?}.")
                 });
             }
+            CloudProvider::Google => {}
         }
         self.save_tools();
     }
@@ -2164,37 +3955,130 @@ impl Tasuke {
         }
     }
 
-    fn send(&mut self, id: ConvId, text: String, cx: &mut Cx<Msg>) {
+    fn send(&mut self, id: ConvId, text: String, attachments: Vec<Attachment>, cx: &mut Cx<Msg>) {
         let text = text.trim().to_owned();
-        if text.is_empty() {
+        if text.is_empty() && attachments.is_empty() {
             return;
         }
         let now = self.now();
+        let remote = self.conversation(id).and_then(|c| c.remote.clone());
+        if let Some(r) = remote {
+            let tools_only = self.machines.by_name(&r.machine).is_some_and(|m| m.reachable && !m.has_model);
+            let mut drop_notice = None;
+            if !attachments.is_empty() {
+                if text.is_empty() {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some("File attachments aren't sent to remote machines yet.".into());
+                    }
+                    return;
+                }
+                drop_notice =
+                    Some("File attachments aren't sent to remote machines yet; sent your message without them.".into());
+            }
+            {
+                let Some(c) = self.conversation_mut(id) else { return };
+                if c.turn.is_some() || c.daemon_running || c.transcript.busy {
+                    return;
+                }
+                if c.title.is_empty() {
+                    c.title = suggested_title_or_short(&text);
+                }
+                c.transcript.user(&text, now);
+                c.turn_model = None;
+                c.draft = EditorContent::new("");
+                c.draft_attachments.clear();
+                c.draft_notice = drop_notice;
+                c.sent += 1;
+                c.updated = now;
+            }
+            if tools_only {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.transcript.apply(
+                        Event::Notice {
+                            level: Level::Warning,
+                            text: format!(
+                                "{} has no model configured. Use a local conversation to run fleet tools on {} instead.",
+                                r.machine, r.machine
+                            ),
+                        },
+                        now,
+                    );
+                }
+                return;
+            }
+            if let Some(c) = self.conversation_mut(id) {
+                c.turn_started = Some(now);
+            }
+            match &self.backend {
+                Backend::Fixture => {
+                    let p = Player::new(fixture::script_for(&text));
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.turn = Some(Turn::Script(p));
+                    }
+                    self.schedule(id, cx);
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+            }
+            return;
+        }
+
         let fixture = self.backend.is_fixture();
         let missing = self.chip.state == ModelState::Missing && !fixture;
         let no_account = match self.chip.state {
             ModelState::NoAccount(p) => Some(p.company()),
             _ => None,
         };
-        let active_project = {
+        let (active_project, reopened) = {
+            let choice = self.models.current_choice();
             let Some(c) = self.conversation_mut(id) else { return };
             if c.turn.is_some() || c.daemon_running || c.transcript.busy {
                 return;
             }
+            let reopened = if c.completed {
+                #[cfg(feature = "live")]
+                if let Some(session) = c.session.as_mut()
+                    && let Err(e) = session.set_completed(false)
+                {
+                    log::warn!("reopening completed session on send: {e}");
+                }
+                c.completed = false;
+                true
+            } else {
+                false
+            };
             if c.title.is_empty() {
-                c.title = title_of(&text);
+                c.title = if !text.is_empty() {
+                    suggested_title_or_short(&text)
+                } else if let Some(first) = attachments.first() {
+                    let prefix = if first.is_image() { "Photo" } else { "Attached" };
+                    if attachments.len() == 1 {
+                        title_of(&format!("{prefix}: {}", first.name))
+                    } else {
+                        title_of(&format!("{prefix}: {} (+{} more)", first.name, attachments.len() - 1))
+                    }
+                } else {
+                    String::new()
+                };
             }
             // The composer moves from the middle of the first page to the
             // window's foot: the next words still go to it.
             if c.is_empty() {
                 cx.focus("composer");
             }
-            c.transcript.user(&text, now);
+            c.transcript.user_with_attachments(&text, attachments.clone(), now);
+            c.turn_model = choice;
             c.draft = EditorContent::new("");
+            c.draft_attachments.clear();
+            c.draft_notice = None;
             c.sent += 1;
             c.updated = now;
-            c.project.clone()
+            (c.project.clone(), reopened)
         };
+        if reopened {
+            self.reveal_group(id);
+        }
+        self.want_thumbs(cx);
         if let Some(pid) = active_project {
             self.record_last_project(&pid);
         }
@@ -2224,6 +4108,9 @@ impl Tasuke {
             }
             return;
         }
+        if let Some(c) = self.conversation_mut(id) {
+            c.turn_started = Some(now);
+        }
         match &self.backend {
             Backend::Fixture => {
                 let p = Player::new(fixture::script_for(&text));
@@ -2236,7 +4123,24 @@ impl Tasuke {
                 self.schedule(id, cx);
             }
             #[cfg(feature = "live")]
-            Backend::Live(_) => crate::live::start(self, id, &text, cx),
+            Backend::Live(_) => {
+                crate::live::start(self, id, &text, &attachments, cx);
+                let want_early_title = !text.trim().is_empty()
+                    && self.models.can_title_in_parallel()
+                    && self.conversation(id).is_some_and(|c| {
+                        !c.is_remote()
+                            && c.session.is_some()
+                            && !c.title_manual
+                            && !c.title_generated
+                            && !c.title_in_flight
+                    });
+                if want_early_title
+                    && crate::live::generate_title(self, id, false, cx)
+                    && let Some(c) = self.conversation_mut(id)
+                {
+                    c.title_in_flight = true;
+                }
+            }
         }
     }
 
@@ -2254,6 +4158,25 @@ impl Tasuke {
             let server = env.server();
             cx.spawn(move || Msg::Polled(Box::new(crate::server::poll(&server))));
             cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+            if !self.suspended {
+                if self.git_rail.open {
+                    let force = self
+                        .git_rail
+                        .last_forced_refresh
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(30));
+                    self.spawn_git_repo_refresh(force, cx);
+                    self.spawn_git_pr_refresh(false, cx);
+                } else if self
+                    .git_rail
+                    .last_local_refresh
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(20))
+                {
+                    self.spawn_git_repo_refresh(false, cx);
+                }
+                if self.page == Page::Machines {
+                    self.refresh_machines_telemetry_if_live(false, cx);
+                }
+            }
         }
         let _ = cx;
     }
@@ -2309,42 +4232,32 @@ impl Tasuke {
     }
 
     fn use_model(&mut self, id: ModelId) {
-        let name = self.models.catalog.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| id.0.clone());
-        if self.chip.name != name {
-            // The last turn's speed was another model's.
-            self.speed = None;
-        }
-        self.chip = Chip { name, state: ModelState::Asleep };
-        #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_model(env, &id);
-        }
-        self.models.in_use = Some(id);
-        self.models.cloud = None;
+        self.select_model(ModelChoice::Local(id));
     }
 
-    /// Make a cloud model Tasuke's, through the person's account.
     pub(crate) fn use_cloud(&mut self, r: CloudModelRef) {
-        let name = self.models.cloud_name(&r);
-        if self.chip.name != name {
-            self.speed = None;
+        self.select_model(ModelChoice::Cloud(r));
+    }
+
+    pub(crate) fn sync_peer_models(&mut self) {
+        let mut next: Vec<(String, tasuke_models::SharedModelInfo)> = Vec::new();
+        for m in &self.machines.machines {
+            if !m.reachable || m.shared_models_port.is_none() {
+                continue;
+            }
+            for sm in &m.shared_models {
+                next.push((m.name.clone(), sm.clone()));
+            }
         }
-        let state = if self.models.account(r.provider).connected() {
-            ModelState::Cloud(r.provider)
-        } else {
-            ModelState::NoAccount(r.provider)
-        };
-        self.chip = Chip { name, state };
-        #[cfg(feature = "live")]
-        if let Backend::Live(env) = &self.backend {
-            crate::live::save_cloud(env, &r);
-        }
-        self.models.in_use = None;
-        self.models.cloud = Some(r);
+        self.models.peer_models = next;
     }
 
     /// The chip, after an account came or went.
     fn account_changed(&mut self) {
+        let accounts = &self.models.accounts;
+        self.models
+            .expanded_cloud_providers
+            .retain(|p| accounts.iter().any(|(q, a)| q == p && a.connected()));
         if let Some(r) = &self.models.cloud {
             let p = r.provider;
             self.chip.state =
@@ -2421,7 +4334,18 @@ impl Program for Tasuke {
     type Msg = Msg;
 
     fn info(&self) -> AppInfo {
-        AppInfo::new(APP_ID, "Tasuke", "Assistant").icon(Icon::MessageSquare)
+        // Aizome focuses a running window by ID before spawning a launcher.
+        // Keep the development shortcut independent of the installed app.
+        let (id, name) = if self.build.as_ref().is_some_and(|b| b.development()) {
+            ("org.aizome.TasukeDev", "Tasuke Dev")
+        } else {
+            (APP_ID, "Tasuke")
+        };
+        let info = AppInfo::new(id, name, "Assistant").icon(Icon::MessageSquare);
+        match &self.build {
+            Some(build) => info.version(build.version.clone()),
+            None => info,
+        }
     }
 
     fn launched(&mut self, cx: &mut Cx<Msg>) {
@@ -2454,15 +4378,23 @@ impl Program for Tasuke {
             Page::Conversation(id) => Some(id),
             _ => None,
         };
-        let busy = current.and_then(|id| self.conversation(id)).is_some_and(|c| c.turn.is_some() || c.daemon_running);
+        let conv = current.and_then(|id| self.conversation(id));
+        let busy = conv.is_some_and(|c| c.turn.is_some() || c.daemon_running);
+        let is_remote = conv.is_some_and(Conversation::is_remote);
         let mut file = Menu::new("File")
             .item(MenuItem::new("New conversation", Msg::NewConversation).shortcut(Shortcut::cmd('N')));
         if let Some(id) = current {
-            if !self.projects.is_empty() {
-                file = file.item(
-                    MenuItem::new("Switch project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
-                        .shortcut(Shortcut::cmd('K')),
-                );
+            file = file.item(MenuItem::new("Switch Machine…", Msg::MachinePickerOpen(id)).shortcut(Shortcut::cmd('E').shift()));
+            if !is_remote {
+                file = file.item(MenuItem::new("Switch Model…", Msg::ModelPickerOpen).shortcut(Shortcut::cmd('M').shift()));
+                file =
+                    file.item(MenuItem::new("Attach Photos or Files…", Msg::AttachPick(id)).shortcut(Shortcut::cmd('O')));
+                if !self.projects.is_empty() {
+                    file = file.item(
+                        MenuItem::new("Switch Project…", Msg::ProjectPickerOpen(ProjectPickerTarget::Conversation(id)))
+                            .shortcut(Shortcut::cmd('K')),
+                    );
+                }
             }
             file =
                 file.separator().item(MenuItem::new("Stop", Msg::Stop(id)).shortcut(Shortcut::cmd('.')).enabled(busy));
@@ -2485,21 +4417,41 @@ impl Program for Tasuke {
         }
         // ❖⇧3 to ❖⇧5 are the desktop's, for screenshots.
         let go = Menu::new("Go")
-            .item(MenuItem::new("Settings", Msg::Show(Page::Models)).shortcut(Shortcut::cmd(',')))
-            .separator()
-            .item(MenuItem::new("Model", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1')))
-            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('2')))
-            .item(MenuItem::new("Voice", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('3')))
-            .item(MenuItem::new("Permissions", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('4')))
-            .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('5')))
-            .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('6')))
-            .separator()
-            .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('7')));
-        MenuBar::standard(&self.info()).with_file_menu(file).with_menu(go)
+            .item(MenuItem::new("Projects", Msg::Show(Page::Projects)).shortcut(Shortcut::cmd('0').shift()))
+            .item(MenuItem::new("Machines", Msg::Show(Page::Machines)).shortcut(Shortcut::cmd('6').shift()))
+            .item(MenuItem::new("Models", Msg::Show(Page::Models)).shortcut(Shortcut::cmd('1').shift()))
+            .item(MenuItem::new("Usage & Limits", Msg::Show(Page::Usage)).shortcut(Shortcut::cmd('U')))
+            .item(MenuItem::new("Voice & HUD", Msg::Show(Page::Voice)).shortcut(Shortcut::cmd('2').shift()))
+            .item(MenuItem::new("Memory", Msg::Show(Page::Memory)).shortcut(Shortcut::cmd('3').shift()))
+            .item(MenuItem::new("Compare Models", Msg::Show(Page::Compare)).shortcut(Shortcut::cmd('4').shift()))
+            .item(MenuItem::new("Tools", Msg::Show(Page::Tools)).shortcut(Shortcut::cmd('5').shift()))
+            .item(MenuItem::new("Prompt", Msg::Show(Page::Prompt)).shortcut(Shortcut::cmd('7').shift()))
+            .item(MenuItem::new("Git Activity", Msg::GitActivityOpen { project: None }).shortcut(Shortcut::cmd('G').shift()))
+            .item(MenuItem::new("Issues", Msg::IssuesOpen { project: None, number: None }).shortcut(Shortcut::cmd('I').shift()));
+        let rail_label = if self.git_rail.open { "Hide Git Rail" } else { "Show Git Rail" };
+        let mut view_menu = Menu::new("View")
+            .item(MenuItem::new(rail_label, Msg::GitRailToggle).shortcut(Shortcut::cmd(']')));
+        if !self.projects.is_empty() {
+            view_menu = view_menu.item(MenuItem::new("Refresh Git Status", Msg::GitRailRefresh));
+        }
+        MenuBar::standard(&self.info()).with_file_menu(file).with_menu(view_menu).with_menu(go)
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
+        let page = self.page;
         self.handle(msg, cx);
+        if page != self.page || self.project_picker.is_some() || self.connect.is_some() {
+            self.composer_panel = None;
+            self.settings_menu_open = false;
+        }
+        if self.composer_panel.is_some() {
+            self.settings_menu_open = false;
+        }
+        if let Page::Conversation(id) = self.page
+            && let Some(c) = self.conversation_mut(id)
+        {
+            c.unseen_reply = false;
+        }
         let title = self.window_title();
         if title != self.title
             && let Some(w) = self.window
@@ -2531,27 +4483,58 @@ impl Tasuke {
         let page = match (self.first_run.is_some(), self.page) {
             (true, _) => None,
             (_, Page::Projects) => Some("Projects".to_owned()),
-            (_, Page::Models) => Some("Model".to_owned()),
-            (_, Page::Voice) => Some("Voice".to_owned()),
+            (_, Page::Machines) => Some("Machines".to_owned()),
+            (_, Page::Models) => Some("Models".to_owned()),
+            (_, Page::Usage) => Some("Usage & Limits".to_owned()),
+            (_, Page::Voice) => Some("Voice & HUD".to_owned()),
             (_, Page::Memory) => Some("Memory".to_owned()),
             (_, Page::Prompt) => Some("System Prompt".to_owned()),
             (_, Page::Backup) => Some("A Backup of the Memory".to_owned()),
             (_, Page::Table) => self.looking.table.as_ref().map(|t| t.name.clone()),
             (_, Page::Tools) => Some("Permissions".to_owned()),
+            (_, Page::Issues) => Some("Issues".to_owned()),
+            (_, Page::GitActivity) => Some("Git Activity".to_owned()),
             (_, Page::Compare) => Some("Compare Models".to_owned()),
-            (_, Page::Conversation(id)) => self.conversation(id).map(|c| c.title.clone()).filter(|t| !t.is_empty()),
+            (_, Page::Conversation(id)) => self.conversation(id).and_then(|c| {
+                if !c.title.is_empty() {
+                    Some(c.title.clone())
+                } else {
+                    c.remote.as_ref().map(|r| format!("On {}", r.machine))
+                }
+            }),
         };
+        let name = if self.build.as_ref().is_some_and(|b| b.development()) { "Tasuke DEV" } else { "Tasuke" };
         match page {
-            Some(p) => format!("{p} — Tasuke"),
-            None => "Tasuke".to_owned(),
+            Some(p) => format!("{p} — {name}"),
+            None => name.to_owned(),
         }
     }
 
     fn handle(&mut self, msg: Msg, cx: &mut Cx<Msg>) {
         match msg {
             Msg::Show(page) => {
+                if page == Page::Issues {
+                    self.enter_issues(None, None, cx);
+                    return;
+                }
+                if page == Page::GitActivity {
+                    self.enter_git_activity(None, cx);
+                    return;
+                }
+                self.composer_panel = None;
+                self.models.show_origins = false;
                 self.project_picker = None;
                 self.composer_menu = None;
+                self.settings_menu_open = false;
+                if matches!(self.page, Page::Conversation(_)) && !matches!(page, Page::Conversation(_)) {
+                    self.return_page = Some(self.page);
+                } else if matches!(page, Page::Conversation(_)) {
+                    self.return_page = None;
+                    if self.prev_rail_open {
+                        self.git_rail.open = true;
+                        self.prev_rail_open = false;
+                    }
+                }
                 if page != Page::Voice {
                     self.voice.recording_shortcut = None;
                     self.voice.shortcut_conflict = None;
@@ -2567,19 +4550,135 @@ impl Tasuke {
                     self.read_prompt(cx);
                 }
                 if let Page::Conversation(cid) = page {
-                    if let Some(pid) = self.conversation(cid).and_then(|c| c.project.clone()) {
+                    if self.conversation(cid).is_some_and(|c| !c.is_busy() && !c.needs_you()) {
+                        self.reveal_group(cid);
+                    }
+                    if let Some(pid) = self
+                        .conversation(cid)
+                        .filter(|c| !c.is_remote())
+                        .and_then(|c| c.project.clone())
+                    {
                         self.record_last_project(&pid);
                     }
                     cx.focus("composer");
                 }
                 #[cfg(feature = "live")]
-                if page == Page::Voice && matches!(self.backend, Backend::Live(_)) {
-                    cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                if let Backend::Live(env) = &self.backend {
+                    if page == Page::Voice {
+                        cx.spawn(|| Msg::VoiceStatusPolled(Box::new(crate::live::poll_voice())));
+                    } else if page == Page::Usage {
+                        self.refresh_usage_if_live(cx, Some(false));
+                    } else if page == Page::Machines {
+                        let stale = self
+                            .machines
+                            .last_checked
+                            .is_none_or(|t| self.now().saturating_sub(t) >= 15_000);
+                        if stale && !self.machines.loading {
+                            self.machines.loading = true;
+                            self.machines.error = None;
+                            let paths = env.paths.clone();
+                            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths, false)));
+                        } else {
+                            self.refresh_machines_telemetry_if_live(false, cx);
+                        }
+                    }
                 }
             }
+            Msg::Rename(id) => {
+                if self.conversation(id).is_some_and(Conversation::is_remote) {
+                    return;
+                }
+                self.reveal_group(id);
+                if let Some(c) = self.conversation(id) {
+                    self.rename_draft = c.title.clone();
+                    self.renaming = Some(id);
+                    self.rename_error = None;
+                    cx.focus("rename-session");
+                }
+            }
+            Msg::RenameDraft(value) => {
+                self.rename_draft = value;
+                self.rename_error = None;
+            }
+            Msg::RenameCancel => self.renaming = None,
+            Msg::RenameSave => {
+                let Some(id) = self.renaming else { return };
+                let name = self.rename_draft.trim().to_owned();
+                if name.is_empty() || name.contains(char::is_control) || name.chars().count() > 100 {
+                    self.rename_error = Some("Use 1–100 characters on one line.".into());
+                    return;
+                }
+                if let Some(c) = self.conversation_mut(id) {
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut()
+                        && let Err(e) = session.rename(&name)
+                    {
+                        self.rename_error = Some(format!("Couldn't save: {e}"));
+                        return;
+                    }
+                    c.title = name;
+                    c.title_manual = true;
+                    c.title_generated = true;
+                }
+                self.renaming = None;
+            }
+            Msg::RegenerateTitle(id) => {
+                let can_regen = self.conversation(id).is_some_and(|c| !c.is_remote() && !c.is_empty());
+                if !can_regen {
+                    return;
+                }
+                #[cfg(feature = "live")]
+                if matches!(self.backend, Backend::Live(_))
+                    && crate::live::generate_title(self, id, true, cx)
+                    && let Some(c) = self.conversation_mut(id)
+                {
+                    c.title_in_flight = true;
+                }
+                let _ = cx;
+            }
+            Msg::TitleGenerated(id, title, force) => {
+                let renaming = self.renaming == Some(id);
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title_in_flight = false;
+                    if !renaming && (force || !c.title_manual) {
+                        #[cfg(feature = "live")]
+                        if let Some(session) = c.session.as_mut()
+                            && let Ok(false) = session.set_auto_title(&title, force)
+                        {
+                            return;
+                        }
+                        c.title = title;
+                        c.title_generated = true;
+                        if force {
+                            c.title_manual = false;
+                        }
+                    }
+                }
+            }
+            Msg::TitleFailed(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title_in_flight = false;
+                }
+            }
+            Msg::SetCompleted(id, completed) => {
+                self.set_conversation_completed(id, completed);
+            }
+            Msg::SetPinned(id, pinned) => {
+                self.set_conversation_pinned(id, pinned);
+            }
+            Msg::ToggleCompletedSection => {
+                self.set_completed_open(!self.completed_open);
+            }
             Msg::NewConversation => {
+                self.composer_panel = None;
                 self.project_picker = None;
                 self.composer_menu = None;
+                self.settings_menu_open = false;
+                self.return_page = None;
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
                 let id = self.new_conversation_id();
                 self.page = Page::Conversation(id);
                 cx.focus("composer");
@@ -2587,17 +4686,172 @@ impl Tasuke {
             Msg::Edit(id, action) => {
                 if let Some(c) = self.conversation_mut(id) {
                     c.draft.perform(action);
+                    c.draft_notice = None;
+                }
+            }
+            Msg::Paste(id, plain_only) => {
+                let read = cx.clipboard_read();
+                cx.spawn(move || Msg::PasteReady(id, attachments::read_clipboard_paste(&read, plain_only)));
+            }
+            Msg::PasteReady(id, outcome) => {
+                let mut need_thumbs = false;
+                if let Some(c) = self.conversation_mut(id) {
+                    match outcome {
+                        PasteOutcome::Text(text) => {
+                            let current_text = c.draft.text();
+                            let sel = c.draft.selection();
+                            if let Some(edit) = crate::widgets::lists::paste_url_over_selection(&current_text, sel, &text) {
+                                let end = edit.range.start + edit.text.chars().count();
+                                c.draft.perform(EditorAction::Replace { range: edit.range, text: edit.text });
+                                if edit.selection != aizome_kit::editor::Selection::caret(end) {
+                                    c.draft.perform(EditorAction::Select(edit.selection));
+                                }
+                            } else {
+                                c.draft.perform(EditorAction::Paste(text));
+                            }
+                            c.draft_notice = None;
+                            cx.focus("composer");
+                        }
+                        PasteOutcome::Attachments { items, notice } => {
+                            if c.is_remote() {
+                                c.draft_notice =
+                                    Some("File attachments are only available in local conversations.".into());
+                            } else {
+                                for att in items {
+                                    if !c.draft_attachments.iter().any(|existing| existing.path == att.path) {
+                                        if att.is_image() {
+                                            need_thumbs = true;
+                                        }
+                                        c.draft_attachments.push(att);
+                                    }
+                                }
+                                c.draft_notice = notice;
+                                cx.focus("composer");
+                            }
+                        }
+                        PasteOutcome::Error(err) => {
+                            c.draft_notice = Some(err);
+                        }
+                        PasteOutcome::Empty => {}
+                    }
+                }
+                if need_thumbs {
+                    self.want_thumbs(cx);
+                }
+            }
+            Msg::Drop(id, dropped) => {
+                let paths = attachments::parse_file_urls(&dropped.urls);
+                if !paths.is_empty() {
+                    if self.conversation(id).is_some_and(Conversation::is_remote) {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.draft_notice =
+                                Some("File attachments are only available in local conversations.".into());
+                        }
+                    } else {
+                        cx.spawn(move || {
+                            let (items, notice) = attachments::attachments_from_paths(paths);
+                            if !items.is_empty() {
+                                Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                            } else if let Some(msg) = notice {
+                                Msg::PasteReady(id, PasteOutcome::Error(msg))
+                            } else {
+                                Msg::PasteReady(id, PasteOutcome::Empty)
+                            }
+                        });
+                    }
+                } else if let Some(text) = dropped.text.filter(|t| !t.is_empty()) {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft.perform(EditorAction::Paste(text));
+                        c.draft_notice = None;
+                        cx.focus("composer");
+                    }
+                }
+            }
+            Msg::AttachPick(id) => {
+                if self.conversation(id).is_some_and(Conversation::is_remote) {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some("File attachments are only available in local conversations.".into());
+                    }
+                    return;
+                }
+                let initial = self
+                    .conversation(id)
+                    .and_then(|c| c.project.as_deref())
+                    .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                    .and_then(|p| p.paths.first())
+                    .map(|p| PathBuf::from(&p.path));
+                match &self.backend {
+                    Backend::Fixture => {
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.draft_notice = Some("Attach photos or files by pasting (❖V) or dropping them here.".into());
+                        }
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        cx.spawn(move || {
+                            let res = crate::live::pick_files_with_hako(
+                                initial,
+                                "Attach photos or files",
+                                "Attach",
+                            );
+                            Msg::AttachPicked(id, res)
+                        });
+                    }
+                }
+            }
+            Msg::AttachPicked(id, res) => match res {
+                Ok(paths) if paths.is_empty() => {}
+                Ok(paths) => {
+                    cx.spawn(move || {
+                        let (items, notice) = attachments::attachments_from_paths(paths);
+                        if !items.is_empty() {
+                            Msg::PasteReady(id, PasteOutcome::Attachments { items, notice })
+                        } else if let Some(msg) = notice {
+                            Msg::PasteReady(id, PasteOutcome::Error(msg))
+                        } else {
+                            Msg::PasteReady(id, PasteOutcome::Empty)
+                        }
+                    });
+                }
+                Err(e) => {
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.draft_notice = Some(e);
+                    }
+                }
+            },
+            Msg::AttachRemove(id, idx) => {
+                if let Some(c) = self.conversation_mut(id)
+                    && idx < c.draft_attachments.len()
+                {
+                    let removed = c.draft_attachments.remove(idx);
+                    if removed.staged {
+                        let _ = std::fs::remove_file(&removed.path);
+                    }
+                }
+            }
+            Msg::DismissDraftNotice(id) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.draft_notice = None;
                 }
             }
             Msg::Send(id) => {
-                let text = self.conversation(id).map(|c| c.draft.text()).unwrap_or_default();
-                self.send(id, text, cx);
+                let (text, atts) = self
+                    .conversation(id)
+                    .map(|c| (c.draft.text(), c.draft_attachments.clone()))
+                    .unwrap_or_default();
+                self.send(id, text, atts, cx);
             }
-            Msg::Suggest(id, text) => self.send(id, text, cx),
-            Msg::ComposerMenu(which) => self.composer_menu = which,
+            Msg::Suggest(id, text) => self.send(id, text, Vec::new(), cx),
+            Msg::ComposerMenu(which) => {
+                if which.is_some() {
+                    self.composer_panel = None;
+                }
+                self.composer_menu = which;
+            }
             Msg::ConversationSearch(words) => self.conversation_search = words,
             Msg::Stop(id) => {
                 let now = self.now();
+                let stream = self.stream.clone();
                 let Some(c) = self.conversation_mut(id) else { return };
                 match c.turn.as_mut() {
                     Some(Turn::Script(p)) => {
@@ -2606,21 +4860,43 @@ impl Tasuke {
                             c.transcript.apply(e, now);
                         }
                         c.turn = None;
+                        c.turn_started = None;
                     }
                     #[cfg(feature = "live")]
                     Some(Turn::Live(l)) => l.cancel(),
                     None => {
-                        #[cfg(feature = "live")]
-                        if c.daemon_running
-                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
-                        {
-                            crate::live::daemon_cancel(sid);
+                        if let Some(r) = c.remote.as_mut() {
+                            if c.daemon_running {
+                                #[cfg(feature = "live")]
+                                if let Some(sid) = r.session_id.clone() {
+                                    crate::live::remote_cancel(id, r.address.clone(), sid, stream);
+                                } else {
+                                    r.starting = false;
+                                    c.daemon_running = false;
+                                    c.turn_started = None;
+                                }
+                                #[cfg(not(feature = "live"))]
+                                {
+                                    let _ = (r, stream);
+                                }
+                            }
+                        } else {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                            {
+                                crate::live::daemon_cancel(sid);
+                            }
                         }
                     }
                 }
             }
             Msg::Retry(id) => {
-                let Some(text) = self.conversation(id).and_then(|c| c.transcript.last_prompt()).map(str::to_owned)
+                let choice = self.models.current_choice();
+                let Some((text, atts)) = self
+                    .conversation(id)
+                    .and_then(|c| c.transcript.last_user())
+                    .map(|(t, a)| (t.to_owned(), a.to_vec()))
                 else {
                     return;
                 };
@@ -2629,8 +4905,47 @@ impl Tasuke {
                 if self.conversation(id).is_none_or(|c| c.turn.is_some() || c.daemon_running) {
                     return;
                 }
+                if let Some(r) = self.conversation(id).and_then(|c| c.remote.clone()) {
+                    if self.machines.by_name(&r.machine).is_some_and(|m| m.reachable && !m.has_model) {
+                        let now = self.now();
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.transcript.apply(
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!(
+                                        "{} has no model configured. Use a local conversation to run fleet tools on {} instead.",
+                                        r.machine, r.machine
+                                    ),
+                                },
+                                now,
+                            );
+                        }
+                        return;
+                    }
+                    let now = self.now();
+                    if let Some(c) = self.conversation_mut(id) {
+                        c.turn_model = None;
+                        c.turn_started = Some(now);
+                    }
+                    match &self.backend {
+                        Backend::Fixture => {
+                            if let Some(c) = self.conversation_mut(id) {
+                                c.turn = Some(Turn::Script(Player::new(fixture::script_for(&text))));
+                            }
+                            self.schedule(id, cx);
+                        }
+                        #[cfg(feature = "live")]
+                        Backend::Live(_) => crate::live::start_remote(self, id, &text, cx),
+                    }
+                    return;
+                }
                 if let Some(pid) = self.conversation(id).and_then(|c| c.project.clone()) {
                     self.record_last_project(&pid);
+                }
+                let now = self.now();
+                if let Some(c) = self.conversation_mut(id) {
+                    c.turn_model = choice;
+                    c.turn_started = Some(now);
                 }
                 if self.chip.state == ModelState::Asleep || self.chip.state == ModelState::Off {
                     self.chip.state = ModelState::Loading;
@@ -2643,16 +4958,17 @@ impl Tasuke {
                         self.schedule(id, cx);
                     }
                     #[cfg(feature = "live")]
-                    Backend::Live(_) => crate::live::start(self, id, &text, cx),
+                    Backend::Live(_) => crate::live::start(self, id, &text, &atts, cx),
                 }
             }
             Msg::Decide(id, call, decision) => {
-                let (sent, active_project) = {
+                let stream = self.stream.clone();
+                let (sent, active_project, is_remote) = {
                     let Some(c) = self.conversation_mut(id) else { return };
                     let Some(sent) = c.transcript.decide(&call, decision) else { return };
-                    (sent, c.project.clone())
+                    (sent, c.project.clone(), c.is_remote())
                 };
-                if let Some(pid) = active_project {
+                if !is_remote && let Some(pid) = active_project {
                     self.record_last_project(&pid);
                 }
                 let Some(c) = self.conversation_mut(id) else { return };
@@ -2664,11 +4980,22 @@ impl Tasuke {
                     #[cfg(feature = "live")]
                     Some(Turn::Live(l)) => l.decide(&call, sent),
                     None => {
-                        #[cfg(feature = "live")]
-                        if c.daemon_running
-                            && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
-                        {
-                            crate::live::daemon_decide(sid, call, sent);
+                        if let Some(r) = c.remote.as_ref() {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = r.session_id.clone()
+                            {
+                                crate::live::remote_decide(id, r.address.clone(), sid, call, sent, stream);
+                            }
+                            #[cfg(not(feature = "live"))]
+                            let _ = (r, stream);
+                        } else {
+                            #[cfg(feature = "live")]
+                            if c.daemon_running
+                                && let Some(sid) = c.session.as_ref().map(|s| s.id().clone())
+                            {
+                                crate::live::daemon_decide(sid, call, sent);
+                            }
                         }
                     }
                 }
@@ -2680,60 +5007,137 @@ impl Tasuke {
                     c.open.insert(key);
                 }
             }
+            Msg::SetRunFilter(id, key, filter) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    if filter == crate::fold::WorkFilter::All {
+                        c.run_filters.remove(&key);
+                    } else {
+                        c.run_filters.insert(key, filter);
+                    }
+                }
+            }
+            Msg::OpenRunFiltered(id, key, filter) => {
+                if let Some(c) = self.conversation_mut(id) {
+                    c.open.insert(key);
+                    if filter == crate::fold::WorkFilter::All {
+                        c.run_filters.remove(&key);
+                    } else {
+                        c.run_filters.insert(key, filter);
+                    }
+                }
+            }
             Msg::Read(id, r) => {
                 if let Some(c) = self.conversation_mut(id) {
                     c.reading = r;
                 }
             }
             Msg::Act(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.act = on;
-                    if !on {
-                        c.auto_approve = false;
-                    }
-                }
+                let mode = if on {
+                    self.conversation(id).map_or(PermissionMode::Manual, |c| c.permission_mode)
+                } else {
+                    PermissionMode::Manual
+                };
+                self.apply_chat_permission(id, PermissionChange::Mode { act: on, mode });
             }
             Msg::AutoApprove(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.auto_approve = on;
-                    if on {
-                        c.act = true;
-                    }
+                let mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
+                let act = on || self.conversation(id).is_some_and(|c| c.act);
+                self.apply_chat_permission(id, PermissionChange::Mode { act, mode });
+            }
+            Msg::ModelPickerOpen => {
+                if self.first_run.is_some()
+                    || !matches!(self.page, Page::Conversation(id) if self.conversation(id).is_some_and(|c| !c.is_remote()))
+                {
+                    return;
+                }
+                if matches!(self.composer_panel, Some(ComposerPanel::Models(_))) {
+                    self.close_composer_panel(cx);
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                let current = self.models.current_choice();
+                self.composer_panel = Some(ComposerPanel::Models(ModelPicker::for_current(current.as_ref())));
+                cx.focus("model-picker-search");
+            }
+            Msg::ModelPickerProvider(provider) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.provider = provider;
+                    p.query.clear();
+                    p.highlighted = 0;
+                    p.hovered = None;
+                    p.error = None;
+                    cx.focus("model-picker-search");
                 }
             }
+            Msg::PermissionsOpen(id) => {
+                if self.page != Page::Conversation(id) {
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Permissions(id));
+                cx.focus("composer-mode");
+            }
+            Msg::ContextOpen(id) => {
+                if self.page != Page::Conversation(id) {
+                    return;
+                }
+                if matches!(self.composer_panel, Some(ComposerPanel::Context(cur)) if cur == id) {
+                    self.composer_panel = None;
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Context(id));
+            }
+            Msg::ComposerPanelClose => self.close_composer_panel(cx),
+            Msg::ModelPickerQuery(query) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.query = query;
+                    p.highlighted = 0;
+                    p.hovered = None;
+                }
+            }
+            Msg::ModelPickerMove(delta) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    let len = self.models.picker_rows_for(p.provider, &p.query).len();
+                    p.highlighted = p.highlighted.saturating_add_signed(delta as isize).min(len.saturating_sub(1));
+                    p.hovered = None;
+                }
+            }
+            Msg::ModelPickerHover(row) => {
+                if let Some(ComposerPanel::Models(p)) = &mut self.composer_panel {
+                    p.hovered = row;
+                }
+            }
+            Msg::ModelPickerSubmit => {
+                if let Some(ComposerPanel::Models(p)) = &self.composer_panel
+                    && let Some(row) = self.models.picker_rows_for(p.provider, &p.query).get(p.highlighted)
+                {
+                    self.pick_model(row.action.clone(), cx);
+                }
+            }
+            Msg::ModelPickerSelect(action) => self.pick_model(action, cx),
+            Msg::SetThinkingEffort(effort) => self.set_thinking_effort(effort),
             Msg::CommandMode(id, mode) => {
                 self.composer_menu = None;
-                if let Some(c) = self.conversation_mut(id) {
-                    match mode {
-                        0 => {
-                            c.act = false;
-                            c.auto_approve = false;
-                        }
-                        2 => {
-                            c.act = true;
-                            c.auto_approve = true;
-                        }
-                        _ => {
-                            c.act = true;
-                            c.auto_approve = false;
-                        }
-                    }
-                }
+                let (act, permission_mode) = match mode {
+                    0 => (false, PermissionMode::Manual),
+                    2 => (true, PermissionMode::Auto),
+                    3 => (true, PermissionMode::Bypass),
+                    _ => (true, PermissionMode::Manual),
+                };
+                self.apply_chat_permission(id, PermissionChange::Mode { act, mode: permission_mode });
             }
             Msg::ScreenVision(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.screen_vision = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Screen(on));
             }
             Msg::Clipboard(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.clipboard = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Clipboard(on));
             }
             Msg::Desktop(id, on) => {
-                if let Some(c) = self.conversation_mut(id) {
-                    c.desktop = on;
-                }
+                self.apply_chat_permission(id, PermissionChange::Desktop(on));
             }
             Msg::Step(id, generation) => {
                 let Some(c) = self.conversation_mut(id) else { return };
@@ -2768,20 +5172,411 @@ impl Tasuke {
                 self.last_poll = Some(Instant::now());
                 let in_use = self.models.in_use.clone();
                 let installed = in_use.as_ref().is_some_and(|id| self.models.install(id) == Install::Installed);
-                let busy = self.conversations.iter().any(|c| c.turn.is_some() || c.daemon_running);
-                // A cloud model's state is its account's, not the server's.
-                if self.models.cloud.is_none() {
+                let current = self.models.current_choice();
+                let busy = self
+                    .conversations
+                    .iter()
+                    .any(|c| c.remote.is_none() && ((c.turn.is_some() && c.turn_model == current) || c.daemon_running));
+                // A cloud or peer-hosted model's state isn't the local llama-server's.
+                if self.models.cloud.is_none() && self.models.peer_host.is_none() {
                     self.chip.state = crate::server::chip_state(&p, in_use.as_ref(), installed, busy, self.chip.state);
                 }
                 let name = self.chip.name.clone();
+                let local_in_use = in_use.as_ref().filter(|_| self.models.peer_host.is_none());
                 self.models.server =
-                    crate::server::line(&p, in_use.as_ref().map(|id| (id, name.as_str())), self.models.idle_minutes);
+                    crate::server::line(&p, local_in_use.map(|id| (id, name.as_str())), self.models.idle_minutes);
             }
             #[cfg(feature = "live")]
-            Msg::Loaded(l) => crate::live::loaded(self, *l, cx),
+            Msg::Loaded(l) => {
+                crate::live::loaded(self, *l, cx);
+                self.want_thumbs(cx);
+                self.spawn_git_repo_refresh(true, cx);
+                self.spawn_git_pr_refresh(true, cx);
+                self.spawn_git_issues_refresh(false, cx);
+            }
+            Msg::GitPrsUpdated { project_prs, conv_prs } => {
+                for (pid, pr) in project_prs {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+                        && let Some(first) = p.paths.first_mut()
+                    {
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &first.git_pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        first.git_pr = Some(next);
+                    }
+                }
+                for (cid, pr) in conv_prs {
+                    if let Some(c) = self.conversation_mut(cid) {
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &c.pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        c.pr = Some(next);
+                    }
+                }
+            }
+            Msg::GitRailToggle => {
+                self.settings_menu_open = false;
+                let opening = !self.git_rail.open;
+                self.git_rail.open = opening;
+                if opening {
+                    let active_git_pid = match self.page {
+                        Page::Conversation(id) => self
+                            .conversation(id)
+                            .and_then(|c| c.project.as_deref())
+                            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                            .filter(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone()),
+                        _ => None,
+                    };
+                    if let Some(pid) = active_git_pid {
+                        self.git_rail.scope = crate::git::GitRailScope::Project;
+                        self.git_rail.selected_project = Some(pid);
+                    } else if self.git_rail.selected_project.is_none() {
+                        self.git_rail.scope = crate::git::GitRailScope::AllProjects;
+                    }
+                    #[cfg(feature = "live")]
+                    {
+                        let force = self.git_rail.repos.is_empty()
+                            || self.git_rail.last_local_refresh.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                        self.spawn_git_repo_refresh(force, cx);
+                        self.spawn_git_pr_refresh(false, cx);
+                    }
+                }
+            }
+            Msg::GitRailClose => {
+                self.git_rail.open = false;
+            }
+            Msg::GitRailWidth(w) => {
+                self.git_rail.width = w.clamp(crate::git::MIN_RAIL_WIDTH, crate::git::MAX_RAIL_WIDTH);
+            }
+            Msg::GitRailScope(scope) => {
+                self.git_rail.scope = scope;
+                if scope == crate::git::GitRailScope::Project && self.git_rail.selected_project.is_none() {
+                    let active_git_pid = match self.page {
+                        Page::Conversation(id) => self
+                            .conversation(id)
+                            .and_then(|c| c.project.as_deref())
+                            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                            .filter(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone()),
+                        _ => None,
+                    };
+                    self.git_rail.selected_project = active_git_pid.or_else(|| {
+                        self.projects
+                            .iter()
+                            .find(|p| {
+                                self.git_rail.repo_for_project(p).is_some()
+                                    || p.paths.iter().any(|r| r.git_branch.is_some() || r.git_repo.is_some())
+                            })
+                            .map(|p| p.id.clone())
+                    });
+                }
+            }
+            Msg::GitRailSelectProject(pid) => {
+                self.git_rail.selected_project = Some(pid);
+                self.git_rail.scope = crate::git::GitRailScope::Project;
+                self.git_rail.expanded_branch = None;
+            }
+            Msg::GitRailToggleBranch(root, branch) => {
+                let key = (root, branch);
+                if self.git_rail.expanded_branch.as_ref() == Some(&key) {
+                    self.git_rail.expanded_branch = None;
+                } else {
+                    self.git_rail.expanded_branch = Some(key);
+                }
+            }
+            Msg::GitRailToggleStale(root) => {
+                if !self.git_rail.show_stale.remove(&root) {
+                    self.git_rail.show_stale.insert(root);
+                }
+            }
+            Msg::GitRailRefresh => {
+                #[cfg(feature = "live")]
+                {
+                    self.spawn_git_repo_refresh(true, cx);
+                    self.spawn_git_pr_refresh(true, cx);
+                    self.spawn_git_issues_refresh(true, cx);
+                }
+            }
+            Msg::GitRailFixCi(req) => {
+                if self.git_rail.fixing_ci == Some((req.repo_root.clone(), req.pr_number)) {
+                    return;
+                }
+                self.git_rail.fixing_ci = Some((req.repo_root.clone(), req.pr_number));
+                match &self.backend {
+                    Backend::Fixture => {
+                        let summary = if req.failed_checks.is_empty() {
+                            "Failing checks:\n- check (FAILURE)".to_owned()
+                        } else {
+                            format!(
+                                "Failing checks:\n{}\n\nFailed log excerpt (run 12345, {}):\n```text\nerror[E0425]: sample CI failure\n```",
+                                req.failed_checks
+                                    .iter()
+                                    .map(|c| format!("- {c} (FAILURE)"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                                req.failed_checks.join(", "),
+                            )
+                        };
+                        self.handle(Msg::GitRailFixCiReady { req, logs: Ok(summary) }, cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let req_bg = req.clone();
+                        cx.spawn(move || {
+                            let logs = crate::live::fetch_pr_failed_logs(&req_bg);
+                            Msg::GitRailFixCiReady { req: req_bg, logs }
+                        });
+                    }
+                }
+            }
+            Msg::GitRailFixCiReady { req, logs } => {
+                if self.git_rail.fixing_ci == Some((req.repo_root.clone(), req.pr_number)) {
+                    self.git_rail.fixing_ci = None;
+                }
+                let draft = crate::git::format_fix_ci_draft(
+                    &req,
+                    match &logs {
+                        Ok(s) => Ok(s.as_str()),
+                        Err(e) => Err(e.as_str()),
+                    },
+                );
+                let target_project = self
+                    .projects
+                    .iter()
+                    .find(|p| p.id == req.project_id)
+                    .map(|p| p.id.clone());
+                self.start_group_chat(target_project, cx);
+                if let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.pr = Some(PrInfo { number: req.pr_number, state: req.pr_state, url: req.pr_url.clone() });
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut() {
+                        let _ = session.set_linked_pr(Some(tasuke_agent::LinkedPr {
+                            number: req.pr_number,
+                            url: req.pr_url.clone(),
+                            repo: None,
+                            state: Some(match req.pr_state {
+                                PrState::Open => "open",
+                                PrState::Merged => "merged",
+                                PrState::Draft => "draft",
+                                PrState::Closed => "closed",
+                            }.to_owned()),
+                        }));
+                    }
+                    c.draft.perform(EditorAction::Insert(draft));
+                }
+            }
+            Msg::IssuesOpen { project, number } => {
+                self.enter_issues(project, number, cx);
+            }
+            Msg::IssuesBack | Msg::PageBack => {
+                self.leave_page(cx);
+            }
+            Msg::SettingsMenuToggle => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                self.settings_menu_open = !self.settings_menu_open;
+            }
+            Msg::SettingsMenuClose => {
+                self.settings_menu_open = false;
+            }
+            Msg::GitActivityOpen { project } => {
+                self.enter_git_activity(project, cx);
+            }
+            Msg::GitActivitySelectProject(pid) => {
+                self.git_activity.project = pid;
+            }
+            Msg::GitActivityFilter(filter) => {
+                self.git_activity.filter = filter;
+            }
+            Msg::GitActivityQuery(query) => {
+                self.git_activity.query = query;
+            }
+            Msg::GitActivityStartConversation { project_id, draft } => {
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
+                self.return_page = None;
+                self.start_group_chat(Some(project_id), cx);
+                if let Some(text) = draft
+                    && let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.draft.perform(EditorAction::Insert(text));
+                }
+            }
+            Msg::IssuesSelectProject(pid) => {
+                self.issues.project = Some(pid);
+                self.issues.selected = None;
+            }
+            Msg::IssuesFilter(filter) => {
+                self.issues.filter = filter;
+            }
+            Msg::IssuesQuery(query) => {
+                self.issues.query = query;
+            }
+            Msg::IssuesSelect(number) => {
+                self.issues.selected = Some(number);
+            }
+            Msg::IssuesRefresh => {
+                #[cfg(feature = "live")]
+                self.spawn_git_issues_refresh(true, cx);
+            }
+            Msg::IssuesStartConversation(number) => {
+                let proj = self
+                    .issues
+                    .project
+                    .as_deref()
+                    .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+                    .cloned();
+                let Some(proj) = proj else { return };
+                let Some(repo_issues) = self.issues.repo_for_project(&proj) else { return };
+                let Some(issue) = repo_issues.items.iter().find(|i| i.number == number).cloned() else { return };
+                let slug = repo_issues.repo_slug.clone().or_else(|| proj.paths.first().and_then(|p| p.git_repo.clone()));
+                let draft = crate::issues::format_issue_draft(&issue, slug.as_deref());
+                if self.prev_rail_open {
+                    self.git_rail.open = true;
+                    self.prev_rail_open = false;
+                }
+                self.return_page = None;
+                self.start_group_chat(Some(proj.id), cx);
+                if let Page::Conversation(cid) = self.page
+                    && let Some(c) = self.conversation_mut(cid)
+                {
+                    c.issue = Some(IssueInfo {
+                        number: issue.number,
+                        state: issue.state,
+                        url: issue.url.clone(),
+                        repo: slug.clone(),
+                    });
+                    #[cfg(feature = "live")]
+                    if let Some(session) = c.session.as_mut() {
+                        let _ = session.set_linked_issue(Some(tasuke_agent::LinkedIssue {
+                            number: issue.number,
+                            url: issue.url.clone(),
+                            repo: slug.clone(),
+                            state: Some(match issue.state {
+                                crate::issues::IssueState::Open => "open",
+                                crate::issues::IssueState::Closed => "closed",
+                            }.to_owned()),
+                        }));
+                    }
+                    c.draft.perform(EditorAction::Insert(draft));
+                }
+            }
+            Msg::GitIssuesUpdated { repos, notice } => {
+                self.issues.loading = false;
+                self.issues.last_refresh = Some(Instant::now());
+                self.issues.gh_notice = notice;
+                for repo in repos {
+                    self.issues.repos.insert(repo.root.clone(), repo);
+                }
+            }
+            Msg::GitReposUpdated { repos, fingerprints } => {
+                self.git_rail.refreshing = false;
+                self.git_rail.last_local_refresh = Some(Instant::now());
+                self.git_rail.fingerprints = fingerprints;
+                for (root, mut snap) in repos {
+                    if let Some(prev) = self.git_rail.repos.get(&root) {
+                        snap.prs = prev.prs.clone();
+                    }
+                    snap.apply_pr_parents();
+                    // Sync project path badges directly from fresh snapshot.
+                    let primary_branch = snap.primary_worktree().and_then(|w| w.branch.clone());
+                    let slug = snap.repo_slug.clone();
+                    for p in &mut self.projects {
+                        for path_item in &mut p.paths {
+                            if path_item.path == root {
+                                if let Some(br) = &primary_branch {
+                                    path_item.git_branch = Some(br.clone());
+                                }
+                                if slug.is_some() {
+                                    path_item.git_repo.clone_from(&slug);
+                                }
+                            }
+                        }
+                    }
+                    self.git_rail.repos.insert(root, snap);
+                }
+            }
+            Msg::GitRepoPrsUpdated { repo_prs, project_prs, conv_prs } => {
+                self.git_rail.pr_refreshing = false;
+                self.git_rail.last_pr_refresh = Some(Instant::now());
+                let notify_enabled = self.git_rail.pr_baseline_ready;
+                let mut transitions = Vec::new();
+                for (root, details) in repo_prs {
+                    if let Some(snap) = self.git_rail.repos.get_mut(&root) {
+                        let mut next_prs = HashMap::new();
+                        for pr in details {
+                            next_prs.entry(pr.head_branch.clone()).or_insert(pr);
+                        }
+                        if notify_enabled {
+                            let slug = snap.repo_slug.as_deref().unwrap_or("");
+                            transitions.extend(crate::git::diff_pr_transitions(slug, &snap.prs, &next_prs));
+                        }
+                        snap.prs = next_prs;
+                        snap.apply_pr_parents();
+                    }
+                }
+                self.git_rail.pr_baseline_ready = true;
+                #[cfg(feature = "live")]
+                if !transitions.is_empty() && matches!(self.backend, Backend::Live(_)) {
+                    crate::live::notify_pr_transitions(transitions);
+                }
+                for (pid, pr) in project_prs {
+                    if let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+                        && let Some(first) = p.paths.first_mut()
+                    {
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &first.git_pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        first.git_pr = Some(next);
+                    }
+                }
+                for (cid, pr) in conv_prs {
+                    if let Some(c) = self.conversation_mut(cid) {
+                        let mut next = pr;
+                        if next.url.is_none()
+                            && let Some(prev) = &c.pr
+                            && prev.number == next.number
+                        {
+                            next.url = prev.url.clone();
+                        }
+                        c.pr = Some(next);
+                    }
+                }
+            }
             #[cfg(feature = "live")]
             Msg::DaemonEvent(ev) => crate::live::on_daemon_event(self, *ev, cx),
+            Msg::DaemonConnected { thin_client } => {
+                self.daemon_connected = true;
+                self.daemon_thin_client = thin_client;
+                self.voice.daemon_running = true;
+            }
             Msg::DaemonDisconnected => {
+                self.daemon_connected = false;
+                self.daemon_thin_client = false;
                 self.voice.daemon_running = false;
                 self.voice.daemon_pid = None;
                 self.voice.voice_state = "Idle".into();
@@ -2790,8 +5585,58 @@ impl Tasuke {
                 self.voice.tts_testing = false;
                 self.clear_daemon_turns(cx);
             }
+            #[cfg(feature = "live")]
+            Msg::LocalDaemonTurnStarted { conv_id, text, attachments, result } => match result {
+                Ok(()) => {}
+                Err(crate::live::LocalDaemonStartErr::Transport(_)) => {
+                    self.daemon_connected = false;
+                    self.daemon_thin_client = false;
+                    let should_fallback = if let Some(c) = self.conversation_mut(conv_id) {
+                        let was_waiting = c.local_daemon_turn;
+                        if was_waiting {
+                            c.daemon_running = false;
+                            c.local_daemon_turn = false;
+                        }
+                        was_waiting
+                    } else {
+                        false
+                    };
+                    if should_fallback {
+                        crate::live::start_in_process(self, conv_id, &text, &attachments, cx);
+                    }
+                }
+                Err(crate::live::LocalDaemonStartErr::Rejected(msg)) => {
+                    if let Some(c) = self.conversation_mut(conv_id) {
+                        c.daemon_running = false;
+                        c.local_daemon_turn = false;
+                        c.turn_started = None;
+                    }
+                    self.apply(conv_id, vec![Event::Error { text: msg, retryable: true }], cx);
+                }
+            },
             Msg::Copy(text) => cx.set_clipboard_text(&text),
+            Msg::CopyFile(path) => {
+                cx.spawn(move || Msg::ClipboardPrepared(attachments::prepare_file_clipboard(&path).map(PreparedClip)));
+            }
+            Msg::CopyImage(path) => {
+                cx.spawn(move || {
+                    Msg::ClipboardPrepared(attachments::prepare_image_clipboard(&path).map(PreparedClip))
+                });
+            }
+            Msg::ClipboardPrepared(res) => match res {
+                Ok(clip) => cx.set_prepared_clipboard(clip.0),
+                Err(e) => {
+                    if let Page::Conversation(id) = self.page
+                        && let Some(c) = self.conversation_mut(id)
+                    {
+                        c.draft_notice = Some(format!("Couldn't copy attachment: {e}"));
+                    }
+                }
+            },
             Msg::Tick => {
+                if let Some(build) = &mut self.build {
+                    build.check_for_replacement();
+                }
                 if !self.fixed_clock {
                     self.clock = Clock::system();
                 }
@@ -2802,7 +5647,38 @@ impl Tasuke {
                     self.first_run = Some(FirstRun::Recommend);
                 }
             }
+            Msg::BrowseModels(role) => {
+                self.models.browse_role = role;
+                self.models.show_origins = false;
+                self.models.show_title_model_picker = false;
+                self.models.expanded_model = None;
+            }
+            Msg::ShowHardware(show) => self.models.show_hardware = show,
+            Msg::ShowOrigins(show) => self.models.show_origins = show,
+            Msg::ShowTitleModelPicker(show) => self.models.show_title_model_picker = show,
+            Msg::SetTitleModel(choice) => {
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend
+                    && let Err(e) = crate::live::save_title_model(env, choice.as_ref())
+                {
+                    self.models.problem = Some(e);
+                    self.models.show_title_model_picker = false;
+                    return;
+                }
+                self.models.title_model = choice;
+                self.models.show_title_model_picker = false;
+                self.models.problem = None;
+            }
+            Msg::ToggleModel(id) => {
+                self.models.expanded_model = (self.models.expanded_model.as_ref() != Some(&id)).then_some(id);
+            }
+            Msg::ToggleCloudProvider(p) => {
+                if !self.models.expanded_cloud_providers.remove(&p) {
+                    self.models.expanded_cloud_providers.insert(p);
+                }
+            }
             Msg::HideOrigin(origin, hide) => {
+                self.models.expanded_model = None;
                 let list = &mut self.models.prefs.exclude_lineage;
                 list.retain(|o| !o.eq_ignore_ascii_case(&origin));
                 if hide {
@@ -2991,6 +5867,194 @@ impl Tasuke {
                     Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
                 }
             }
+            Msg::ConnectGoogleAcp => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::Google, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::Google;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        Msg::ConnectGoogleAcpDone(Ok((
+                            "Antigravity ACP Server".into(),
+                            vec![CloudModelInfo {
+                                id: tasuke_models::acp::DEFAULT_MODEL_ID.into(),
+                                name: "Antigravity Default".into(),
+                                context: None,
+                            }],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectGoogleAcpDone(crate::live::connect_google_acp(cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectGoogleAcpDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((agent_name, models)) = &result {
+                    self.models.set_account(
+                        CloudProvider::Google,
+                        Account::Acp {
+                            agent_name: agent_name.clone(),
+                            connected: true,
+                            binary_missing: false,
+                            error: None,
+                            models: models.clone(),
+                        },
+                    );
+                    self.models.google_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::Google && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        c.step = ConnectStep::Connected { models: names };
+                        // What was to be used, or if it was only Antigravity's own choice
+                        // (its models weren't known yet), the first it lists now.
+                        if let Some(r) = c.then_use.as_mut() {
+                            if let Some(first) = models.first()
+                                && !models.iter().any(|m| m.id == r.id)
+                            {
+                                r.id = first.id.clone();
+                            }
+                            let r = r.clone();
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
+            Msg::ConnectClaudeCli => {
+                if self.connect.is_none() {
+                    self.open_connect(CloudProvider::Anthropic, None, cx);
+                }
+                let Some(c) = self.connect.as_mut() else { return };
+                if matches!(c.step, ConnectStep::Checking | ConnectStep::WaitingBrowser) {
+                    return;
+                }
+                c.provider = CloudProvider::Anthropic;
+                c.step = ConnectStep::WaitingBrowser;
+                c.auth_url = None;
+                let cancel = Arc::new(AtomicBool::new(false));
+                c.oauth_cancel = Some(cancel.clone());
+                match &self.backend {
+                    Backend::Fixture => cx.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(400));
+                        Msg::ConnectClaudeCliDone(Ok((
+                            "Claude Max · alice@example.com".into(),
+                            vec![
+                                CloudModelInfo {
+                                    id: "claude-opus-5-5".into(),
+                                    name: "Claude Opus 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                                CloudModelInfo {
+                                    id: "claude-sonnet-5-5".into(),
+                                    name: "Claude Sonnet 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                                CloudModelInfo {
+                                    id: "claude-haiku-5-5".into(),
+                                    name: "Claude Haiku 5.5".into(),
+                                    context: Some(1_000_000),
+                                },
+                            ],
+                        )))
+                    }),
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        let stream = self.stream.clone();
+                        cx.spawn(move || {
+                            Msg::ConnectClaudeCliDone(crate::live::connect_claude_cli(cancel, stream))
+                        });
+                    }
+                }
+            }
+            Msg::ConnectClaudeCliDone(result) => {
+                if let Some(c) = self.connect.as_mut() {
+                    c.auth_url = None;
+                }
+                if let Ok((label, models)) = &result {
+                    let existing_key_hint = match self.models.account(CloudProvider::Anthropic) {
+                        Account::Connected { hint, .. } => Some(hint.clone()),
+                        Account::ClaudeCli { api_key_hint, .. } => api_key_hint.clone(),
+                        _ => None,
+                    };
+                    self.models.set_account(
+                        CloudProvider::Anthropic,
+                        Account::ClaudeCli {
+                            label: label.clone(),
+                            connected: true,
+                            binary_missing: false,
+                            error: None,
+                            api_key_hint: existing_key_hint,
+                            models: models.clone(),
+                        },
+                    );
+                    self.models.anthropic_models = models.clone();
+                    self.account_changed();
+                }
+                let Some(c) = self
+                    .connect
+                    .as_mut()
+                    .filter(|c| c.provider == CloudProvider::Anthropic && c.step == ConnectStep::WaitingBrowser)
+                else {
+                    return;
+                };
+                c.oauth_cancel = None;
+                match result {
+                    Ok((_, models)) => {
+                        let names: Vec<String> = models.iter().take(6).map(|m| m.name.clone()).collect();
+                        let first = models
+                            .first()
+                            .map(|m| CloudModelRef { provider: CloudProvider::Anthropic, id: m.id.clone() });
+                        if self.first_run.is_some()
+                            && let Some(r) = &c.then_use
+                            && !models.is_empty()
+                            && !models.iter().any(|m| m.id == r.id)
+                        {
+                            c.then_use = first.clone().or(c.then_use.take());
+                        }
+                        c.step = ConnectStep::Connected { models: names };
+                        if let Some(r) = c.then_use.clone() {
+                            self.use_cloud(r);
+                            if self.first_run.is_some() {
+                                self.first_run = None;
+                                let id = self.new_conversation_id();
+                                self.page = Page::Conversation(id);
+                            }
+                        }
+                    }
+                    Err(e) => c.step = ConnectStep::Editing { error: Some(e) },
+                }
+            }
             Msg::ConnectChecked(p, result) => {
                 let hint = self.connect.as_ref().filter(|c| c.provider == p).and_then(|c| ApiKey::new(&c.key));
                 if result.is_ok() {
@@ -3013,6 +6077,27 @@ impl Tasuke {
                         self.models.set_account(
                             p,
                             Account::Subscription { label, plan_usage, api_key_hint: Some(hint) },
+                        );
+                    } else if p == CloudProvider::Anthropic
+                        && let Account::ClaudeCli {
+                            label,
+                            connected,
+                            binary_missing,
+                            error,
+                            models,
+                            ..
+                        } = self.models.account(CloudProvider::Anthropic).clone()
+                    {
+                        self.models.set_account(
+                            p,
+                            Account::ClaudeCli {
+                                label,
+                                connected,
+                                binary_missing,
+                                error,
+                                api_key_hint: Some(hint),
+                                models,
+                            },
                         );
                     } else {
                         self.models.set_account(p, Account::Connected { hint, from_env: false });
@@ -3045,22 +6130,33 @@ impl Tasuke {
                         cancel.store(true, Ordering::SeqCst);
                     }
                     cx.close_window(c.sheet);
+                    if matches!(self.page, Page::Conversation(_)) {
+                        cx.focus("composer");
+                    }
                 }
             }
             Msg::Disconnect(p) => {
-                // On a ChatGPT subscription with a separate Platform API key, signing
-                // out of ChatGPT keeps the Platform API key intact for OpenAI Speech.
+                // On a ChatGPT or Claude Code subscription with a separate API key, signing
+                // out of the subscription keeps the API key intact as a fallback.
                 let prev = self.models.account(p).clone();
                 match prev {
                     Account::Subscription { api_key_hint: Some(hint), .. } if p == CloudProvider::OpenAi => {
                         self.models.set_account(p, Account::Connected { hint, from_env: false });
                         self.models.openai_models.clear();
                     }
+                    Account::ClaudeCli { api_key_hint: Some(hint), .. } if p == CloudProvider::Anthropic => {
+                        self.models.set_account(p, Account::Connected { hint, from_env: false });
+                        self.models.anthropic_models.clear();
+                    }
                     _ => {
                         self.models.set_account(p, Account::Absent);
                         if p == CloudProvider::OpenAi {
                             self.models.openai_models.clear();
                             self.voice.openai_api_key_ready = false;
+                        } else if p == CloudProvider::Google {
+                            self.models.google_models.clear();
+                        } else if p == CloudProvider::Anthropic {
+                            self.models.anthropic_models.clear();
                         }
                     }
                 }
@@ -3075,6 +6171,19 @@ impl Tasuke {
                 match prev {
                     Account::Subscription { label, plan_usage, .. } => {
                         self.models.set_account(p, Account::Subscription { label, plan_usage, api_key_hint: None });
+                    }
+                    Account::ClaudeCli { label, connected, binary_missing, error, models, .. } => {
+                        self.models.set_account(
+                            p,
+                            Account::ClaudeCli {
+                                label,
+                                connected,
+                                binary_missing,
+                                error,
+                                api_key_hint: None,
+                                models,
+                            },
+                        );
                     }
                     _ => {
                         self.models.set_account(p, Account::Absent);
@@ -3094,8 +6203,37 @@ impl Tasuke {
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.connected());
                 self.voice.openai_api_key_ready =
                     list.iter().any(|(p, a)| *p == CloudProvider::OpenAi && a.has_api_key());
+                let mut google_models_update: Option<Vec<CloudModelInfo>> = None;
+                let mut anthropic_models_update: Option<Vec<CloudModelInfo>> = None;
                 for (p, a) in list {
+                    if p == CloudProvider::Google {
+                        google_models_update = match &a {
+                            Account::Acp { connected: true, models, .. } => Some(models.clone()),
+                            _ => Some(Vec::new()),
+                        };
+                    } else if p == CloudProvider::Anthropic {
+                        anthropic_models_update = match &a {
+                            Account::ClaudeCli { connected: true, models, .. } => Some(models.clone()),
+                            _ => Some(Vec::new()),
+                        };
+                    }
                     self.models.set_account(p, a);
+                }
+                if let Some(models) = google_models_update {
+                    self.models.google_models = models;
+                    if let Some(r) = self.models.cloud.clone()
+                        && r.provider == CloudProvider::Google
+                    {
+                        self.chip.name = self.models.cloud_name(&r);
+                    }
+                }
+                if let Some(models) = anthropic_models_update {
+                    self.models.anthropic_models = models;
+                    if let Some(r) = self.models.cloud.clone()
+                        && r.provider == CloudProvider::Anthropic
+                    {
+                        self.chip.name = self.models.cloud_name(&r);
+                    }
                 }
                 self.account_changed();
                 #[cfg(feature = "live")]
@@ -3208,7 +6346,7 @@ impl Tasuke {
             Msg::Remove(id) => match &self.backend {
                 Backend::Fixture => {
                     self.models.installs.insert(id.clone(), Install::Absent);
-                    if self.models.in_use.as_ref() == Some(&id) {
+                    if self.models.peer_host.is_none() && self.models.in_use.as_ref() == Some(&id) {
                         self.models.in_use = None;
                         self.chip.state = ModelState::Missing;
                     }
@@ -3223,7 +6361,7 @@ impl Tasuke {
             Msg::Removed(id, result) => match result {
                 Ok(()) => {
                     self.models.installs.insert(id.clone(), Install::Absent);
-                    if self.models.in_use.as_ref() == Some(&id) {
+                    if self.models.peer_host.is_none() && self.models.in_use.as_ref() == Some(&id) {
                         self.models.in_use = None;
                         self.chip.state = ModelState::Missing;
                     }
@@ -3362,6 +6500,8 @@ impl Tasuke {
                             path: "/home/alice/work/wow-quest-pilot".into(),
                             exists: true,
                             git_branch: Some("main".into()),
+                            git_repo: None,
+                            git_pr: None,
                         };
                         self.handle(Msg::ProjectFoldersPicked(target, Ok(vec![sample])), cx);
                     }
@@ -3568,6 +6708,7 @@ impl Tasuke {
                     return;
                 }
                 self.projects.retain(|p| p.id != id);
+                self.set_group_collapsed(id.clone(), false);
                 let affected_convs: Vec<ConvId> = self
                     .conversations
                     .iter()
@@ -3600,27 +6741,12 @@ impl Tasuke {
                 self.project_notice = Some(format!("Removed project @{id}."));
                 self.reload_notes(cx);
             }
-            Msg::NewProjectConversation(project_id) => {
-                self.project_picker = None;
-                self.record_last_project(&project_id);
-                let set_rev = self.last_project_rev;
-                let default_vision = !self.backend.is_fixture();
-                let default_clipboard = self.tools_panel.clipboard_default;
-                let default_auto = self.tools_panel.auto_approve_default;
-                let (act, screen_vision, desktop) = self
-                    .recent()
-                    .first()
-                    .map(|c| (c.act || default_auto, c.screen_vision, c.desktop))
-                    .unwrap_or((true, default_vision, false));
-                let now = self.now();
-                let id = self.add_conversation(now, act, default_auto, screen_vision, default_clipboard, desktop);
-                if let Some(c) = self.conversation_mut(id) {
-                    c.project = Some(project_id);
-                    c.project_set_rev = Some(set_rev);
-                }
-                self.page = Page::Conversation(id);
-                cx.focus("composer");
+            Msg::ToggleProjectGroup(key) => {
+                let collapsed = self.collapsed_projects.contains(&key);
+                self.set_group_collapsed(key, !collapsed);
             }
+            Msg::NewUnassignedConversation => self.start_group_chat(None, cx),
+            Msg::NewProjectConversation(project_id) => self.start_group_chat(Some(project_id), cx),
             Msg::SetConversationProject(conv_id, project_id) => {
                 if let Some(pid) = project_id.as_deref() {
                     self.record_last_project(pid);
@@ -3630,12 +6756,20 @@ impl Tasuke {
                     c.project = project_id.clone();
                     c.project_set_rev = Some(set_rev);
                 }
+                if self.page == Page::Conversation(conv_id) {
+                    self.reveal_group(conv_id);
+                }
                 #[cfg(feature = "live")]
                 if let Backend::Live(_) = &self.backend {
                     crate::live::set_conversation_project(self, conv_id, project_id);
                 }
             }
             Msg::ProjectPickerOpen(target) => {
+                if let ProjectPickerTarget::Conversation(cid) = target
+                    && self.conversation(cid).is_some_and(Conversation::is_remote)
+                {
+                    return;
+                }
                 if self.project_picker.as_ref().is_some_and(|p| p.target == target) {
                     self.project_picker = None;
                 } else {
@@ -4181,12 +7315,35 @@ impl Tasuke {
                 },
             },
             Msg::ToolsSetDefaultAutoApprove(on) => {
+                let mode = if on { PermissionMode::Auto } else { PermissionMode::Manual };
+                self.tools_panel.act_default = true;
+                self.tools_panel.permission_mode_default = mode;
                 self.tools_panel.auto_approve_default = on;
                 self.tools_panel.notice = Some(if on {
-                    "Auto-approve enabled for new conversations and voice turns (existing chats keep their own switches)."
+                    "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
                         .into()
                 } else {
-                    "Auto-approve disabled for new conversations and voice turns.".into()
+                    "Manual approve set for new conversations and push-to-talk turns.".into()
+                });
+                self.save_tools();
+            }
+            Msg::ToolsSetDefaultPermissionMode(mode) => {
+                self.tools_panel.act_default = true;
+                self.tools_panel.permission_mode_default = mode;
+                self.tools_panel.auto_approve_default = mode != PermissionMode::Manual;
+                self.tools_panel.notice = Some(match mode {
+                    PermissionMode::Manual => {
+                        "Manual approve set for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Auto => {
+                        "Auto permissions enabled for new conversations and push-to-talk turns (existing chats keep their own switches)."
+                            .into()
+                    }
+                    PermissionMode::Bypass => {
+                        "Bypass permissions enabled for new conversations and push-to-talk turns (passive wake-word and admin password prompts still apply)."
+                            .into()
+                    }
                 });
                 self.save_tools();
             }
@@ -4292,6 +7449,7 @@ impl Tasuke {
                         parse_csv_list(&self.tools_panel.anthropic_mcp_allowed),
                         "always".to_owned(),
                     ),
+                    CloudProvider::Google => return,
                 };
                 if label.is_empty() || url.is_empty() {
                     let who = if provider == CloudProvider::OpenAi { "OpenAI" } else { "Anthropic" };
@@ -4333,6 +7491,7 @@ impl Tasuke {
                     CloudProvider::Anthropic => {
                         self.tools_panel.config.anthropic.mcp_servers.retain(|s| s.label != label)
                     }
+                    CloudProvider::Google => {}
                 }
                 if !matches!(self.backend, Backend::Fixture) {
                     let lbl = label.clone();
@@ -4352,11 +7511,783 @@ impl Tasuke {
             Msg::ToolsConfirmReset => {
                 self.tools_panel.config.reset_defaults_keeping_mcp();
                 self.tools_panel.auto_approve_default = false;
+                self.tools_panel.permission_mode_default = PermissionMode::Manual;
+                self.tools_panel.chat_defaults = None;
                 self.tools_panel.confirm_reset = false;
                 self.tools_panel.sync_text_fields();
+                #[cfg(feature = "live")]
+                if let Backend::Live(env) = &self.backend {
+                    let _ = crate::live::save_chat_permissions(env, None);
+                }
                 self.tools_panel.notice =
                     Some("Restored default tool settings (your remote MCP servers were kept).".into());
                 self.save_tools();
+            }
+            Msg::ToolsResetChatDefaults => {
+                let result: Result<(), String> = match &self.backend {
+                    Backend::Fixture => Ok(()),
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => crate::live::save_chat_permissions(env, None),
+                };
+                match result {
+                    Ok(()) => {
+                        self.tools_panel.chat_defaults = None;
+                        self.tools_panel.chat_default_error = None;
+                        self.tools_panel.notice =
+                            Some("New window chats will follow the default permissions below until you change them in a chat.".into());
+                    }
+                    Err(e) => {
+                        self.tools_panel.chat_default_error = Some(e.clone());
+                        self.tools_panel.notice = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesRefresh => {
+                self.machines.notice = None;
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.machines.last_checked = Some(self.now());
+                        self.machines.notice = Some("Checked machines.".into());
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => self.refresh_machines_if_live(cx),
+                }
+            }
+            Msg::UsageTab(tab) => {
+                self.usage_panel.tab = tab;
+            }
+            Msg::UsageRange(range) => {
+                if self.usage_panel.range != range {
+                    self.usage_panel.range = range;
+                    self.usage_panel.selected_bucket = None;
+                    self.usage_panel.show_all_sessions = false;
+                    self.refresh_usage_if_live(cx, None);
+                }
+            }
+            Msg::UsageMachine(machine) => {
+                if self.usage_panel.machine != machine {
+                    self.usage_panel.machine = machine;
+                    self.usage_panel.report = None;
+                    self.usage_panel.remote_limits = None;
+                    self.usage_panel.probe_outcomes.clear();
+                    self.usage_panel.probe_notice = None;
+                    self.usage_panel.error = None;
+                    self.usage_panel.selected_model = None;
+                    self.usage_panel.selected_bucket = None;
+                    self.usage_panel.show_all_sessions = false;
+                    self.refresh_usage_if_live(cx, Some(false));
+                }
+            }
+            Msg::UsageChartMode(mode) => {
+                self.usage_panel.chart_mode = mode;
+            }
+            Msg::UsageSelectModel(model) => {
+                if self.usage_panel.selected_model == model {
+                    self.usage_panel.selected_model = None;
+                } else {
+                    self.usage_panel.selected_model = model;
+                }
+                self.usage_panel.show_all_sessions = false;
+            }
+            Msg::UsageSelectBucket(idx) => {
+                if self.usage_panel.selected_bucket == idx {
+                    self.usage_panel.selected_bucket = None;
+                } else {
+                    self.usage_panel.selected_bucket = idx;
+                }
+            }
+            Msg::UsageToggleSessions => {
+                self.usage_panel.show_all_sessions = !self.usage_panel.show_all_sessions;
+            }
+            Msg::UsageOpenSession(session_id) => {
+                if let Some(machine) = self.usage_panel.machine.clone() {
+                    self.handle(Msg::OpenRemoteSession { machine, session_id }, cx);
+                } else if let Some(conv_id) = self.local_conv_for_session(&session_id) {
+                    self.handle(Msg::Show(Page::Conversation(conv_id)), cx);
+                }
+            }
+            Msg::UsageRefresh => {
+                self.usage_panel.error = None;
+                self.usage_panel.probe_notice = None;
+                match &self.backend {
+                    Backend::Fixture => {
+                        self.usage_panel.last_refreshed = Some(self.now());
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => self.refresh_usage_if_live(cx, Some(true)),
+                }
+            }
+            Msg::UsageLoaded(res) => {
+                self.usage_panel.loading = false;
+                self.usage_panel.last_refreshed = Some(self.now());
+                match res {
+                    Ok(loaded) => {
+                        if loaded.machine != self.usage_panel.machine {
+                            return;
+                        }
+                        if loaded.report.range == self.usage_panel.range {
+                            if let Some(idx) = self.usage_panel.selected_bucket
+                                && idx >= loaded.report.buckets.len()
+                            {
+                                self.usage_panel.selected_bucket = None;
+                            }
+                            if let Some((p, ref m)) = self.usage_panel.selected_model
+                                && !loaded.report.by_model.iter().any(|r| r.provider == p && r.model == *m)
+                            {
+                                self.usage_panel.selected_model = None;
+                            }
+                            self.usage_panel.report = Some(loaded.report);
+                            self.usage_panel.error = None;
+                        }
+                        if loaded.machine.is_none() {
+                            for snap in loaded.limits.snapshots {
+                                self.models.rate_limits.upsert(snap);
+                            }
+                            for ext in loaded.limits.external {
+                                self.models.rate_limits.upsert_external(ext);
+                            }
+                        } else {
+                            self.usage_panel.remote_limits = Some(loaded.limits);
+                        }
+                        if !loaded.outcomes.is_empty() {
+                            self.usage_panel.probe_notice = summarize_probe_outcomes(&loaded.outcomes, loaded.explicit_refresh);
+                            self.usage_panel.probe_outcomes = loaded.outcomes;
+                        }
+                    }
+                    Err(e) => {
+                        self.usage_panel.error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesLoaded(res) => {
+                self.machines.loading = false;
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok(snap) => {
+                        self.apply_machines_snapshot(snap);
+                    }
+                    Err(e) => {
+                        self.machines.error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesOpenAdd => {
+                self.machines.editor_open = true;
+                self.machines.editor_editing = None;
+                self.machines.editor_name.clear();
+                self.machines.editor_address.clear();
+                self.machines.editor_error = None;
+                self.machines.editor_saving = false;
+                cx.focus("machines-form-name");
+            }
+            Msg::MachinesOpenEdit(name) => {
+                if let Some(m) = self.machines.by_name(&name).cloned() {
+                    self.machines.editor_open = true;
+                    self.machines.editor_editing = Some(m.name.clone());
+                    self.machines.editor_name = m.name;
+                    self.machines.editor_address = m.address;
+                    self.machines.editor_error = None;
+                    self.machines.editor_saving = false;
+                    cx.focus("machines-form-name");
+                }
+            }
+            Msg::MachinesEditorCancel => {
+                self.machines.editor_open = false;
+                self.machines.editor_editing = None;
+                self.machines.editor_name.clear();
+                self.machines.editor_address.clear();
+                self.machines.editor_error = None;
+                self.machines.editor_saving = false;
+            }
+            Msg::MachinesEditorName(s) => {
+                self.machines.editor_name = s;
+                self.machines.editor_error = None;
+            }
+            Msg::MachinesEditorAddress(s) => {
+                self.machines.editor_address = s;
+                self.machines.editor_error = None;
+            }
+            Msg::MachinesEditorSave => {
+                let name = match validate_machine_name(&self.machines.editor_name) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                        return;
+                    }
+                };
+                let addr = match validate_machine_address(&self.machines.editor_address) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                        return;
+                    }
+                };
+                let prev = self.machines.editor_editing.clone();
+                match &self.backend {
+                    Backend::Fixture => {
+                        let port = if self.machines.local_port == 0 { 8739 } else { self.machines.local_port };
+                        let formatted = format_machine_addr_for_display(&addr, port);
+                        let existing = prev
+                            .as_deref()
+                            .and_then(|p| self.machines.by_name(p).cloned())
+                            .or_else(|| self.machines.by_name(&name).cloned());
+                        if let Some(p) = prev.as_deref() {
+                            self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(p));
+                        }
+                        self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                        let entry = match existing {
+                            Some(mut m) => {
+                                m.name = name.clone();
+                                m.address = formatted;
+                                m.configured = true;
+                                m
+                            }
+                            None => MachineEntry {
+                                name: name.clone(),
+                                dns_name: None,
+                                address: formatted,
+                                online: true,
+                                reachable: false,
+                                configured: true,
+                                hostname: None,
+                                model: None,
+                                provider: None,
+                                has_model: false,
+                                remote_tools: false,
+                                hardware: None,
+                                projects: Vec::new(),
+                                active_turns: 0,
+                                error: Some("Not probed yet in preview.".into()),
+                                sessions: Vec::new(),
+                                subscribed: false,
+                                shared_models_port: None,
+                                shared_models: Vec::new(),
+                                telemetry: None,
+                                telemetry_unsupported: false,
+                            },
+                        };
+                        self.machines.machines.push(entry);
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                        self.machines.editor_saving = false;
+                        self.machines.notice = Some(format!("Saved machine {name}."));
+                        self.machines.error = None;
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(env) => {
+                        self.machines.editor_saving = true;
+                        self.machines.editor_error = None;
+                        let paths = env.paths.clone();
+                        cx.spawn(move || Msg::MachinesSaved(crate::live::save_machine(&paths, name, addr, prev)));
+                    }
+                }
+            }
+            Msg::MachinesSaved(res) => {
+                self.machines.editor_saving = false;
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok((name, snap)) => {
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                        self.apply_machines_snapshot(snap);
+                        self.machines.notice = Some(format!("Saved machine {name}."));
+                    }
+                    Err(e) => {
+                        self.machines.editor_error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesRemove(name) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.machines.retain(|m| !m.name.eq_ignore_ascii_case(&name));
+                    if self.machines.editor_editing.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&name)) {
+                        self.machines.editor_open = false;
+                        self.machines.editor_editing = None;
+                        self.machines.editor_name.clear();
+                        self.machines.editor_address.clear();
+                        self.machines.editor_error = None;
+                    }
+                    self.machines.notice = Some(format!("Removed machine {name}."));
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || Msg::MachinesRemoved(crate::live::remove_machine(&paths, name)));
+                }
+            },
+            Msg::MachinesRemoved(res) => {
+                self.machines.last_checked = Some(self.now());
+                match res {
+                    Ok((name, snap)) => {
+                        if self.machines.editor_editing.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&name)) {
+                            self.machines.editor_open = false;
+                            self.machines.editor_editing = None;
+                            self.machines.editor_name.clear();
+                            self.machines.editor_address.clear();
+                            self.machines.editor_error = None;
+                        }
+                        self.apply_machines_snapshot(snap);
+                        self.machines.notice = Some(format!("Removed machine {name}."));
+                    }
+                    Err(e) => {
+                        self.machines.error = Some(e);
+                    }
+                }
+            }
+            Msg::MachinesSetRemoteEnabled(enabled) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.local_remote_enabled = enabled;
+                    if self.machines.local_port == 0 {
+                        self.machines.local_port = 8739;
+                    }
+                    self.machines.notice = Some(if enabled {
+                        format!("Listening on tailnet :{} (gated by tailscale whois).", self.machines.local_port)
+                    } else {
+                        "Stopped listening for incoming tailnet connections.".to_owned()
+                    });
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || {
+                        Msg::MachinesRemoteEnabledUpdated(crate::live::set_remote_enabled(&paths, enabled))
+                    });
+                }
+            },
+            Msg::MachinesRemoteEnabledUpdated(res) => match res {
+                Ok((enabled, port, msg)) => {
+                    self.machines.local_remote_enabled = enabled;
+                    self.machines.local_port = port;
+                    self.machines.notice = Some(msg);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
+            Msg::MachinesTelemetryLoaded(update) => {
+                self.machines.telemetry_loading = false;
+                if let Some(tel) = update.local {
+                    self.machines.record_history("__local__", &tel);
+                    self.machines.local_telemetry = Some(tel);
+                }
+                for (name, tel, unsupported) in update.peers {
+                    if let Some(m) = self.machines.by_name_mut(&name) {
+                        m.telemetry_unsupported = unsupported;
+                        if let Some(t) = tel {
+                            m.telemetry = Some(t.clone());
+                            self.machines.record_history(&name, &t);
+                        }
+                    }
+                }
+            }
+            Msg::MachinesToggleHealth(key) => {
+                let k = key.to_ascii_lowercase();
+                if !self.machines.expanded_health.remove(&k) {
+                    self.machines.expanded_health.insert(k);
+                }
+            }
+            Msg::MachinesSetShareModels(enabled) => match &self.backend {
+                Backend::Fixture => {
+                    self.machines.local_share_models = enabled;
+                    if self.machines.local_models_port == 0 {
+                        self.machines.local_models_port = 8738;
+                    }
+                    self.machines.notice = Some(if enabled {
+                        format!("Sharing local models on tailnet :{}.", self.machines.local_models_port)
+                    } else {
+                        "Stopped sharing local models with tailnet peers.".to_owned()
+                    });
+                    self.machines.error = None;
+                }
+                #[cfg(feature = "live")]
+                Backend::Live(env) => {
+                    let paths = env.paths.clone();
+                    cx.spawn(move || Msg::MachinesShareModelsUpdated(crate::live::set_share_models(&paths, enabled)));
+                }
+            },
+            Msg::MachinesShareModelsUpdated(res) => match res {
+                Ok((enabled, port, msg)) => {
+                    self.machines.local_share_models = enabled;
+                    self.machines.local_models_port = port;
+                    self.machines.notice = Some(msg);
+                    self.machines.error = None;
+                }
+                Err(e) => {
+                    self.machines.error = Some(e);
+                }
+            },
+            Msg::UsePeerModel(host, id) => {
+                self.select_model(ModelChoice::Peer { host, id });
+            }
+            Msg::NewRemoteConversation(machine) => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                let Some(entry) = self.machines.by_name(&machine).cloned() else {
+                    self.machines.notice = Some(format!("Unknown machine {machine:?}."));
+                    return;
+                };
+                if !entry.can_host_chat() {
+                    self.machines.notice = Some(if entry.reachable {
+                        format!(
+                            "{} has no model configured. Use a local chat to run tools on {} instead.",
+                            entry.name, entry.name
+                        )
+                    } else {
+                        format!("{} isn't reachable right now.", entry.name)
+                    });
+                    return;
+                }
+                if let Some(existing) = self
+                    .conversations
+                    .iter()
+                    .rev()
+                    .find(|c| {
+                        c.is_empty()
+                            && !c.is_busy()
+                            && c.remote.as_ref().is_some_and(|r| r.machine.eq_ignore_ascii_case(&entry.name))
+                    })
+                    .map(|c| c.id)
+                {
+                    self.page = Page::Conversation(existing);
+                    cx.focus("composer");
+                    return;
+                }
+                let id = self.add_conversation(self.now(), true, PermissionMode::Manual, false, false, false);
+                let model_label = entry.model_display();
+                if let Some(c) = self.conversation_mut(id) {
+                    c.remote = Some(RemoteConv {
+                        machine: entry.name,
+                        address: entry.address,
+                        session_id: None,
+                        model_label,
+                        starting: false,
+                        loading: false,
+                        disconnected: false,
+                    });
+                }
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::OpenRemoteSession { machine, session_id } => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                if let Some(existing) = self
+                    .conversations
+                    .iter()
+                    .find(|c| {
+                        c.remote.as_ref().is_some_and(|r| {
+                            r.machine.eq_ignore_ascii_case(&machine)
+                                && r.session_id.as_deref() == Some(session_id.as_str())
+                        })
+                    })
+                    .map(|c| c.id)
+                {
+                    self.page = Page::Conversation(existing);
+                    self.reveal_group(existing);
+                    return;
+                }
+                let entry = self.machines.by_name(&machine).cloned();
+                let summary = entry
+                    .as_ref()
+                    .and_then(|m| m.sessions.iter().find(|s| s.id == session_id))
+                    .cloned();
+                let address = entry.as_ref().map(|m| m.address.clone()).unwrap_or_else(|| machine.clone());
+                let model_label = entry.as_ref().and_then(MachineEntry::model_display);
+                let machine_name = entry.map(|m| m.name).unwrap_or(machine);
+                let updated = summary.as_ref().map_or_else(|| self.now(), |s| s.updated);
+                let running = summary.as_ref().is_some_and(|s| s.running);
+                let id = self.add_conversation(updated, true, PermissionMode::Manual, false, false, false);
+                if let Some(c) = self.conversation_mut(id) {
+                    c.title = summary
+                        .as_ref()
+                        .map(|s| s.title.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| "Remote conversation".to_owned());
+                    c.project = summary.and_then(|s| s.project);
+                    c.daemon_running = running;
+                    if running {
+                        c.turn_started = Some(updated);
+                    }
+                    c.remote = Some(RemoteConv {
+                        machine: machine_name,
+                        address: address.clone(),
+                        session_id: Some(session_id.clone()),
+                        model_label,
+                        starting: false,
+                        loading: true,
+                        disconnected: false,
+                    });
+                }
+                self.page = Page::Conversation(id);
+                self.reveal_group(id);
+                match &self.backend {
+                    Backend::Fixture => {
+                        let (transcript, still_running) = fixture::remote_session_replay(&session_id, self.now());
+                        if let Some(c) = self.conversation_mut(id) {
+                            c.transcript = transcript;
+                            c.daemon_running = still_running;
+                            if let Some(r) = &mut c.remote {
+                                r.loading = false;
+                            }
+                        }
+                        self.want_thumbs(cx);
+                    }
+                    #[cfg(feature = "live")]
+                    Backend::Live(_) => {
+                        crate::live::fetch_remote_transcript(id, address, session_id, cx);
+                    }
+                }
+            }
+            Msg::AskLocalAboutMachine(machine) => {
+                self.composer_panel = None;
+                self.project_picker = None;
+                let id = self.new_conversation_id();
+                if let Some(c) = self.conversation_mut(id)
+                    && c.draft.text().trim().is_empty()
+                {
+                    c.draft = EditorContent::new(&format!("Check on {machine}: "));
+                }
+                self.page = Page::Conversation(id);
+                cx.focus("composer");
+            }
+            Msg::SetConversationMachine(conv_id, target) => {
+                self.composer_panel = None;
+                let eligible = self
+                    .conversation(conv_id)
+                    .is_some_and(|c| c.is_empty() && !c.is_busy());
+                if !eligible {
+                    return;
+                }
+                match target {
+                    None => {
+                        let defaults = self.chat_defaults();
+                        let default_project = self.default_new_conversation_project();
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            c.remote = None;
+                            c.project = default_project;
+                            c.project_set_rev = None;
+                            c.set_permissions(defaults);
+                        }
+                    }
+                    Some(machine) => {
+                        let Some(entry) = self.machines.by_name(&machine).filter(|m| m.can_host_chat()).cloned() else {
+                            return;
+                        };
+                        let model_label = entry.model_display();
+                        if let Some(c) = self.conversation_mut(conv_id) {
+                            let mode = if c.permission_mode == PermissionMode::Bypass {
+                                PermissionMode::Auto
+                            } else {
+                                c.permission_mode
+                            };
+                            c.remote = Some(RemoteConv {
+                                machine: entry.name,
+                                address: entry.address,
+                                session_id: None,
+                                model_label,
+                                starting: false,
+                                loading: false,
+                                disconnected: false,
+                            });
+                            c.project = None;
+                            c.project_set_rev = None;
+                            c.draft_attachments.clear();
+                            c.draft_notice = None;
+                            c.screen_vision = false;
+                            c.clipboard = false;
+                            c.desktop = false;
+                            c.permission_mode = if c.act { mode } else { PermissionMode::Manual };
+                            c.auto_approve = c.act && c.permission_mode != PermissionMode::Manual;
+                        }
+                    }
+                }
+                cx.focus("composer");
+            }
+            Msg::MachinePickerOpen(id) => {
+                if self.first_run.is_some() || self.page != Page::Conversation(id) {
+                    return;
+                }
+                if matches!(self.composer_panel, Some(ComposerPanel::Machines(cur)) if cur == id) {
+                    self.close_composer_panel(cx);
+                    return;
+                }
+                self.project_picker = None;
+                self.composer_menu = None;
+                self.composer_panel = Some(ComposerPanel::Machines(id));
+                if self.machines.machines.is_empty() && !self.machines.loading {
+                    self.refresh_machines_if_live(cx);
+                }
+            }
+            Msg::RemoteTurnStarted { conv_id, result } => {
+                let now = self.now();
+                let Some(c) = self.conversation_mut(conv_id) else { return };
+                match result {
+                    Ok(sid) => {
+                        if let Some(r) = &mut c.remote {
+                            r.session_id = Some(sid);
+                            r.starting = false;
+                            r.disconnected = false;
+                        }
+                    }
+                    Err(err) => {
+                        c.daemon_running = false;
+                        c.turn_started = None;
+                        if let Some(r) = &mut c.remote {
+                            r.starting = false;
+                        }
+                        c.transcript.apply(Event::Error { text: err, retryable: true }, now);
+                    }
+                }
+            }
+            Msg::RemoteTranscriptLoaded { conv_id, result } => {
+                let now = self.now();
+                let mut need_thumbs = false;
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    if let Some(r) = &mut c.remote {
+                        r.loading = false;
+                    }
+                    match result {
+                        Ok((mut loaded, title, project, updated, running)) => {
+                            if let Some(t) = title.filter(|t| !t.is_empty()) {
+                                c.title = t;
+                            }
+                            if let Some(p) = project {
+                                c.project = Some(p);
+                            }
+                            c.updated = c.updated.max(updated);
+                            // Preserve local button clicks that happened while the transcript RPC was in flight.
+                            let decided: Vec<(String, crate::approval::Gate)> = c
+                                .transcript
+                                .items
+                                .iter()
+                                .filter_map(|item| match &item.body {
+                                    crate::transcript::Body::Tool(t) => t
+                                        .gate
+                                        .as_ref()
+                                        .filter(|g| !g.is_pending())
+                                        .map(|g| (t.call_id.clone(), g.clone())),
+                                    _ => None,
+                                })
+                                .collect();
+                            for (call_id, gate) in decided {
+                                if let Some(tool) = loaded.tool_mut(&call_id)
+                                    && tool.gate.as_ref().is_some_and(crate::approval::Gate::is_pending)
+                                {
+                                    tool.gate = Some(gate);
+                                }
+                            }
+                            let should_replace = !c
+                                .transcript
+                                .items
+                                .iter()
+                                .any(|i| matches!(i.body, crate::transcript::Body::User { .. }))
+                                || loaded.items.len() >= c.transcript.items.len()
+                                || !c.daemon_running;
+                            if should_replace {
+                                c.transcript = loaded;
+                            }
+                            c.daemon_running = running || c.transcript.busy;
+                            if c.daemon_running {
+                                c.turn_started = c.turn_started.or_else(|| c.transcript.last_user_at()).or(Some(updated));
+                            } else {
+                                c.turn_started = None;
+                            }
+                            need_thumbs = true;
+                        }
+                        Err(e) => {
+                            c.daemon_running = false;
+                            c.turn_started = None;
+                            c.transcript.apply(
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!("Couldn't load remote transcript: {e}"),
+                                },
+                                now,
+                            );
+                        }
+                    }
+                }
+                if need_thumbs {
+                    self.want_thumbs(cx);
+                }
+            }
+            Msg::RemoteActionError(conv_id, err) => {
+                let now = self.now();
+                if let Some(c) = self.conversation_mut(conv_id) {
+                    c.transcript.apply(Event::Notice { level: Level::Warning, text: err }, now);
+                }
+            }
+            #[cfg(feature = "live")]
+            Msg::RemoteDaemonEvent { machine, address, event } => {
+                crate::live::on_remote_daemon_event(self, machine, address, *event, cx);
+            }
+            Msg::RemotePeerConnected(machine) => {
+                if let Some(m) = self.machines.by_name_mut(&machine) {
+                    m.subscribed = true;
+                    m.reachable = true;
+                    m.error = None;
+                }
+                for c in &mut self.conversations {
+                    if let Some(r) = &mut c.remote
+                        && r.machine.eq_ignore_ascii_case(&machine)
+                    {
+                        r.disconnected = false;
+                    }
+                }
+            }
+            Msg::RemotePeerDisconnected(machine) => {
+                if let Some(m) = self.machines.by_name_mut(&machine) {
+                    m.subscribed = false;
+                }
+                let affected: Vec<(ConvId, bool)> = self
+                    .conversations
+                    .iter_mut()
+                    .filter_map(|c| {
+                        let r = c.remote.as_mut()?;
+                        if !r.machine.eq_ignore_ascii_case(&machine) {
+                            return None;
+                        }
+                        r.disconnected = true;
+                        r.starting = false;
+                        let was_running = c.daemon_running;
+                        c.daemon_running = false;
+                        if c.turn.is_none() {
+                            c.turn_started = None;
+                        }
+                        Some((c.id, was_running && c.turn.is_none() && c.transcript.busy))
+                    })
+                    .collect();
+                for (id, was_busy) in affected {
+                    if was_busy {
+                        self.apply(
+                            id,
+                            vec![
+                                Event::Notice {
+                                    level: Level::Warning,
+                                    text: format!(
+                                        "Connection to {machine} dropped; the turn may still be running there. Refresh Machines to reconnect."
+                                    ),
+                                },
+                                Event::TurnFinished {
+                                    resolved_model: None,
+                                    reason: crate::agent::FinishReason::Cancelled,
+                                    usage: crate::agent::Usage::default(),
+                                    decode_tps: None,
+                                },
+                            ],
+                            cx,
+                        );
+                    }
+                }
             }
             Msg::FirstRunDownload => {
                 if let Some(id) = self.first_choice() {
@@ -4385,14 +8316,291 @@ impl Tasuke {
                 self.first_run = None;
                 self.page = Page::Models;
             }
+            Msg::Hover(which) => self.hovered = which,
         }
     }
+
+    /// Look up an already-loaded local conversation matching a saved session ID.
+    pub fn local_conv_for_session(&self, session_id: &str) -> Option<ConvId> {
+        #[cfg(feature = "live")]
+        if let Some(c) = self
+            .conversations
+            .iter()
+            .find(|c| c.remote.is_none() && c.session.as_ref().is_some_and(|s| s.id().as_str() == session_id))
+        {
+            return Some(c.id);
+        }
+        if let Some(raw) = session_id.strip_prefix("conv-")
+            && let Ok(num) = raw.parse::<u64>()
+            && let Some(c) = self.conversations.iter().find(|c| c.remote.is_none() && c.id.0 == num)
+        {
+            return Some(c.id);
+        }
+        None
+    }
+
+    fn refresh_machines_if_live(&mut self, cx: &mut Cx<Msg>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend
+            && !self.machines.loading
+        {
+            self.machines.loading = true;
+            self.machines.error = None;
+            let paths = env.paths.clone();
+            cx.spawn(move || Msg::MachinesLoaded(crate::live::probe_machines(&paths, true)));
+        }
+        #[cfg(not(feature = "live"))]
+        let _ = cx;
+    }
+
+    #[cfg(feature = "live")]
+    fn refresh_machines_telemetry_if_live(&mut self, refresh: bool, cx: &mut Cx<Msg>) {
+        if matches!(self.backend, Backend::Live(_)) && !self.machines.telemetry_loading {
+            self.machines.telemetry_loading = true;
+            let peers: Vec<(String, String)> = self
+                .machines
+                .machines
+                .iter()
+                .filter(|m| m.reachable)
+                .map(|m| (m.name.clone(), m.address.clone()))
+                .collect();
+            cx.spawn(move || Msg::MachinesTelemetryLoaded(crate::live::poll_machines_telemetry(peers, refresh)));
+        }
+    }
+
+    /// Load usage rollups and provider rate limits on a worker thread.
+    /// `probe = None` skips CLI probes (fast range switch); `Some(false)` respects
+    /// the 60 s cache TTL; `Some(true)` forces fresh Antigravity & Codex CLI probes.
+    fn refresh_usage_if_live(&mut self, cx: &mut Cx<Msg>, probe: Option<bool>) {
+        #[cfg(feature = "live")]
+        if let Backend::Live(env) = &self.backend {
+            self.usage_panel.loading = true;
+            self.usage_panel.error = None;
+            let paths = env.paths.clone();
+            let range = self.usage_panel.range;
+            let machine = self.usage_panel.machine.clone();
+            cx.spawn(move || Msg::UsageLoaded(crate::live::load_usage(&paths, range, probe, machine)));
+        }
+        #[cfg(not(feature = "live"))]
+        let _ = (cx, probe);
+    }
+}
+
+fn summarize_probe_outcomes(
+    outcomes: &[tasuke_models::ProviderProbeOutcome],
+    explicit_refresh: bool,
+) -> Option<String> {
+    use tasuke_models::ProbeState;
+    let mut updated: Vec<&str> = Vec::new();
+    let mut unavailable: Vec<String> = Vec::new();
+    for o in outcomes {
+        match &o.state {
+            ProbeState::Updated => updated.push(o.source.as_str()),
+            ProbeState::Unavailable { reason } => unavailable.push(format!("{}: {reason}", o.source)),
+            ProbeState::Cached | ProbeState::Skipped => {}
+        }
+    }
+    if !updated.is_empty() && unavailable.is_empty() {
+        return explicit_refresh.then(|| format!("Probed {}.", updated.join(" & ")));
+    }
+    if !updated.is_empty() && !unavailable.is_empty() {
+        return Some(format!("Probed {} · {}", updated.join(" & "), unavailable.join(" · ")));
+    }
+    if explicit_refresh && !unavailable.is_empty() {
+        return Some(unavailable.join(" · "));
+    }
+    None
+}
+
+impl Tasuke {
+    fn apply_machines_snapshot(&mut self, mut snap: MachinesSnapshot) {
+        for m in &mut snap.machines {
+            if let Some(prev) = self.machines.by_name(&m.name)
+                && prev.address == m.address
+            {
+                m.subscribed = prev.subscribed;
+                if m.telemetry.is_none() && !m.telemetry_unsupported {
+                    m.telemetry = prev.telemetry.clone();
+                }
+            }
+            for c in &mut self.conversations {
+                if let Some(r) = &mut c.remote
+                    && r.machine.eq_ignore_ascii_case(&m.name)
+                {
+                    r.address = m.address.clone();
+                    if m.reachable {
+                        r.disconnected = false;
+                        if let Some(label) = m.model_display() {
+                            r.model_label = Some(label);
+                        }
+                    }
+                }
+            }
+        }
+        let peer_tels: Vec<(String, tasuke_models::MachineTelemetry)> = snap
+            .machines
+            .iter()
+            .filter_map(|m| m.telemetry.as_ref().map(|t| (m.name.clone(), t.clone())))
+            .collect();
+        self.machines.machines = snap.machines;
+        self.machines.local_remote_enabled = snap.local_remote_enabled;
+        self.machines.local_port = snap.local_port;
+        self.machines.local_share_models = snap.local_share_models;
+        self.machines.local_models_port = snap.local_models_port;
+        if let Some(tel) = snap.local_telemetry {
+            self.machines.record_history("__local__", &tel);
+            self.machines.local_telemetry = Some(tel);
+        }
+        for (name, tel) in peer_tels {
+            self.machines.record_history(&name, &tel);
+        }
+        self.machines.error = None;
+        self.sync_peer_models();
+        #[cfg(feature = "live")]
+        if matches!(self.backend, Backend::Live(_)) {
+            crate::live::sync_peer_subscriptions(self);
+        }
+    }
+}
+
+fn validate_machine_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Machine name can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Machine name can't contain spaces.".to_owned());
+    }
+    if !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("Use letters, numbers, hyphens, underscores, or dots for the machine name.".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_machine_address(address: &str) -> Result<String, String> {
+    let trimmed = address.trim();
+    if trimmed.is_empty() {
+        return Err("Host or IP address can't be empty.".to_owned());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Address can't contain spaces.".to_owned());
+    }
+    if trimmed.contains("://") || trimmed.contains('/') {
+        return Err("Enter a hostname or IP (with optional :port), not a URL.".to_owned());
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("Unclosed '[' in IPv6 address.".to_owned());
+        };
+        if host.parse::<std::net::IpAddr>().is_err() {
+            return Err("Invalid IPv6 address inside brackets.".to_owned());
+        }
+        if after.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err("Unexpected characters after ']' in IPv6 address.".to_owned());
+        };
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+        return Ok(trimmed.to_owned());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return Err("Enter a valid hostname, IPv4, or bracketed IPv6 address.".to_owned());
+        }
+        port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be a number between 1 and 65535.".to_owned())?;
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn format_machine_addr_for_display(raw: &str, default_port: u16) -> String {
+    let trimmed = raw.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:{default_port}"),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:{default_port}"),
+        };
+    }
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        return format!("{trimmed}:{default_port}");
+    }
+    if trimmed.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok()) {
+        return trimmed.to_owned();
+    }
+    format!("{trimmed}:{default_port}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::transcript::Body;
+
+    /// The sidebar asks for every conversation's links at each redraw: only
+    /// text that is new since the last one is looked through.
+    #[test]
+    fn a_redraw_looks_for_links_only_in_new_text() {
+        let mut t = Tasuke::fixture("home").unwrap();
+        let Page::Conversation(id) = t.page else { panic!() };
+        let c = t.conversation_mut(id).unwrap();
+        for i in 0..50 {
+            c.transcript.user(&format!("{i} {}", "words ".repeat(200)), 10);
+        }
+        let links = |t: &Tasuke| {
+            LINK_BYTES.set(0);
+            let c = t.conversation(id).unwrap();
+            let pr = c.effective_pr(None);
+            let issue = t.effective_issue(c, None, pr.as_ref());
+            (pr.map(|p| p.number), issue.map(|i| i.number), LINK_BYTES.get())
+        };
+        let (pr, issue, read) = links(&t);
+        assert_eq!((pr, issue), (None, None));
+        assert!(read > 50_000, "all of it is looked through once: {read}");
+        assert_eq!(links(&t), (None, None, 0), "nothing is new");
+
+        // A streamed answer: a link can arrive in pieces.
+        let c = t.conversation_mut(id).unwrap();
+        c.transcript.apply(Event::TextDelta { text: "See https://github.com/o/r/pull/1".into() }, 11);
+        let (pr, _, read) = links(&t);
+        assert_eq!(pr, Some(1));
+        assert!(read < 200, "{read}");
+        let c = t.conversation_mut(id).unwrap();
+        c.transcript.apply(Event::TextDelta { text: "2 and https://github.com/o/r/issues/7".into() }, 12);
+        let (pr, issue, read) = links(&t);
+        assert_eq!((pr, issue), (Some(12), Some(7)));
+        assert!(read < 300, "{read}");
+
+        // Another transcript in its place, the same length, is read afresh.
+        let c = t.conversation_mut(id).unwrap();
+        let n = c.transcript.items.len();
+        c.transcript = crate::transcript::Transcript::new();
+        for _ in 0..n {
+            c.transcript.user("https://github.com/o/r/pull/99", 13);
+        }
+        assert_eq!(links(&t).0, Some(99));
+    }
+
+    #[test]
+    fn a_legacy_daemon_turn_does_not_inherit_the_windows_previous_model() {
+        let mut t = Tasuke::fixture("day-theme").unwrap();
+        let Page::Conversation(id) = t.page else { panic!() };
+        let c = t.conversation_mut(id).unwrap();
+        assert!(c.latest_model().is_some());
+        c.daemon_running = true;
+        c.transcript.user("Voice prompt", 10);
+        c.apply_event(Event::TurnStarted { turn: 2, model: None }, 10);
+        assert_eq!(c.latest_model(), None);
+    }
 
     #[test]
     fn every_fixture_builds() {
@@ -4427,5 +8635,33 @@ mod tests {
         assert!(t.conversation(first).unwrap().is_empty());
         assert_eq!(t.new_conversation_id(), first, "one empty conversation at a time");
         assert_eq!(t.recent().len(), 6, "empty ones aren't listed");
+    }
+
+    #[test]
+    fn accounts_message_populates_google_models_from_single_acp_probe() {
+        let mut h = aizome_kit::testing::Harness::with(
+            Tasuke::fixture("home").unwrap(),
+            aizome_kit::theme::Appearance::default(),
+            false,
+        );
+        assert!(h.program().models.google_models.is_empty());
+
+        let discovered = vec![
+            CloudModelInfo { id: "gemini-3-pro".into(), name: "Gemini 3 Pro".into(), context: None },
+            CloudModelInfo { id: "gemini-3-flash".into(), name: "Gemini 3 Flash".into(), context: None },
+        ];
+        h.send(Msg::Accounts(vec![(
+            CloudProvider::Google,
+            Account::Acp {
+                agent_name: "Antigravity".into(),
+                connected: true,
+                binary_missing: false,
+                error: None,
+                models: discovered.clone(),
+            },
+        )]));
+
+        assert!(h.program().models.account(CloudProvider::Google).connected());
+        assert_eq!(h.program().models.google_models, discovered);
     }
 }

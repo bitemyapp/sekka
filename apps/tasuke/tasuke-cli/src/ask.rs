@@ -34,12 +34,16 @@ usage: tasuke ask [options] REQUEST…   (REQUEST - reads it from stdin)
   --voice                  shorthand for voice mode (--tts --screen-vision)
   --daemon                 send the turn through a running tasuke-daemon
   --socket PATH            daemon socket path (implies --daemon)
+  --machine HOST           run the turn on another Sekka machine's daemon across
+                           the tailnet (its [remote] must be on; implies --daemon)
   --session ID             continue a conversation
   --project ID             attach/use project workspace context and project memory
+  --attach PATH            attach a photo or file to the request (repeatable)
   --json                   print every event as a JSON line
   --answer-file PATH       also write the final answer there
-  --model ID               a downloaded model, or anthropic/ID or openai/ID for
-                           a cloud model through a connected account
+  --model ID               a downloaded model, anthropic/ID, openai/ID,
+                           google/ID, or peer/HOST/ID for a peer GPU model
+  --model-host HOST        route local model inference through HOST's shared proxy
   --base-url URL --model NAME --api-key KEY
                            a server other than Tasuke's own
   --vision --coords pixel|norm1000|norm1|affine:XS,XO,YS,YO --marks --desktop-only
@@ -88,9 +92,10 @@ fn ask(args: &[String]) -> Result<i32, String> {
     let mut explicit_coords = false;
     let mut use_daemon = false;
     let mut daemon_socket: Option<PathBuf> = None;
+    let mut machine: Option<String> = None;
     let mut voice_mode = false;
     let mut daemon_overrides = TurnOverrides::default();
-    let (mut base_url, mut model, mut api_key) = (None, None, None);
+    let (mut base_url, mut model, mut api_key, mut model_host) = (None, None, None, None);
     let mut local_only_flags: Vec<&'static str> = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -161,6 +166,10 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 daemon_overrides.screen_vision = Some(true);
             }
             "--daemon" => use_daemon = true,
+            "--machine" => {
+                use_daemon = true;
+                machine = Some(val(a)?.to_owned());
+            }
             "--socket" => {
                 use_daemon = true;
                 daemon_socket = Some(PathBuf::from(val(a)?));
@@ -171,6 +180,13 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 o.project = Some(p.clone());
                 daemon_overrides.project = Some(p);
             }
+            "--attach" | "-a" => {
+                local_only_flags.push("--attach");
+                let p = PathBuf::from(val(a)?);
+                let att = tasuke_agent::Attachment::from_path(&p)
+                    .map_err(|e| format!("--attach {}: {e}", p.display()))?;
+                o.attachments.push(att);
+            }
             "--json" => json = true,
             "--answer-file" => answer_file = Some(PathBuf::from(val(a)?)),
             "--base-url" => {
@@ -179,6 +195,11 @@ fn ask(args: &[String]) -> Result<i32, String> {
                 base_url = Some(u);
             }
             "--model" => model = Some(val(a)?),
+            "--model-host" => {
+                let h = val(a)?;
+                daemon_overrides.model_host = Some(h.clone());
+                model_host = Some(h);
+            }
             "--api-key" => {
                 let k = val(a)?;
                 daemon_overrides.api_key = Some(k.clone());
@@ -262,25 +283,38 @@ fn ask(args: &[String]) -> Result<i32, String> {
             _ => text.push(a.clone()),
         }
     }
-    // "anthropic/claude-haiku-5-5" is a cloud model; a bare id is a local one.
-    match model.as_deref().map(|m| (m, tasuke_models::CloudModelRef::parse(m))) {
-        Some((_, Some(r))) => {
+    // "anthropic/claude-haiku-5-5" is a cloud model; "peer/HOST/ID" is a peer GPU model.
+    if let Some(m) = model.as_deref() {
+        if let Some(rest) = m.strip_prefix("peer/")
+            && let Some((host, peer_id)) = rest.split_once('/')
+            && !host.trim().is_empty()
+            && !peer_id.trim().is_empty()
+        {
+            o.use_peer_model(host.trim(), peer_id.trim());
+            daemon_overrides.provider = None;
+            daemon_overrides.model = Some(peer_id.trim().to_owned());
+            daemon_overrides.model_host = Some(host.trim().to_owned());
+        } else if let Some(r) = tasuke_models::CloudModelRef::parse(m) {
             o.use_cloud(r.provider, &r.id);
             daemon_overrides.provider = Some(r.provider);
             daemon_overrides.model = Some(r.id);
-        }
-        Some((m, None)) if o.provider.is_some() => {
+            daemon_overrides.model_host = None;
+        } else if o.provider.is_some() {
             o.use_local(m);
             daemon_overrides.model = Some(m.to_owned());
-        }
-        Some((m, None)) => {
+        } else {
             o.model = m.to_owned();
             daemon_overrides.model = Some(m.to_owned());
         }
-        None => {}
+    }
+    if let Some(h) = model_host {
+        o.provider = None;
+        o.model_host = Some(h);
+        o.api_key = None;
     }
     if let Some(u) = base_url {
         o.base_url = u;
+        o.model_host = None;
     }
     if let Some(k) = api_key {
         o.api_key = Some(k);
@@ -291,7 +325,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
         std::io::stdin().lock().read_to_string_lossy(&mut request);
     }
     let request = request.trim().to_owned();
-    if request.is_empty() {
+    if request.is_empty() && o.attachments.is_empty() {
         return Err(format!("what should Tasuke do?\n{USAGE}"));
     }
     let approve = approve.unwrap_or(if std::io::stdin().is_terminal() { Approve::Ask } else { Approve::Never });
@@ -305,6 +339,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
         }
         return ask_via_daemon(
             daemon_socket.unwrap_or_else(default_socket_path),
+            machine.as_deref(),
             session_id,
             &request,
             if voice_mode { TurnSource::Voice } else { TurnSource::Chat },
@@ -319,6 +354,9 @@ fn ask(args: &[String]) -> Result<i32, String> {
         return Err("no model is chosen: run `tasuke recommend`, then `tasuke use ID` (or pass --model)".into());
     }
     apply_catalog(&mut o, explicit_vision, explicit_coords);
+    o.fleet = Some(std::sync::Arc::new(tasuke_daemon::DaemonFleetBridge::from_paths(
+        &tasuke_models::Paths::from_env(),
+    )));
 
     let session = match &session_id {
         Some(id) => Session::load(&o.data_dir, id).map_err(|e| format!("conversation {id}: {e}"))?,
@@ -395,7 +433,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
             }
             Event::Notice { text, .. } if !json => eprintln!("· {text}"),
             Event::Error { text, .. } if !json => eprintln!("error: {text}"),
-            Event::TurnFinished { reason, usage, decode_tps } => {
+            Event::TurnFinished { reason, usage, decode_tps, .. } => {
                 finished = Some(*reason);
                 if !json {
                     if !at_line_start {
@@ -430,6 +468,7 @@ fn ask(args: &[String]) -> Result<i32, String> {
 #[allow(clippy::too_many_arguments)]
 fn ask_via_daemon(
     socket: PathBuf,
+    machine: Option<&str>,
     session_id: Option<SessionId>,
     request: &str,
     source: TurnSource,
@@ -438,14 +477,15 @@ fn ask_via_daemon(
     json: bool,
     answer_file: Option<PathBuf>,
 ) -> Result<i32, String> {
-    let client = DaemonClient::new(&socket);
-    let is_default_socket = socket == tasuke_daemon::default_socket_path();
-    let fmt_err = |e: std::io::Error| {
-        if is_default_socket {
-            tasuke_daemon::format_daemon_error(&e)
-        } else {
-            format!("connecting to tasuke-daemon ({}): {e}", socket.display())
-        }
+    let client = match machine {
+        Some(host) => tasuke_daemon::Fleet::from_paths(&tasuke_models::Paths::from_env()).resolve(host),
+        None => DaemonClient::new(&socket),
+    };
+    let is_default_socket = machine.is_none() && socket == tasuke_daemon::default_socket_path();
+    let fmt_err = |e: std::io::Error| match machine {
+        Some(host) => format!("Tasuke on {host}: {e}"),
+        _ if is_default_socket => tasuke_daemon::format_daemon_error(&e),
+        _ => format!("connecting to tasuke-daemon ({}): {e}", socket.display()),
     };
     let mut sub = match client.subscribe(session_id.clone()) {
         Ok(s) => s,
@@ -536,7 +576,7 @@ fn ask_via_daemon(
             }
             Event::Notice { text, .. } if !json => eprintln!("· {text}"),
             Event::Error { text, .. } if !json => eprintln!("error: {text}"),
-            Event::TurnFinished { reason, usage, decode_tps } => {
+            Event::TurnFinished { reason, usage, decode_tps, .. } => {
                 finished = Some(*reason);
                 if !json {
                     if !at_line_start {
@@ -620,8 +660,38 @@ fn ask_tty(call: &ToolCall, needs: &Approval) -> Decision {
                 eprintln!("    {line}");
             }
         }
+        ToolCall::MachineRun { machine, command, purpose, .. } => {
+            eprintln!("  Machine: {machine}");
+            if !purpose.is_empty() {
+                eprintln!("  Purpose: {purpose}");
+            }
+            for line in command.lines() {
+                eprintln!("    {line}");
+            }
+        }
         ToolCall::WriteFile { diff, .. } | ToolCall::EditFile { diff, .. } => {
             for line in diff.lines().take(60) {
+                eprintln!("    {line}");
+            }
+        }
+        ToolCall::MachineWriteFile { machine, diff, path, .. }
+        | ToolCall::MachineEditFile { machine, diff, path, .. } => {
+            eprintln!("  Machine: {machine} ({path})");
+            for line in diff.lines().take(60) {
+                eprintln!("    {line}");
+            }
+        }
+        ToolCall::MachineDispatch { machine, request, .. } => {
+            eprintln!("  Machine: {machine}");
+            for line in request.lines().take(20) {
+                eprintln!("    {line}");
+            }
+        }
+        ToolCall::DelegateTask { target, role, task, act, isolation, .. } => {
+            let mode = if *act { "act" } else { "read-only" };
+            let role_str = role.as_deref().unwrap_or("general");
+            eprintln!("  Target: {target} ({role_str}, {mode}, isolation={isolation})");
+            for line in task.lines().take(20) {
                 eprintln!("    {line}");
             }
         }

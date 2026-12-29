@@ -124,7 +124,8 @@ pub(crate) fn body_with_tools(
     if !built.mcp_servers.is_empty() {
         body.insert("mcp_servers".into(), Value::Array(built.mcp_servers));
     }
-    if adaptive(model) {
+    let thinking_off = params.get("thinking_off").and_then(Value::as_bool) == Some(true);
+    if adaptive(model) && !thinking_off {
         // A readable summary for the folded "Thinking" line. Claude's earlier
         // thinking holds only for the system prompt and tools it had then; a
         // note or the prompt changed in the middle of a conversation costs it
@@ -168,22 +169,51 @@ fn image_block(path: &std::path::Path) -> Value {
             let mime = crate::vision::media_type_for(&bytes, path);
             json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": base64(&bytes)}})
         }
-        Err(_) => json!({"type": "text", "text": "[a screenshot that is no longer on disk]"}),
+        Err(_) => json!({"type": "text", "text": "[an attached image that is no longer on disk]"}),
     }
+}
+
+fn file_blocks(path: &std::path::Path, name: &str, mime: &str) -> Vec<Value> {
+    if mime == "application/pdf"
+        && let Ok(bytes) = std::fs::read(path)
+        && bytes.len() <= crate::chat::INLINE_PDF_LIMIT
+    {
+        return vec![
+            json!({
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": base64(&bytes),
+                },
+                "title": name,
+            }),
+            json!({
+                "type": "text",
+                "text": format!("[Attached PDF: {name} ({} bytes) at {}]", bytes.len(), path.display()),
+            }),
+        ];
+    }
+    let text = crate::chat::format_file_part_text(path, name, mime, crate::chat::INLINE_TEXT_LIMIT * 2);
+    vec![json!({"type": "text", "text": text})]
 }
 
 fn user_blocks(content: &Content) -> Vec<Value> {
     match content {
         Content::Text(t) if t.is_empty() => Vec::new(),
         Content::Text(t) => vec![json!({"type": "text", "text": t})],
-        Content::Parts(parts) => parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text } if text.is_empty() => None,
-                Part::Text { text } => Some(json!({"type": "text", "text": text})),
-                Part::Image { path } => Some(image_block(path)),
-            })
-            .collect(),
+        Content::Parts(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                match p {
+                    Part::Text { text } if text.is_empty() => {}
+                    Part::Text { text } => out.push(json!({"type": "text", "text": text})),
+                    Part::Image { path } => out.push(image_block(path)),
+                    Part::File { path, name, mime } => out.extend(file_blocks(path, name, mime)),
+                }
+            }
+            out
+        }
     }
 }
 
@@ -248,6 +278,12 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
         "message_start" => {
             if let Some(u) = v.pointer("/message/usage") {
                 usage(acc, u);
+                out.push(Delta::Usage {
+                    prompt_tokens: acc.reply.prompt_tokens,
+                    cached_tokens: acc.reply.cached_tokens,
+                    cache_write_tokens: acc.reply.cache_write_tokens,
+                    completion_tokens: acc.reply.completion_tokens,
+                });
             }
         }
         "content_block_start" => {
@@ -384,6 +420,12 @@ pub(crate) fn feed(acc: &mut Accumulator, v: &Value) -> Result<Vec<Delta>, Strea
             }
             if let Some(u) = v.get("usage") {
                 usage(acc, u);
+                out.push(Delta::Usage {
+                    prompt_tokens: acc.reply.prompt_tokens,
+                    cached_tokens: acc.reply.cached_tokens,
+                    cache_write_tokens: acc.reply.cache_write_tokens,
+                    completion_tokens: acc.reply.completion_tokens,
+                });
             }
         }
         "error" => {
@@ -414,6 +456,7 @@ fn usage(acc: &mut Accumulator, u: &Value) {
         let written = n("cache_creation_input_tokens").unwrap_or(0);
         acc.reply.prompt_tokens = Tokens(input + read + written);
         acc.reply.cached_tokens = Tokens(read);
+        acc.reply.cache_write_tokens = Tokens(written);
     }
     if let Some(o) = n("output_tokens") {
         acc.reply.completion_tokens = Tokens(o);
@@ -474,6 +517,24 @@ mod tests {
         assert_eq!(betas("claude-opus-5-5"), "server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01");
         assert_eq!(betas("claude-haiku-4-5"), "");
         assert!(body("claude-haiku-4-5", &messages, &[], Tokens(4096), &Map::new()).get("thinking").is_none());
+
+        let mut effort_params = Map::new();
+        effort_params.insert("effort".into(), json!("max"));
+        let with_effort = body("claude-opus-5-5", &messages, &[], Tokens(4096), &effort_params);
+        assert_eq!(with_effort["output_config"], json!({"effort": "max"}));
+        assert_eq!(
+            with_effort["thinking"],
+            json!({
+                "type": "adaptive",
+                "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+            })
+        );
+
+        let mut off_params = Map::new();
+        off_params.insert("thinking_off".into(), json!(true));
+        let suppressed = body("claude-opus-5-5", &messages, &[], Tokens(4096), &off_params);
+        assert!(suppressed.get("thinking").is_none());
     }
 
     #[test]
@@ -521,7 +582,25 @@ mod tests {
             deltas.extend(acc.feed(e).ok().expect("no failure"));
         }
         let r = acc.finish();
-        assert_eq!(deltas, vec![Delta::Reasoning("Disk first.".into()), Delta::Text("Looking.".into())]);
+        assert_eq!(
+            deltas,
+            vec![
+                Delta::Usage {
+                    prompt_tokens: Tokens(912),
+                    cached_tokens: Tokens(900),
+                    cache_write_tokens: Tokens(0),
+                    completion_tokens: Tokens(1),
+                },
+                Delta::Reasoning("Disk first.".into()),
+                Delta::Text("Looking.".into()),
+                Delta::Usage {
+                    prompt_tokens: Tokens(912),
+                    cached_tokens: Tokens(900),
+                    cache_write_tokens: Tokens(0),
+                    completion_tokens: Tokens(40),
+                },
+            ]
+        );
         assert_eq!(r.content, "Looking.");
         assert_eq!(r.reasoning, "Disk first.");
         assert_eq!(r.calls.len(), 1);

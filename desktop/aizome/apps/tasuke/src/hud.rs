@@ -149,7 +149,7 @@ impl HudState {
                     self.active_session = Some(session_id);
                 }
                 match event {
-                    Event::TurnStarted { turn } => {
+                    Event::TurnStarted { turn, .. } => {
                         if turn.0 <= 1 {
                             self.reply.clear();
                         }
@@ -641,7 +641,12 @@ mod tests {
         let _ = hud.apply(DaemonEvent::TurnEvent {
             session_id: sid,
             turn_id: 1,
-            event: Event::TurnFinished { reason: FinishReason::Answered, usage: Usage::default(), decode_tps: None },
+            event: Event::TurnFinished {
+                reason: FinishReason::Answered,
+                usage: Usage::default(),
+                decode_tps: None,
+                resolved_model: None,
+            },
         });
 
         // AwaitingApproval surfaces warning pill and expanded height without auto-hiding.
