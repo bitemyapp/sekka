@@ -236,6 +236,9 @@ in
     runHook preInstall
     removed=0
     for profile in target/*/ target/*/*/; do
+      case "$profile" in
+        */build/) continue ;;
+      esac
       [ -d "$profile"build ] || continue
       for name in ${lib.escapeShellArgs names}; do
         if [ -d "$profile"build/"$name" ]; then

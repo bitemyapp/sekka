@@ -222,7 +222,7 @@ impl Session {
         if self
             .shared
             .input_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
                 pending.checked_add(bytes).filter(|n| *n <= INPUT_LIMIT)
             })
             .is_err()

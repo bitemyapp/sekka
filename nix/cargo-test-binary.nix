@@ -14,13 +14,19 @@ in
     cargo test --no-run ${arguments} --message-format=json-render-diagnostics > "${messages}"
   '';
   install = destination: ''
-    mapfile -t tests < <(${lib.getExe jq} -r \
+    runHook preInstall
+    jq_out=$(${lib.getExe jq} -r \
       'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
       "${messages}")
+    tests=()
+    if [ -n "$jq_out" ]; then
+      mapfile -t tests <<< "$jq_out"
+    fi
     if [ "''${#tests[@]}" -ne 1 ]; then
       echo "error: expected one test binary from cargo test --no-run, got ''${#tests[@]}: ''${tests[*]}" >&2
       exit 1
     fi
     install -Dm755 "''${tests[0]}" "${destination}"
+    runHook postInstall
   '';
 }

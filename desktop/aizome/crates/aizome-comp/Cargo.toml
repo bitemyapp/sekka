@@ -30,3 +30,8 @@ png = "0.18"
 libc = "0.2"
 serde_json.workspace = true
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+# `aizome-comp-logic` is loaded with dlopen at run time, never linked, so Cargo
+# builds it alongside the binary and tests without any Rust reference to it.
+[lints.cargo]
+unused_dependencies = "allow"

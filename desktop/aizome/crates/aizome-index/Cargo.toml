@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-log.workspace = true
 libc = "0.2"
 # SQLite built in, as Aizome's other SQLite (Yukimi's store) is: one copy.
 rusqlite = { version = "0.40", features = ["bundled"] }

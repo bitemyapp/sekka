@@ -277,7 +277,6 @@ name = "aizome-index"
 version = "0.1.0"
 dependencies = [
  "libc",
- "log",
  "rusqlite",
 ]
 
