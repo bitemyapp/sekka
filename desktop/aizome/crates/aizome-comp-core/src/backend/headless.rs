@@ -186,10 +186,15 @@ impl Headless {
     }
 
     /// Uploads a surface tree's `wl_shm` pixels into GLES textures ahead of
-    /// redraw.
-    pub fn import_shm(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {
-        if let HeadlessRenderer::Gles(r) = &mut self.renderer {
-            super::import_surface_tree_now(r.as_mut(), surface);
+    /// redraw, and returns the buffers of `fresh` it copied.
+    pub fn import_shm(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        fresh: &[smithay::reexports::wayland_server::protocol::wl_surface::WlSurface],
+    ) -> Vec<smithay::backend::renderer::utils::Buffer> {
+        match &mut self.renderer {
+            HeadlessRenderer::Gles(r) => super::import_surface_tree_now(r.as_mut(), surface, fresh),
+            HeadlessRenderer::Pixman(_) => Vec::new(),
         }
     }
 

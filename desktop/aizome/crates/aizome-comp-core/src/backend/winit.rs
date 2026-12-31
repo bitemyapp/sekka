@@ -102,9 +102,13 @@ impl WinitBackend {
     }
 
     /// Uploads a surface tree's `wl_shm` pixels into GLES textures ahead of
-    /// redraw.
-    pub fn import_shm(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {
-        super::import_surface_tree_now(self.backend.renderer(), surface);
+    /// redraw, and returns the buffers of `fresh` it copied.
+    pub fn import_shm(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        fresh: &[smithay::reexports::wayland_server::protocol::wl_surface::WlSurface],
+    ) -> Vec<smithay::backend::renderer::utils::Buffer> {
+        super::import_surface_tree_now(self.backend.renderer(), surface, fresh)
     }
 
     pub fn redraw(

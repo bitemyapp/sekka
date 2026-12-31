@@ -192,15 +192,17 @@ Notes for client authors:
 - wl_shm takes every format the renderer reads (ABGR8888 and XBGR8888
   besides ARGB and XRGB). Under single-GPU GLES a committed shm buffer is
   uploaded into a texture on commit so redraws don't pay the copy cost;
-  under pixman (and multi-GPU udev) pixels are read when drawn. Across
-  every renderer and every surface role — windows, sync subsurfaces,
-  popups, layer surfaces, cursors, drag icons, and commits before a role
-  is assigned — Smithay alone owns `wl_buffer.release` and sends it once
-  when the buffer is replaced, detached (`attach(None)`), or its surface
-  is destroyed. Sending an extra early release on top of Smithay emitted
-  two releases per commit, which crashed GTK 3 apps that drop a Cairo
-  reference on each release (Firefox tooltips/panels in #355, Remmina
-  custom RDP cursors in #599) and raced with double-buffered clients.
+  under pixman (and multi-GPU udev) pixels are read when drawn. For every
+  surface role — windows, sync subsurfaces, popups, layer surfaces,
+  cursors, drag icons, and commits before a role is assigned — an uploaded
+  commit gets one `wl_buffer.release`, right after the upload, so a client
+  can draw its next frame into the same buffer. A buffer that wasn't
+  uploaded is kept until it is replaced, detached (`attach(None)`), or its
+  surface is destroyed; attached several times in a row, it gets one
+  release for them all. Smithay's own release on replacement would be a
+  second one for an uploaded commit, so `Aizome::release_copied` holds it
+  back: two releases crashed GTK 3 apps that drop a Cairo reference on each
+  (Firefox tooltips/panels in #355, Remmina custom RDP cursors in #599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
@@ -635,11 +637,11 @@ nix develop .#aizome --command cargo test -p aizome-comp
 - `tests/input_method.rs`: an input method counting its serial as IBus
   does types into a text input that checks serials as foot does, across a
   display turned off and on.
-- `tests/protocols.rs`: wl_shm formats, one release per shm buffer
+- `tests/protocols.rs`: wl_shm formats, one release per shm commit
   through replacement and unmap/destruction across windows, sync
   subsurfaces (including unread ones under a bufferless toplevel),
-  cursors, and drag icons under GLES and pixman, and drag and drop with
-  an icon and actions.
+  cursors (including one image attached repeatedly), and drag icons under
+  GLES and pixman, and drag and drop with an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron
   open theirs (an xdg-toplevel-icon set and destroyed before its buffer,
   either decoration mode, activation with their own token), and the icon

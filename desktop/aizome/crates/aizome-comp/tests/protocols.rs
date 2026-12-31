@@ -1,7 +1,8 @@
 //! What clients ask of the compositor's wl_shm and DnD paths: wl_shm in ABGR
-//! and XBGR, every wl_shm buffer released once when replaced, detached, or
-//! destroyed (across windows, sync subsurfaces, cursors, and drag icons under
-//! both GLES and pixman), and drag and drop with an icon surface that moves
+//! and XBGR, every wl_shm buffer released once a commit, as soon as its
+//! pixels are uploaded under GLES and when it is replaced, detached, or
+//! destroyed under pixman (across windows, sync subsurfaces, cursors, and
+//! drag icons), and drag and drop with an icon surface that moves
 //! by wl_surface.offset and data source actions (version 3).
 
 mod common;
@@ -167,8 +168,18 @@ fn synth(c: &Compositor, events: Vec<Synthetic>) {
     c.ok(Request::Synthesize { events });
 }
 
+/// The releases a commit's buffer has had while it is still current: GLES
+/// has copied its pixels and gives it back at once, and pixman draws from it.
+fn releases_while_current(c: &Compositor) -> usize {
+    match c.request(Request::Stats { reset: false }) {
+        Response::Stats { stats } => usize::from(stats.renderer == "gles"),
+        r => panic!("{r:?}"),
+    }
+}
+
 fn shm_formats_and_release(renderer_name: &str) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let current = releases_while_current(&c);
     let mut a = Client::new(&c, "org.example.probe");
     assert!(a.state.formats.contains(&wl_shm::Format::Abgr8888), "ABGR8888 offered: {:?}", a.state.formats);
     assert!(a.state.formats.contains(&wl_shm::Format::Xbgr8888), "XBGR8888 offered: {:?}", a.state.formats);
@@ -179,7 +190,7 @@ fn shm_formats_and_release(renderer_name: &str) {
     a.surface.commit();
     c.settle();
     a.roundtrip();
-    assert_eq!(first.load(Ordering::SeqCst), 0, "the current buffer is kept until replaced or detached");
+    assert_eq!(first.load(Ordering::SeqCst), current, "the current buffer goes back once it is copied");
     let w = c.window("org.example.probe").unwrap();
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 150, w.geometry.y + 100, rgb(0xcc6622), "the first buffer's pixels shown");
@@ -192,7 +203,7 @@ fn shm_formats_and_release(renderer_name: &str) {
     c.settle();
     a.roundtrip();
     assert_eq!(first.load(Ordering::SeqCst), 1, "one release when replaced");
-    assert_eq!(second.load(Ordering::SeqCst), 0, "replacement buffer is kept while current");
+    assert_eq!(second.load(Ordering::SeqCst), current, "the replacement goes back once it is copied");
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 150, w.geometry.y + 100, rgb(0x22aa44), "the replacement buffer's pixels shown");
 
@@ -389,6 +400,7 @@ fn shm_buffers_in_abgr_and_released_once_pixman() {
 /// while the client still owns the cursors (Remmina RDP, #599).
 fn cursor_buffer_release(renderer_name: &str) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let current = releases_while_current(&c);
     let mut a = Client::new(&c, "org.example.probe");
     let g = c.window("org.example.probe").unwrap().geometry;
     synth(&c, vec![Synthetic::PointerMotion { x: f64::from(g.x + 50), y: f64::from(g.y + 50) }]);
@@ -402,14 +414,14 @@ fn cursor_buffer_release(renderer_name: &str) {
     cursor.attach(Some(&image), 0, 0);
     cursor.commit();
     a.roundtrip();
-    assert_eq!(initial.load(Ordering::SeqCst), 0, "pre-role cursor buffer is kept until replaced");
+    assert_eq!(initial.load(Ordering::SeqCst), current, "pre-role cursor buffer goes back once it is copied");
 
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
-    for (color, releases) in [(0x2266cc, &first), (0x22aa44, &second)] {
-        let b = a.buffer(32, 32, color, Some(releases.clone()));
+    let images = [(0x2266cc, &first), (0x22aa44, &second)].map(|(c, r)| a.buffer(32, 32, c, Some(r.clone())));
+    for b in &images {
         pointer.set_cursor(serial, Some(&cursor), 0, 0);
-        cursor.attach(Some(&b), 0, 0);
+        cursor.attach(Some(b), 0, 0);
         cursor.damage_buffer(0, 0, 32, 32);
         cursor.commit();
         a.roundtrip();
@@ -420,12 +432,35 @@ fn cursor_buffer_release(renderer_name: &str) {
     assert!(!state.cursor_hidden && state.cursor_name.is_none(), "the client cursor is active");
     assert_eq!(initial.load(Ordering::SeqCst), 1, "one release for the image committed before set_cursor");
     assert_eq!(first.load(Ordering::SeqCst), 1, "one release on cursor replacement");
-    assert_eq!(second.load(Ordering::SeqCst), 0, "active cursor buffer is kept until replaced or destroyed");
+    assert_eq!(second.load(Ordering::SeqCst), current, "active cursor buffer goes back once it is copied");
+
+    // GTK 3 attaches the same cursor again as the pointer enters, leaves,
+    // grabs and ungrabs. Each copied commit is answered; pixman still draws
+    // from the buffer, so it answers them together when it is replaced.
+    for n in 2..=5 {
+        cursor.attach(Some(&images[1]), 0, 0);
+        cursor.commit();
+        a.roundtrip();
+        assert_eq!(second.load(Ordering::SeqCst), current * n, "one release for each repeated attach");
+    }
+    let repeated = if current == 1 { 5 } else { 1 };
+
+    // Two images in turn, as an animated cursor shows them.
+    for n in 1..=3 {
+        for b in &images {
+            cursor.attach(Some(b), 0, 0);
+            cursor.commit();
+            a.roundtrip();
+        }
+        assert_eq!(first.load(Ordering::SeqCst), 1 + n, "one release for each turn of the first image");
+        assert_eq!(second.load(Ordering::SeqCst), repeated + n - 1 + current, "and of the second");
+    }
+
     cursor.destroy();
     a.roundtrip();
     assert_eq!(initial.load(Ordering::SeqCst), 1, "no second release for initial cursor buffer");
-    assert_eq!(first.load(Ordering::SeqCst), 1, "no second release for replaced cursor buffer");
-    assert_eq!(second.load(Ordering::SeqCst), 1, "one release on cursor destruction");
+    assert_eq!(first.load(Ordering::SeqCst), 4, "no second release for replaced cursor buffer");
+    assert_eq!(second.load(Ordering::SeqCst), repeated + 3, "one release on cursor destruction");
 }
 
 #[test]
@@ -443,6 +478,7 @@ fn cursor_buffer_released_once_pixman() {
 /// mid-drag replacement and destruction.
 fn dnd_icon_buffer_release(renderer_name: &str) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let current = releases_while_current(&c);
     let mut a = Client::new(&c, "org.example.probe");
     let g = c.window("org.example.probe").unwrap().geometry;
     let ddm: wl_data_device_manager::WlDataDeviceManager = a.globals.bind(&a.qh, 3..=3, ()).unwrap();
@@ -470,7 +506,7 @@ fn dnd_icon_buffer_release(renderer_name: &str) {
     icon.attach(Some(&b0), 0, 0);
     icon.commit();
     a.roundtrip();
-    assert_eq!(initial.load(Ordering::SeqCst), 0, "pre-role drag icon buffer is kept until replaced");
+    assert_eq!(initial.load(Ordering::SeqCst), current, "pre-role drag icon buffer goes back once it is copied");
 
     dev.start_drag(Some(&source), &a.surface, Some(&icon), serial);
 
@@ -483,7 +519,7 @@ fn dnd_icon_buffer_release(renderer_name: &str) {
     c.settle();
     a.roundtrip();
     assert_eq!(initial.load(Ordering::SeqCst), 1, "one release for the pre-role icon buffer");
-    assert_eq!(first.load(Ordering::SeqCst), 0, "current drag icon buffer is kept until replaced");
+    assert_eq!(first.load(Ordering::SeqCst), current, "current drag icon buffer goes back once it is copied");
     let img = c.screenshot();
     assert_px(&img, px + 40, py + 40, rgb(0xee1111), "the drag icon's first frame shown");
 
@@ -496,7 +532,7 @@ fn dnd_icon_buffer_release(renderer_name: &str) {
     a.roundtrip();
     assert_eq!(initial.load(Ordering::SeqCst), 1, "no second release for pre-role icon buffer");
     assert_eq!(first.load(Ordering::SeqCst), 1, "one release on drag icon replacement");
-    assert_eq!(second.load(Ordering::SeqCst), 0, "replacement drag icon buffer is kept until destroyed");
+    assert_eq!(second.load(Ordering::SeqCst), current, "replacement drag icon buffer goes back once it is copied");
     let img = c.screenshot();
     assert_px(&img, px + 40, py + 40, rgb(0x22aa44), "the drag icon's replacement frame shown");
 
@@ -520,10 +556,11 @@ fn dnd_icon_buffer_released_once_pixman() {
 
 /// A sync subsurface's frames, as GTK maps a tooltip or a Firefox panel:
 /// the child commits a buffer, and the parent's commit applies it. Each
-/// buffer is released once on replacement or destruction on both GLES and
-/// pixman. GTK frees a buffer on a second release (#355).
+/// buffer is released once: under GLES with that commit, under pixman on
+/// replacement or destruction. GTK frees a buffer on a second release (#355).
 fn sync_subsurface_release(renderer_name: &str) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let current = releases_while_current(&c);
     let mut a = Client::new(&c, "org.example.probe");
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let child = a.compositor.create_surface(&a.qh, ());
@@ -537,7 +574,7 @@ fn sync_subsurface_release(renderer_name: &str) {
     a.surface.commit();
     c.settle();
     a.roundtrip();
-    assert_eq!(first.load(Ordering::SeqCst), 0, "sync subsurface buffer is kept while current");
+    assert_eq!(first.load(Ordering::SeqCst), current, "sync subsurface buffer goes back once it is copied");
     let w = c.window("org.example.probe").unwrap();
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 50, w.geometry.y + 40, rgb(0x22aa44), "the subsurface's pixels shown");
@@ -551,7 +588,7 @@ fn sync_subsurface_release(renderer_name: &str) {
     c.settle();
     a.roundtrip();
     assert_eq!(first.load(Ordering::SeqCst), 1, "one release on subsurface replacement");
-    assert_eq!(second.load(Ordering::SeqCst), 0, "replacement subsurface buffer is kept while current");
+    assert_eq!(second.load(Ordering::SeqCst), current, "replacement subsurface buffer goes back once it is copied");
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 50, w.geometry.y + 40, rgb(0xaa2244), "the replacement subsurface's pixels shown");
 
@@ -579,6 +616,7 @@ fn sync_subsurface_buffer_released_once_pixman() {
 /// toplevel maps instead of the frame it committed.
 fn unread_subsurface_buffer_kept(renderer_name: &str) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let current = releases_while_current(&c);
     let mut a = Client::new(&c, "org.example.probe");
     let wm: xdg_wm_base::XdgWmBase = a.globals.bind(&a.qh, 1..=6, ()).unwrap();
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
@@ -625,7 +663,7 @@ fn unread_subsurface_buffer_kept(renderer_name: &str) {
     c.settle();
     a.roundtrip();
     assert_eq!(releases.load(Ordering::SeqCst), 1, "one release for one commit");
-    assert_eq!(second.load(Ordering::SeqCst), 0, "replacement buffer is kept until destroyed");
+    assert_eq!(second.load(Ordering::SeqCst), current, "the replacement, copied, goes back at once");
 
     child.destroy();
     a.roundtrip();

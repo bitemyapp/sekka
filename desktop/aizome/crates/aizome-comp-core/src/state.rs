@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use aizome_config::Settings;
 use aizome_theme::Palette;
+use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::utils::output_update;
 use smithay::desktop::{PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, XkbConfig};
@@ -340,6 +341,9 @@ pub struct Aizome {
     /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
     /// still gets `wl_surface.leave`.
     pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
+    /// By `wl_buffer`, the `Buffer` of its last commit released early
+    /// ([`Aizome::release_copied`]), until the client destroys it.
+    pub released_shm: HashMap<ObjectId, Buffer>,
     /// Outputs came, went or changed: the logic hears it before the next
     /// frame.
     pub outputs_dirty: bool,
@@ -605,6 +609,7 @@ impl State {
             window_outputs_dirty: false,
             dirty_output_windows: HashSet::new(),
             popup_surfaces: HashMap::new(),
+            released_shm: HashMap::new(),
             outputs_dirty: false,
             recovery: Default::default(),
             labels: {

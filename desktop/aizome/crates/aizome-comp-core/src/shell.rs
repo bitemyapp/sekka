@@ -4,11 +4,12 @@
 //! The commit handling and popup grab follow anvil's (smithay, MIT
 //! licence: Copyright (c) 2017 Victor Berger and Victor Brekenfeld).
 
+use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use aizome_ipc::Event;
-use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
+use smithay::backend::renderer::utils::{Buffer, on_commit_buffer_handler, with_renderer_surface_state};
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
     WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
@@ -50,11 +51,38 @@ use tracing::{debug, info, warn};
 use crate::WinId;
 use crate::focus::Focus;
 use crate::logic::{MapInfo, ToplevelRequest};
-use crate::state::{ClientState, LockState, Mapped, State, Unmapped};
+use crate::state::{Aizome, ClientState, LockState, Mapped, State, Unmapped};
 use crate::view::WinView;
 
 impl BufferHandler for State {
-    fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+    fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+        self.az.released_shm.remove(&buffer.id());
+    }
+}
+
+impl Aizome {
+    /// Sends the one `wl_buffer.release` of a commit whose pixels are in a
+    /// texture, so the client can draw its next frame into the same buffer.
+    ///
+    /// Smithay sends another when it drops the last clone of its `Buffer`,
+    /// and two for one commit break clients that count them (GTK 3's
+    /// cursors in #599, its subsurfaces in #355). So a clone is held here,
+    /// and let go only when that release is due: at the next copied commit
+    /// of the same `wl_buffer`. One clone a `wl_buffer` is enough.
+    fn release_copied(&mut self, buffer: Buffer) {
+        match self.released_shm.entry(buffer.id()) {
+            // Attached again after another: dropping the old clone sends it.
+            Entry::Occupied(mut held) if !std::ptr::eq::<WlBuffer>(&**held.get(), &*buffer) => {
+                held.insert(buffer);
+            }
+            // Attached again while current: Smithay kept the `Buffer` it has.
+            Entry::Occupied(_) => buffer.release(),
+            Entry::Vacant(none) => {
+                buffer.release();
+                none.insert(buffer);
+            }
+        }
+    }
 }
 
 impl CompositorHandler for State {
@@ -115,16 +143,18 @@ impl CompositorHandler for State {
         // A sync subsurface's state is applied with its parent's commit,
         // which calls this for the child first and then for the parent.
         // Smithay takes the child's buffer only in the parent's call, so
-        // pre-upload wl_shm textures then, and leave wl_buffer.release to
-        // Smithay alone across every surface role.
-        let has_fresh_shm = !is_sync_subsurface(surface) && crate::backend::has_fresh_shm_buffer(surface);
+        // upload wl_shm pixels and release their buffers then.
+        let fresh_shm =
+            if is_sync_subsurface(surface) { Vec::new() } else { crate::backend::fresh_shm_surfaces(surface) };
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
-        if has_fresh_shm {
-            self.backend.import_shm(surface);
+        if !fresh_shm.is_empty() {
+            for buffer in self.backend.import_shm(surface, &fresh_shm) {
+                self.az.release_copied(buffer);
+            }
         }
 
         let mut root = surface.clone();

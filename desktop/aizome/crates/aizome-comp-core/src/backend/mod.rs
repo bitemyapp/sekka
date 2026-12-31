@@ -11,6 +11,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::RenderElementStates;
+use smithay::backend::renderer::utils::{Buffer, with_renderer_surface_state};
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{
@@ -104,21 +105,15 @@ impl Backend {
 
     /// Under GLES (on a single GPU), uploads a commit's `wl_shm` pixels
     /// into textures ahead of the next frame so redraws don't pay the copy
-    /// cost. Pixman draws directly from client memory, and multi-GPU udev
-    /// leaves `wl_shm` for the draw renderer.
-    ///
-    /// Never calls `wl_buffer.release()` here: Smithay's
-    /// `RendererSurfaceState` owns the attached buffer and sends `release`
-    /// once when the buffer is replaced, detached (`attach(None)`), or the
-    /// surface is destroyed. Sending an extra release here violates the
-    /// Wayland protocol by emitting two releases for one commit, breaking
-    /// refcounted clients (GTK 3 custom cursors in #599, subsurfaces in
-    /// #355) and racing with double-buffered clients.
-    pub fn import_shm(&mut self, surface: &WlSurface) {
+    /// cost, and returns the buffers of the `fresh` surfaces it copied, for
+    /// [`Aizome::release_copied`]. Pixman draws directly from client memory,
+    /// and multi-GPU udev leaves `wl_shm` for the draw renderer, so there it
+    /// returns none and Smithay releases them when they are replaced.
+    pub fn import_shm(&mut self, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<Buffer> {
         match self {
-            Backend::Headless(h) => h.import_shm(surface),
-            Backend::Winit(w) => w.import_shm(surface),
-            Backend::Udev(u) => u.import_shm(surface),
+            Backend::Headless(h) => h.import_shm(surface, fresh),
+            Backend::Winit(w) => w.import_shm(surface, fresh),
+            Backend::Udev(u) => u.import_shm(surface, fresh),
         }
     }
 
@@ -482,40 +477,36 @@ where
     Ok(Capture { width: size.w as u32, height: size.h as u32, rgba })
 }
 
-/// Whether a commit of this surface tree is about to make a new `wl_shm`
-/// buffer current (call before `on_commit_buffer_handler`, which takes it).
-pub fn has_fresh_shm_buffer(surface: &WlSurface) -> bool {
-    use std::cell::Cell;
-
+/// The surfaces of this tree whose commit is about to make a `wl_shm` buffer
+/// current (call before `on_commit_buffer_handler`, which takes it).
+pub fn fresh_shm_surfaces(surface: &WlSurface) -> Vec<WlSurface> {
     use smithay::backend::renderer::{BufferType, buffer_type};
     use smithay::wayland::compositor::{
         BufferAssignment, SurfaceAttributes, TraversalAction, with_surface_tree_upward,
     };
-    let found = Cell::new(false);
+    let mut fresh = Vec::new();
     with_surface_tree_upward(
         surface,
         (),
-        |_, states, _| {
-            if found.get() {
-                return TraversalAction::Break;
-            }
+        |_, _, _| TraversalAction::DoChildren(()),
+        |surface, states, _| {
             if let Some(BufferAssignment::NewBuffer(b)) =
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref()
                 && matches!(buffer_type(b), Some(BufferType::Shm))
             {
-                found.set(true);
-                return TraversalAction::Break;
+                fresh.push(surface.clone());
             }
-            TraversalAction::DoChildren(())
         },
-        |_, _, _| {},
-        |_, _, _| !found.get(),
+        |_, _, _| true,
     );
-    found.get()
+    fresh
 }
 
-/// Uploads a surface tree's textures into `renderer` ahead of redraw.
-pub fn import_surface_tree_now<R>(renderer: &mut R, surface: &WlSurface)
+/// Uploads a surface tree's textures into `renderer` ahead of redraw, and
+/// returns the buffers of the `fresh` surfaces that are in them now. The
+/// import's `Ok` doesn't say: Smithay leaves out what is under a surface
+/// with no buffer yet.
+pub fn import_surface_tree_now<R>(renderer: &mut R, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<Buffer>
 where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
@@ -523,6 +514,15 @@ where
     if let Err(e) = smithay::backend::renderer::utils::import_surface_tree(renderer, surface) {
         tracing::debug!("importing a commit: {e:?}");
     }
+    let context = renderer.context_id();
+    let copied = |s: &WlSurface| {
+        with_renderer_surface_state(s, |state| {
+            state.texture(context.clone())?;
+            state.buffer().cloned()
+        })
+        .flatten()
+    };
+    fresh.iter().filter_map(copied).collect()
 }
 
 /// What an output shows and the colour behind it: its scene, or for a
