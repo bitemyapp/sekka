@@ -238,7 +238,22 @@ fn real_launcher_chrome_and_calculator_keep_the_deskbar_clear() {
     c.ok(Request::Fill { id: Some(browser), state: Some(true) });
     c.ok(Request::Focus { id: browser });
     c.settle();
-    let before = c.windows().into_iter().find(|w| w.id == browser).unwrap().geometry;
+    // Chrome can draw its own decorations. Check the common outer frame,
+    // then compare each client's content with its own pre-launch geometry.
+    let windows = c.windows();
+    let browser_window = windows.iter().find(|w| w.id == browser).unwrap();
+    let tab_window = windows.iter().find(|w| w.id == tab.id).unwrap();
+    let outer = |w: &aizome_ipc::WindowInfo| {
+        let r = w.geometry;
+        if w.client_side_decorations {
+            aizome_ipc::Rect::new(r.x, r.y - 22, r.w, r.h + 22)
+        } else {
+            aizome_ipc::Rect::new(r.x - 1, r.y - 25, r.w + 2, r.h + 26)
+        }
+    };
+    assert_eq!(outer(browser_window), outer(tab_window));
+    let before = browser_window.geometry;
+    let tab_before = tab_window.geometry;
     keep(&c.screenshot(), "layout-desktop-before");
 
     // Use the actual launcher and its keyboard path, as in the recording.
@@ -250,7 +265,7 @@ fn real_launcher_chrome_and_calculator_keep_the_deskbar_clear() {
     wait("launcher closed", || shell_state(&c, &shell).is_some_and(|s| s["palette"].is_null()));
     c.settle();
     for w in c.windows().into_iter().filter(|w| w.id == browser || w.id == tab.id) {
-        assert_eq!(w.geometry, before, "launch changed {}", w.app_id);
+        assert_eq!(w.geometry, if w.id == browser { before } else { tab_before }, "launch changed {}", w.app_id);
         assert!(w.geometry.x + w.geometry.w <= 1208);
     }
     keep(&c.screenshot(), "layout-desktop-after-launch");
@@ -268,7 +283,7 @@ fn real_launcher_chrome_and_calculator_keep_the_deskbar_clear() {
     c.wait_windows("Deskbar restored", |ws| ws.iter().any(|w| w.id == browser && w.geometry == before));
     c.ok(Request::Focus { id: tab.id });
     c.settle();
-    assert_eq!(c.window("layout-tab").unwrap().geometry, before);
+    assert_eq!(c.window("layout-tab").unwrap().geometry, tab_before);
     keep(&c.screenshot(), "layout-desktop-after-toggle");
     for w in c.windows() {
         c.ok(Request::Close { id: Some(w.id) });
