@@ -116,7 +116,12 @@ print(json.dumps(window()))
 SCALE = 2
 
 
-def click_word(name, word, *, sidebar=False, exact_case=False, aliases=()):
+def click_word(name, word, *, sidebar=False, exact_case=False, aliases=(), joined=False, topmost=False):
+    """Click `word` where OCR reads it. `joined` also takes it run into its
+    neighbours, as Tesseract reads a light label on the accent colour
+    ("Add for Everyone" as "addtorEveryone"); case stays exact then.
+    `topmost` takes the highest reading, for an alert over the window's own
+    labels."""
     deadline = time.monotonic() + WAIT
     while True:
         capture(name)
@@ -131,9 +136,12 @@ def click_word(name, word, *, sidebar=False, exact_case=False, aliases=()):
             candidates = []
             for row in rows:
                 label = row["text"].strip()
-                matches = label == word if exact_case else label.casefold() in {
-                    candidate.casefold() for candidate in (word, *aliases)
-                }
+                if joined:
+                    matches = word in label
+                elif exact_case:
+                    matches = label == word
+                else:
+                    matches = label.casefold() in {candidate.casefold() for candidate in (word, *aliases)}
                 x, y = int(row["left"]) / SCALE, int(row["top"]) / SCALE
                 if matches and (not sidebar or (x < 210 and y > 100)):
                     candidates.append((x + int(row["width"]) / SCALE / 2,
@@ -143,12 +151,23 @@ def click_word(name, word, *, sidebar=False, exact_case=False, aliases=()):
         if candidates:
             break
         assert time.monotonic() < deadline, (word, [row["text"] for row in rows if row["text"].strip()])
-    x, y = candidates[-1] if not sidebar else candidates[0]
+    if topmost:
+        x, y = min(candidates, key=lambda c: c[1])
+    else:
+        x, y = candidates[-1] if not sidebar else candidates[0]
     hypr("hyprctl dispatch " + shlex.quote(f"hl.dsp.cursor.move({{x={x}, y={y}}})"))
     tatami.succeed("YDOTOOL_SOCKET=/run/ydotoold/socket ydotool mousemove -x 1 -y 0")
     time.sleep(0.2)
     tatami.succeed("YDOTOOL_SOCKET=/run/ydotoold/socket ydotool click 0xC0")
     time.sleep(1)
+
+
+def park_pointer():
+    """Move the pointer off the window, so no hover tooltip covers a label or
+    is read in its place."""
+    hypr("hyprctl dispatch " + shlex.quote("hl.dsp.cursor.move({x=10, y=10})"))
+    tatami.succeed("YDOTOOL_SOCKET=/run/ydotoold/socket ydotool mousemove -x 1 -y 0")
+    time.sleep(0.3)
 
 
 def measure(label, pid):
@@ -202,8 +221,12 @@ click_word("before-disabled-personal", "Me")
 assert len(clients()) == before
 assert not tatami.succeed("pgrep -f '[n]ix (shell|profile)' || true").strip()
 configuration = tatami.succeed("sha256sum /etc/nixos/configuration.nix")
-click_word("before-install-everyone", "Everyone")
-capture_until("install-steam", lambda text: "install steam" in text.casefold())
+# The disabled "Install for Me" button's tooltip would cover "Add for Everyone".
+park_pointer()
+click_word("before-install-everyone", "Everyone", joined=True)
+capture_until("draft-steam", lambda text: "pending change" in text.casefold() and "review" in text.casefold())
+click_word("before-review-steam", "Review", joined=True)
+capture_until("review-steam", lambda text: "review changes" in text.casefold() and "steam" in text.casefold())
 tatami.send_key("esc")
 time.sleep(1)
 assert tatami.succeed("sha256sum /etc/nixos/configuration.nix") == configuration
@@ -211,9 +234,10 @@ tatami.fail("test -e /etc/nixos/yukimi.nix")
 tatami.fail("pgrep -f '[y]ukimi-helper|[p]kexec'")
 # Reach Tatami's real authentication agent, then dismiss its password dialog.
 # This checks the installed policy/helper path without authorizing a change.
-click_word("before-reopen-steam", "steam", exact_case=True)
-click_word("before-authentication", "Everyone")
-capture_until("confirm-authentication", lambda text: "install steam" in text.casefold())
+# The pointer still rests on Review & Apply…, whose tooltip starts "Review".
+park_pointer()
+click_word("before-reopen-review", "Review", joined=True)
+capture_until("confirm-authentication", lambda text: "review changes" in text.casefold() and "steam" in text.casefold())
 tatami.send_key("ret")
 tatami.wait_until_succeeds("pgrep -f '[p]kexec'", timeout=WAIT)
 capture_until("tatami-authentication",
@@ -250,8 +274,14 @@ for scale, mode, label in [(1.25, "1920x1080@60", "fractional"), (1, "1280x800@6
     # Yukimi's window is laid out again for the new monitor; it must fit.
     until(fits, lambda: (window(), monitor()))
 
+# Steam is still staged (its authentication was dismissed), so quitting asks
+# first. The pending-changes bar below has a Discard of its own.
+park_pointer()
 tatami.send_key("ctrl-q")
+capture_until("quit-asks", lambda text: "pending change" in text.casefold() and "lost when" in text.casefold())
+click_word("before-discard-and-close", "Discard", joined=True, topmost=True)
 tatami.wait_until_succeeds(f"test ! -e /proc/{pid}", timeout=WAIT)
+assert tatami.succeed("sha256sum /etc/nixos/configuration.nix") == configuration
 assert not window(), clients()
 tatami.succeed("test ! -S /run/user/1000/aizome-app.yukimi.sock")
 tatami.fail("coredumpctl --no-legend list | grep -i yukimi")

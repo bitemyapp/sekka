@@ -12,6 +12,7 @@ use yukimi_system::human_size;
 use super::widgets::{monogram, tap};
 use super::{banner, empty, group, item_row, link, mono, pending, tag};
 use crate::app::{Msg, Page, Removal, Yukimi};
+use crate::draft::UndoItem;
 use crate::model::SystemPackage;
 
 /// How many of the system's other packages show before "Show all".
@@ -23,6 +24,10 @@ const ALL_HEIGHT: f64 = 448.0;
 
 fn remove_button(tooltip: &str, msg: Msg) -> Element<Msg> {
     icon_button(Icon::Trash).plain().on_press(msg).tooltip(tooltip.to_owned()).into()
+}
+
+fn undo_button(tooltip: &str, item: UndoItem) -> Element<Msg> {
+    button("Undo").plain().compact().icon(Icon::Undo2).on_press(Msg::UndoDraft(item)).tooltip(tooltip.to_owned()).into()
 }
 
 /// A row for a package: its name, what it is (from the index, once there
@@ -58,10 +63,36 @@ fn added(app: &Yukimi) -> Element<Msg> {
     let file = model.setup.packages_file().map(|f| f.display().to_string()).unwrap_or_else(|| "yukimi.nix".into());
     let mine = &model.configured.yukimi;
     let mut rows = Vec::new();
-    if mine.is_empty() {
+    if mine.is_empty() && app.draft.add_packages.is_empty() && app.draft.add_programs.is_empty() {
         rows.push(empty("None yet: find applications and packages in Discover."));
     }
     for program in &mine.programs {
+        let app_entry = model.catalog.iter().find(|a| a.program.as_ref() == Some(program));
+        let name = app_entry.map_or(program.as_str(), |a| a.name.as_str());
+        let subtitle = app_entry.map_or_else(|| format!("programs.{program}"), |a| a.description.clone());
+        let trailing = if app.draft.remove_programs.contains(program) {
+            vec![
+                tag("program", Role::Violet),
+                tag("removing", Role::Warning),
+                undo_button("Keep installed", UndoItem::RemoveProgram(program.clone())),
+            ]
+        } else {
+            vec![
+                tag("program", Role::Violet),
+                remove_button(
+                    "Stage removal for everyone — review and apply below",
+                    Msg::Remove(Removal::Program(program.clone())),
+                ),
+            ]
+        };
+        rows.push(item_row(
+            Some(monogram(name, 28.0)),
+            text(name.to_owned()).weight(600.0).into(),
+            Some(text(subtitle).size(12.0).role(Role::Text3).into()),
+            trailing,
+        ));
+    }
+    for program in &app.draft.add_programs {
         let app_entry = model.catalog.iter().find(|a| a.program.as_ref() == Some(program));
         let name = app_entry.map_or(program.as_str(), |a| a.name.as_str());
         let subtitle = app_entry.map_or_else(|| format!("programs.{program}"), |a| a.description.clone());
@@ -71,16 +102,28 @@ fn added(app: &Yukimi) -> Element<Msg> {
             Some(text(subtitle).size(12.0).role(Role::Text3).into()),
             vec![
                 tag("program", Role::Violet),
-                remove_button("Remove for everyone", Msg::Remove(Removal::Program(program.clone()))),
+                tag("adding", Role::Accent),
+                undo_button("Undo installing", UndoItem::AddProgram(program.clone())),
             ],
         ));
     }
     for attr in &mine.packages {
+        let trailing = if app.draft.remove_packages.contains(attr) {
+            vec![tag("removing", Role::Warning), undo_button("Keep installed", UndoItem::RemovePackage(attr.clone()))]
+        } else {
+            vec![remove_button(
+                "Stage removal for everyone — review and apply below",
+                Msg::Remove(Removal::Package(attr.clone())),
+            )]
+        };
+        rows.push(package_row(app, attr, None, trailing));
+    }
+    for attr in &app.draft.add_packages {
         rows.push(package_row(
             app,
             attr,
             None,
-            vec![remove_button("Remove for everyone", Msg::Remove(Removal::Package(attr.clone())))],
+            vec![tag("adding", Role::Accent), undo_button("Undo installing", UndoItem::AddPackage(attr.clone()))],
         ));
     }
     group(
@@ -108,7 +151,10 @@ fn just_for_you(app: &Yukimi) -> Element<Msg> {
             app,
             &title,
             Some(fallback),
-            vec![remove_button("Remove from your profile", Msg::Remove(Removal::ForMe(element.name.clone())))],
+            vec![remove_button(
+                "Remove from your profile now (no password)",
+                Msg::Remove(Removal::ForMe(element.name.clone())),
+            )],
         ));
     }
     group(
@@ -145,15 +191,25 @@ fn listed(app: &Yukimi, entries: &[ListedPackage], user: Option<&str>) -> Option
                 ),
                 Vec::new(),
             ),
-            Some(attr) => package_row(
-                app,
-                attr,
-                None,
-                vec![remove_button(
-                    &format!("Take it out of {file}"),
-                    Msg::Remove(Removal::Listed { attr: attr.clone(), user: user.map(str::to_owned) }),
-                )],
-            ),
+            Some(attr) => {
+                let removing = match user {
+                    None => app.draft.unlist_system.contains(attr),
+                    Some(u) => app.draft.unlist_user.contains(&(u.to_owned(), attr.clone())),
+                };
+                let trailing = if removing {
+                    let undo = match user {
+                        None => UndoItem::UnlistSystem(attr.clone()),
+                        Some(u) => UndoItem::UnlistUser { user: u.to_owned(), attr: attr.clone() },
+                    };
+                    vec![tag("removing", Role::Warning), undo_button("Keep in configuration", undo)]
+                } else {
+                    vec![remove_button(
+                        &format!("Stage removing from {file} — review and apply below"),
+                        Msg::Remove(Removal::Listed { attr: attr.clone(), user: user.map(str::to_owned) }),
+                    )]
+                };
+                package_row(app, attr, None, trailing)
+            }
         })
         .collect();
     Some(group(title, Some(description), None, rows))
@@ -165,8 +221,12 @@ fn chosen(app: &Yukimi) -> Vec<Element<Msg>> {
     let mut groups = Vec::new();
     for source in &model.setup.facts.catalogs {
         let Some(setting) = &source.setting else { continue };
-        let Some(ids) = model.configured.settings.get(setting).filter(|ids| !ids.is_empty()) else { continue };
-        let rows = ids
+        let configured_ids = model.configured.settings.get(setting).map(Vec::as_slice).unwrap_or(&[]);
+        let adding_ids = app.draft.add_apps.get(setting);
+        if configured_ids.is_empty() && adding_ids.is_none_or(BTreeSet::is_empty) {
+            continue;
+        }
+        let mut rows: Vec<Element<Msg>> = configured_ids
             .iter()
             .map(|id| {
                 let entry = model.catalog.iter().find(|a| a.id == *id && a.setting.as_ref() == Some(setting));
@@ -175,10 +235,18 @@ fn chosen(app: &Yukimi) -> Vec<Element<Msg>> {
                 if let Some(a) = entry {
                     right.push(tag(&a.category, Role::Text3));
                 }
-                right.push(remove_button(
-                    "Remove for everyone",
-                    Msg::Remove(Removal::App { setting: setting.clone(), id: id.clone(), name: name.clone() }),
-                ));
+                if app.draft.remove_apps.get(setting).is_some_and(|s| s.contains(id)) {
+                    right.push(tag("removing", Role::Warning));
+                    right.push(undo_button(
+                        "Keep installed",
+                        UndoItem::RemoveApp { setting: setting.clone(), id: id.clone() },
+                    ));
+                } else {
+                    right.push(remove_button(
+                        "Stage removal for everyone — review and apply below",
+                        Msg::Remove(Removal::App { setting: setting.clone(), id: id.clone(), name: name.clone() }),
+                    ));
+                }
                 item_row(
                     Some(monogram(&name, 28.0)),
                     text(name).weight(600.0).into(),
@@ -187,6 +255,27 @@ fn chosen(app: &Yukimi) -> Vec<Element<Msg>> {
                 )
             })
             .collect();
+        if let Some(ids) = adding_ids {
+            for id in ids {
+                let entry = model.catalog.iter().find(|a| a.id == *id && a.setting.as_ref() == Some(setting));
+                let name = entry.map_or(id.as_str(), |a| a.name.as_str()).to_owned();
+                let mut right = Vec::new();
+                if let Some(a) = entry {
+                    right.push(tag(&a.category, Role::Text3));
+                }
+                right.push(tag("adding", Role::Accent));
+                right.push(undo_button(
+                    "Undo installing",
+                    UndoItem::AddApp { setting: setting.clone(), id: id.clone() },
+                ));
+                rows.push(item_row(
+                    Some(monogram(&name, 28.0)),
+                    text(name).weight(600.0).into(),
+                    entry.map(|a| text(a.description.clone()).size(12.0).role(Role::Text3).into()),
+                    right,
+                ));
+            }
+        }
         groups.push(group(
             source.title.as_deref().unwrap_or("Applications chosen for this system"),
             Some(format!("Listed in {setting}, for everyone on this computer.")),

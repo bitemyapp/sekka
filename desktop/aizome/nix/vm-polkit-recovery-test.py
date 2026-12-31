@@ -84,7 +84,7 @@ def authenticate():
 def propose(target):
     until("previous job sheet closes", lambda: not find("Stop") and not find("Close"))
     user(f"aizomectl spawn aizome-yukimi --choose qa.install={target}")
-    click("Apply…")
+    click("Review & Apply…")
     click("Apply")
 
 
@@ -97,7 +97,11 @@ polkit = machine.succeed("systemctl show polkit -p MainPID --value").strip()
 propose("first")
 authenticate()
 machine.wait_until_succeeds("test -x /run/current-system/sw/bin/qa-first-package")
-until("polkit restarted by the system package change", lambda:
+# Since nixpkgs 49be54137c (2026-12-10) a change to the system's packages
+# only reloads polkit; an activation that updates polkit itself restarts it.
+# Restart it as that one would, so the second install crosses a restart.
+machine.succeed("systemctl restart polkit")
+until("polkit restarted between the installs", lambda:
       machine.succeed("systemctl show polkit -p MainPID --value").strip() not in ["0", polkit])
 assert machine.succeed("pgrep -u alice -x aizome-shell").strip() == shell
 # A GUI launch must not have acquired a terminal for authentication. The

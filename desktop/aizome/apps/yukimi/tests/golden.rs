@@ -123,3 +123,29 @@ fn comparison_sheets() {
         assert_golden(&mut h, sheet, golden(&format!("comparison-packages-{name}")), 1.0);
     }
 }
+
+#[test]
+fn batch_review_goldens() {
+    if std::env::var_os("AIZOME_FONT_DIR").is_none() {
+        return;
+    }
+    for (theme, name) in [(ThemeChoice::Night, "night"), (ThemeChoice::Day, "day")] {
+        let mut h = sample(theme);
+        let w = h.window();
+        h.send(Msg::Show(Page::Discover));
+        h.send(Msg::InstallForEveryone("gimp2".into()));
+        h.send(Msg::Show(Page::Installed));
+        h.send(Msg::Remove(aizome_yukimi::app::Removal::Package("ripgrep".into())));
+        h.send(Msg::Remove(aizome_yukimi::app::Removal::Listed { attr: "wget".into(), user: None }));
+        h.send(Msg::Pick { setting: "calamares.loginScreen".into(), id: "aizome".into(), on: true });
+        if theme == ThemeChoice::Night {
+            assert_golden(&mut h, w, golden("draft-bar-night"), 1.0);
+        }
+        h.send(Msg::OpenReview);
+        settle(&mut h, |a| a.review.as_ref().is_some_and(|r| r.diff.is_some()));
+        let sheet = h.program().review.as_ref().unwrap().sheet;
+        assert_golden(&mut h, sheet, golden(&format!("review-summary-{name}")), 1.0);
+        h.send(Msg::ReviewTab(true));
+        assert_golden(&mut h, sheet, golden(&format!("review-diff-{name}")), 1.0);
+    }
+}

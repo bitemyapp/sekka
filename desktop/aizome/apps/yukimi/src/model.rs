@@ -265,6 +265,10 @@ pub struct Model {
     pub paths: Paths,
     /// What could not be read, to say so instead of failing.
     pub problems: Vec<String>,
+    /// Why a file Yukimi changes for everyone couldn't be read, when one
+    /// couldn't. It writes whole lists from what it read, so it changes
+    /// nothing rather than write them from nothing.
+    pub unreadable: Option<String>,
 }
 
 impl Default for Model {
@@ -288,6 +292,7 @@ impl Default for Model {
             store: None,
             freeable: None,
             problems: Vec::new(),
+            unreadable: None,
             paths: Paths::default(),
         }
     }
@@ -329,13 +334,20 @@ impl Model {
 
     fn read_configuration(&mut self) {
         self.read_installer_applications();
+        self.unreadable = None;
         let setup = &self.setup;
-        if let Some(file) = setup.packages_file()
-            && let Ok(text) = std::fs::read_to_string(&file)
-        {
-            match packages::read(&text) {
-                Ok(choices) => self.configured.yukimi = choices,
-                Err(e) => self.problems.push(format!("{}: {e}", file.display())),
+        if let Some(file) = setup.packages_file() {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => match packages::read(&text) {
+                    Ok(choices) => self.configured.yukimi = choices,
+                    Err(e) => self.problems.push(format!("{}: {e}", file.display())),
+                },
+                // Yukimi writes it the first time it installs something.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    self.problems.push(format!("{} could not be read: {e}", file.display()));
+                    self.unreadable = Some(unreadable(&file, &e));
+                }
             }
         }
         let Some(main) = &setup.main else {
@@ -345,6 +357,7 @@ impl Model {
             Ok(text) => text,
             Err(e) => {
                 self.problems.push(format!("{} could not be read: {e}", main.display()));
+                self.unreadable = Some(unreadable(main, &e));
                 return;
             }
         };
@@ -471,6 +484,9 @@ impl Model {
                 "Yukimi is looking at the configuration in {}, not this computer's own, so it changes nothing",
                 self.paths.etc_nixos().display()
             ));
+        }
+        if let Some(why) = &self.unreadable {
+            return Some(why.clone());
         }
         self.setup.main.is_none().then(|| {
             format!(
@@ -699,6 +715,20 @@ fn by_app(versions: Vec<Heavy>) -> Vec<Heavy> {
         .collect()
 }
 
+/// Why Yukimi changes nothing in `file`, which it couldn't read.
+pub fn unreadable(file: &Path, e: &std::io::Error) -> String {
+    let cause = if e.kind() == std::io::ErrorKind::PermissionDenied {
+        "you aren't allowed to read it".to_owned()
+    } else {
+        e.to_string()
+    };
+    format!(
+        "Yukimi can't read {} ({cause}), so it changes nothing for everyone: it would write that file without \
+         what is in it",
+        file.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,6 +802,36 @@ mod tests {
         system.manifest(r#"{"selected":["firefox"]}"#);
         system.model.read_configuration();
         assert!(!system.model.app_installed(&app("fish", Some("calamares.applications")), &BTreeSet::new()));
+    }
+
+    #[test]
+    fn an_unreadable_configuration_changes_nothing_for_everyone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |file: &Path, mode| std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mut system = System::new("unreadable");
+        system.model.paths.elsewhere = false;
+        let main = system.model.setup.main.clone().unwrap();
+        let file = system.model.setup.packages_file().unwrap();
+        system.model.read_configuration();
+        // No yukimi.nix yet is how it starts.
+        assert_eq!(system.model.cannot_change_system(), None);
+        mode(&main, 0o000);
+        if std::fs::read(&main).is_ok() {
+            eprintln!("skipped: permissions don't hold back this user");
+            return;
+        }
+        system.model.read_configuration();
+        let why = system.model.cannot_change_system().expect("it says why");
+        assert!(why.contains(&format!("can't read {} (you aren't allowed", main.display())), "{why}");
+        mode(&main, 0o644);
+        system.model.read_configuration();
+        assert_eq!(system.model.cannot_change_system(), None);
+        // Yukimi's own file, likewise: what it lists would be lost.
+        std::fs::write(&file, "{ ... }: { }\n").unwrap();
+        mode(&file, 0o000);
+        system.model.read_configuration();
+        let why = system.model.cannot_change_system().expect("it says why");
+        assert!(why.contains(&file.display().to_string()), "{why}");
     }
 
     #[test]
