@@ -1898,6 +1898,31 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka repairs GRUB 2.14's XFS reader with
+`nix/overlays/grub.nix` and
+`nix/patches/grub-xfs-btree-bounds.patch`.
+`modules/grub-fixes.nix` applies the repair to BIOS installations whose
+boot files live on their XFS root. The reader checks each inode fork and
+external B-tree block against its own buffer. This fixes #520, where GRUB
+rejects a valid initrd with `invalid number of XFS root keys`.
+NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
+XFS root and a single raw BIOS target, activation verifies that the target
+still contains that root and refuses a reassigned device name. Correct
+`boot.loader.grub.device` before retrying such an update.
+
+The live media preload the patched BIOS package. The `installed-systems`
+cache root includes it because the reference systems use systemd-boot.
+The existing cache jobs publish and verify its runtime closure.
+`checks.x86_64-linux.grub-xfs-btree` covers default and compatibility XFS
+features, height-two B-trees and corrupt record counts.
+`checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk
+target, then upgrades a running BIOS/XFS system and boots the new initrd
+from its disk. These are component fixtures using minimal NixOS systems.
+ISO installation and physical BIOS hardware need their own validation.
+Remove the patch, overlay, module and imports when pinned Nixpkgs carries
+the corrected reader. Keep the filesystem and upgrade regression checks
+using the upstream package.
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom
