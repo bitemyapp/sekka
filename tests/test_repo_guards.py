@@ -110,6 +110,9 @@ class RepoGuardsTests(unittest.TestCase):
             )
             (root / "target" / "release" / "deps").mkdir(parents=True)
             (root / "target" / "stale.nix").write_text("target/release/deps\n", encoding="utf-8")
+            worktree = root / ".claude" / "worktrees" / "old-branch" / "nix"
+            worktree.mkdir(parents=True)
+            (worktree / "tests.nix").write_text("target/release/deps\n", encoding="utf-8")
             self.assertEqual(guards.check_repo(root), [])
 
 
