@@ -341,8 +341,10 @@ pub struct Aizome {
     /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
     /// still gets `wl_surface.leave`.
     pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
-    /// By `wl_buffer`, the `Buffer` of its last commit released early
-    /// ([`Aizome::release_copied`]), until the client destroys it.
+    /// By `wl_buffer`, the `Buffer` whose last early release suppresses
+    /// Smithay's ([`Aizome::release_copied`]). A fresh attachment reusing
+    /// that `Buffer` drops the hold before upload, so Smithay can release
+    /// an uncopied use again.
     pub released_shm: HashMap<ObjectId, Buffer>,
     /// `Buffer` clones removed in `buffer_destroyed`, dropped once
     /// `dispatch_clients` has sent `wl_display.delete_id` and removed their

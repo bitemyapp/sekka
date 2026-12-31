@@ -687,6 +687,139 @@ fn sync_subsurface_buffer_released_once_pixman() {
     sync_subsurface_release("pixman");
 }
 
+/// Reusing a released buffer does not guarantee another upload. A parent
+/// unmap makes Smithay skip importing its child, so that use must go back
+/// to Smithay's release on replacement or destruction.
+fn reused_subsurface_buffer_release(renderer_name: &str, replace: bool) {
+    let (c, current) = start_with_renderer(renderer_name);
+    let mut a = Client::new(&c, "org.example.probe");
+    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let _sub = subcompositor.get_subsurface(&child, &a.surface, &a.qh, ());
+    let releases = Arc::new(AtomicUsize::new(0));
+    let b = a.buffer(60, 40, 0x22aa44, Some(releases.clone()));
+    child.attach(Some(&b), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), current, "the first commit's release after upload");
+
+    child.attach(Some(&b), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.attach(None, 0, 0);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), current, "the uncopied reuse remains in use");
+
+    if replace {
+        let replacement = a.buffer(60, 40, 0xaa2244, None);
+        child.attach(Some(&replacement), 0, 0);
+        child.commit();
+        a.surface.commit();
+        a.roundtrip();
+        assert_eq!(releases.load(Ordering::SeqCst), current + 1, "one release on replacement after reuse");
+    }
+    child.destroy();
+    a.roundtrip();
+    c.settle();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), current + 1, "one release for the uncopied use");
+}
+
+#[test]
+fn reused_subsurface_buffer_released_after_unmap_gles() {
+    reused_subsurface_buffer_release("gles", false);
+    reused_subsurface_buffer_release("gles", true);
+}
+
+#[test]
+fn reused_subsurface_buffer_released_after_unmap_pixman() {
+    reused_subsurface_buffer_release("pixman", false);
+    reused_subsurface_buffer_release("pixman", true);
+}
+
+/// Only the test client's pools have this name. Count both open pool FDs
+/// and mappings so cleanup after destroying the surface and disconnecting
+/// its client is observable outside the compositor's own bookkeeping.
+fn client_shm_pools(c: &Compositor) -> (usize, usize) {
+    let pid = c.pid();
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|path| path.to_string_lossy().contains("memfd:aizome-probe"))
+        .count();
+    let maps = std::fs::read_to_string(format!("/proc/{pid}/maps"))
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("memfd:aizome-probe"))
+        .count();
+    (fds, maps)
+}
+
+/// A committed buffer may be destroyed before its synchronized parent
+/// applies it, provided its backing storage stays unchanged. Importing
+/// the cached buffer must not retain its pool after its destroy callback
+/// has already run. Destroying after the parent's commit is the control.
+fn destroyed_subsurface_buffer_pools_freed(renderer_name: &str, destroy_before_parent: bool) {
+    let (c, _) = start_with_renderer(renderer_name);
+    let mut a = Client::new(&c, "org.example.probe");
+    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = subcompositor.get_subsurface(&child, &a.surface, &a.qh, ());
+    let baseline = client_shm_pools(&c);
+    for _ in 0..8 {
+        let b = a.buffer(60, 40, 0x22aa44, None);
+        child.attach(Some(&b), 0, 0);
+        child.damage_buffer(0, 0, 60, 40);
+        child.commit();
+        if destroy_before_parent {
+            b.destroy();
+        }
+        a.surface.commit();
+        if !destroy_before_parent {
+            b.destroy();
+        }
+        a.roundtrip();
+    }
+    sub.destroy();
+    child.destroy();
+    a.roundtrip();
+    c.settle();
+    a.roundtrip();
+    let after_destroy = client_shm_pools(&c);
+    drop(sub);
+    drop(child);
+    drop(subcompositor);
+    drop(a);
+    c.wait_windows("the client disconnected", |windows| windows.is_empty());
+    c.settle();
+    let after_disconnect = client_shm_pools(&c);
+    assert_eq!(after_destroy, baseline, "all child buffer pool FDs and mappings freed");
+    assert_eq!(after_disconnect, (0, 0), "all client pool FDs and mappings freed on disconnect");
+}
+
+#[test]
+fn subsurface_buffer_pools_freed_when_destroyed_before_parent_commit_gles() {
+    destroyed_subsurface_buffer_pools_freed("gles", true);
+}
+
+#[test]
+fn subsurface_buffer_pools_freed_when_destroyed_before_parent_commit_pixman() {
+    destroyed_subsurface_buffer_pools_freed("pixman", true);
+}
+
+#[test]
+fn subsurface_buffer_pools_freed_when_destroyed_after_parent_commit_gles() {
+    destroyed_subsurface_buffer_pools_freed("gles", false);
+}
+
+#[test]
+fn subsurface_buffer_pools_freed_when_destroyed_after_parent_commit_pixman() {
+    destroyed_subsurface_buffer_pools_freed("pixman", false);
+}
+
 /// A sync subsurface's first frame under a toplevel that has no buffer yet.
 /// Nothing draws either, and the import at the parent's commit stops at a
 /// surface without a buffer, so nothing has read the child's buffer: it is

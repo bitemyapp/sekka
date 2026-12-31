@@ -201,8 +201,13 @@ Notes for client authors:
   surface is destroyed; attached several times in a row, it gets one
   release for them all. Smithay's own release on replacement would be a
   second one for an uploaded commit, so `Aizome::release_copied` holds it
-  back: two releases crashed GTK 3 apps that drop a Cairo reference on each
-  (Firefox tooltips/panels in #355, Remmina custom RDP cursors in #599).
+  back. Reattaching a still-current buffer clears its previous hold while
+  Smithay still owns it, so a commit that cannot upload it, such as a child
+  under an unmapped parent, gets Smithay's release when its use ends. A buffer
+  destroyed before a synchronized parent applies its commit can still be
+  uploaded, but is never retained in the release bookkeeping. Two releases
+  crashed GTK 3 apps that drop a Cairo reference on each (Firefox
+  tooltips/panels in #355, Remmina custom RDP cursors in #599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
