@@ -169,6 +169,8 @@ let
               cp /run/grub-state /boot/grub/state
               # GRUB records nodev in its state but skips it when writing disks.
               refused "$nodev_next/bin/switch-to-configuration" boot
+              # Changing device instead would leave /dev/vdb in the list.
+              [[ "$output" == *"set boot.loader.grub.devices to"* ]]
               sed -i 's/"extraGrubInstallArgs":\[\]/"extraGrubInstallArgs":["--old"]/' /boot/grub/state
               grep -F -- --old /boot/grub/state
               refused "$update" boot

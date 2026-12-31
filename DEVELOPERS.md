@@ -1911,8 +1911,10 @@ XFS root and a single raw BIOS target (via `boot.loader.grub.device`,
 verifies that the target still contains that root before writing GRUB, and
 refuses a reassigned device name. GRUB skips `nodev` when installing but keeps
 it in the recorded device list. A list with `nodev` and one disk therefore
-needs the same check as that disk alone. Set `boot.loader.grub.device` (or `devices`)
-to the disk's `/dev/disk/by-id` path before retrying such an update. An update
+needs the same check as that disk alone. Set the option the refusal names
+(`boot.loader.grub.device` or `devices`) to the disk's `/dev/disk/by-id` path
+before retrying such an update; with `nodev` it names `devices`, because
+changing `device` would leave the old name in the list. An update
 that only rewrites the boot menu names no disk, so it is not checked: the guard
 compares `/boot/grub/state` with what NixOS's `install-grub.pl` would record
 (using `config.system.build.grub`). `yukimi-helper` runs the same BIOS target
