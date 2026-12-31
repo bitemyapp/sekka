@@ -33,6 +33,7 @@ struct Probe {
     formats: Vec<wl_shm::Format>,
     configured: bool,
     configures: Vec<xdg_surface::XdgSurface>,
+    pointer_enter: Option<(wl_pointer::WlPointer, u32)>,
     button_serial: Option<u32>,
     // As a drag target.
     offer: Option<wl_data_offer::WlDataOffer>,
@@ -382,6 +383,54 @@ fn shm_buffers_in_abgr_and_released_after_upload_gles() {
 #[test]
 fn shm_buffers_in_abgr_and_kept_while_drawn_pixman() {
     shm_formats_and_release("pixman");
+}
+
+/// GTK 3 takes a Cairo reference for each custom cursor it attaches and
+/// drops one on every release. Count through replacement and destruction,
+/// while the client still owns the cursors (Remmina RDP, #599).
+fn cursor_buffer_release(renderer_name: &str) {
+    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let mut a = Client::new(&c, "org.example.probe");
+    let g = c.window("org.example.probe").unwrap().geometry;
+    synth(&c, vec![Synthetic::PointerMotion { x: f64::from(g.x + 50), y: f64::from(g.y + 50) }]);
+    a.wait("pointer enter", |s| s.pointer_enter.is_some());
+    let (pointer, serial) = a.state.pointer_enter.clone().unwrap();
+
+    // The first image can be committed before set_cursor gives the surface a role.
+    let cursor = a.compositor.create_surface(&a.qh, ());
+    let initial = Arc::new(AtomicUsize::new(0));
+    let image = a.buffer(32, 32, 0xcc6622, Some(initial.clone()));
+    cursor.attach(Some(&image), 0, 0);
+    cursor.commit();
+    a.roundtrip();
+
+    let first = Arc::new(AtomicUsize::new(0));
+    let second = Arc::new(AtomicUsize::new(0));
+    for (color, releases) in [(0x2266cc, &first), (0x22aa44, &second)] {
+        let b = a.buffer(32, 32, color, Some(releases.clone()));
+        pointer.set_cursor(serial, Some(&cursor), 0, 0);
+        cursor.attach(Some(&b), 0, 0);
+        cursor.damage_buffer(0, 0, 32, 32);
+        cursor.commit();
+        a.roundtrip();
+    }
+    let Response::InputState { state } = c.request(Request::InputState) else { panic!() };
+    assert!(!state.cursor_hidden && state.cursor_name.is_none(), "the client cursor is active");
+    assert_eq!(initial.load(Ordering::SeqCst), 1, "one release for the image committed before set_cursor");
+    assert_eq!(first.load(Ordering::SeqCst), 1, "one release on cursor replacement");
+    cursor.destroy();
+    a.roundtrip();
+    assert_eq!(second.load(Ordering::SeqCst), 1, "one release on cursor destruction");
+}
+
+#[test]
+fn cursor_buffer_released_once_gles() {
+    cursor_buffer_release("gles");
+}
+
+#[test]
+fn cursor_buffer_released_once_pixman() {
+    cursor_buffer_release("pixman");
 }
 
 /// A sync subsurface's first frame, as GTK maps a tooltip or a Firefox
@@ -854,14 +903,19 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Probe {
 impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
     fn event(
         p: &mut Self,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } = event {
-            p.button_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => p.pointer_enter = Some((pointer.clone(), serial)),
+            wl_pointer::Event::Leave { .. } => p.pointer_enter = None,
+            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                p.button_serial = Some(serial);
+            }
+            _ => {}
         }
     }
 }

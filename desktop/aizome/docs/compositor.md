@@ -190,8 +190,8 @@ Notes for client authors:
   surfaces and lock surfaces). `tests/scales.rs` checks an open window
   follows its output from 1× to 2×, 1.5× and back.
 - wl_shm takes every format the renderer reads (ABGR8888 and XBGR8888
-  besides ARGB and XRGB). Under GLES a shm buffer is released as soon as
-  its commit has been uploaded into a texture, not at the next commit, so
+  besides ARGB and XRGB). Under GLES a window's shm buffer is released
+  as soon as its commit has been uploaded into a texture, so
   a client can draw into one buffer again at once (smithay adds a second
   release when the next commit replaces it); under pixman, which draws
   from the client's memory, it is kept until then. A sync subsurface's
@@ -202,6 +202,11 @@ Notes for client authors:
   several GPUs, or a subsurface's under a toplevel that has no buffer
   yet) is kept as under pixman: a client may draw into a released buffer
   at once, so on every backend the copy comes first.
+- Cursor images get only Smithay's release, when replaced or when the
+  surface goes away. This includes images committed before `set_cursor`
+  gives the surface its role. GTK 3 drops a Cairo reference on each
+  release, so a second one freed an image Remmina still held when the
+  remote pointer changed during an RDP connection (#599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
@@ -638,7 +643,8 @@ nix develop .#aizome --command cargo test -p aizome-comp
   display turned off and on.
 - `tests/protocols.rs`: wl_shm formats, shm buffers released once after
   upload (GLES) or kept (pixman), a sync subsurface's too, one nothing
-  has read yet kept, drag and drop with an icon and actions.
+  has read yet kept, one release per cursor image through replacement
+  and destruction, drag and drop with an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron
   open theirs (an xdg-toplevel-icon set and destroyed before its buffer,
   either decoration mode, activation with their own token), and the icon

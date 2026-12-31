@@ -109,8 +109,9 @@ impl Backend {
     /// attached (`fresh`). Pixman draws from the client's memory, and
     /// several GPUs may each read it, so there they are kept.
     ///
-    /// The client hears `release` once more when the next commit replaces
-    /// the buffer (smithay's own); by then its pixels are in the texture.
+    /// Smithay also sends `release` when the buffer is replaced or the
+    /// surface destroyed. [`fresh_shm_buffers`] keeps cursors out of this
+    /// path so their clients receive only Smithay's release.
     ///
     /// A buffer that wasn't copied ([`import_fresh`]) is kept, as under
     /// pixman, for smithay's release alone: a client may draw into a
@@ -489,19 +490,26 @@ where
     Ok(Capture { width: size.w as u32, height: size.h as u32, rgba })
 }
 
-/// The wl_shm buffers a commit of this surface tree is about to make
-/// current (call before `on_commit_buffer_handler`, which takes them).
+/// The new wl_shm buffers eligible for early release in this surface tree
+/// (call before `on_commit_buffer_handler`, which takes them).
 pub fn fresh_shm_buffers(surface: &WlSurface) -> Vec<WlBuffer> {
     use smithay::backend::renderer::{BufferType, buffer_type};
     use smithay::wayland::compositor::{
         BufferAssignment, SurfaceAttributes, TraversalAction, with_surface_tree_upward,
     };
+    use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
     let mut out = Vec::new();
     with_surface_tree_upward(
         surface,
         (),
         |_, _, _| TraversalAction::DoChildren(()),
         |_, states, _| {
+            // GTK 3 drops a Cairo reference on each custom cursor release.
+            // A second one frees the image while GTK still owns it (#599).
+            // A client can commit the image before set_cursor assigns the role.
+            if matches!(states.role, None | Some(CURSOR_IMAGE_ROLE)) {
+                return;
+            }
             if let Some(BufferAssignment::NewBuffer(b)) =
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref()
                 && matches!(buffer_type(b), Some(BufferType::Shm))
