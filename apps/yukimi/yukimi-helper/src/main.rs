@@ -1070,7 +1070,7 @@ fn change(args: &[String]) -> Result<String> {
             std::fs::canonicalize("/run/booted-system").unwrap_or_else(|_| PathBuf::from("/run/booted-system"));
         let reasons = completion::plan(&booted, &active, Path::new(&system));
         let mode = activation_mode(&change.mode, &reasons)?;
-        grub::preflight_system(Path::new(&system))?;
+        grub::preflight_system(Path::new(&system), grub::Remedy::SetDevice)?;
         commit()?;
         Ok((system, reasons, mode))
     }) {
@@ -1127,7 +1127,7 @@ fn rollback(args: &[String]) -> Result<String> {
     let booted = std::fs::canonicalize("/run/booted-system")?;
     let reasons = completion::plan(&booted, &active, &target);
     let mode = activation_mode("auto", &reasons)?;
-    grub::preflight_system(&target)?;
+    grub::preflight_system(&target, grub::Remedy::BootMenu { generation })?;
     let running = current_generation();
     if let Some(current) = running {
         let _ = save_configuration(&setup, current, false);
@@ -1188,7 +1188,7 @@ fn clean(args: &[String]) -> Result<String> {
         }
     }
     if let Ok(selected) = std::fs::canonicalize(PROFILE) {
-        grub::preflight_system(&selected)?;
+        grub::preflight_system(&selected, grub::Remedy::SetDevice)?;
     }
     if let Some(days) = days {
         stage(1, "Deleting old generations");
@@ -1340,7 +1340,7 @@ fn delete(args: &[String]) -> Result<String> {
         }
     }
     if let Ok(current_profile) = std::fs::canonicalize(PROFILE) {
-        grub::preflight_system(&current_profile)?;
+        grub::preflight_system(&current_profile, grub::Remedy::SetDevice)?;
     }
     let what = generation_words(&deletion.generations);
     // What deleting gives back, worked out as root, who sees every root.

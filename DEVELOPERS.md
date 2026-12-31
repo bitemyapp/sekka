@@ -1924,7 +1924,8 @@ immutable installer.
 Rolling back to a generation from before this fix, in Yukimi or with
 `nixos-rebuild --rollback`, also reinstalls that generation's unpatched GRUB, so
 #520 can return even when the disk name is right. Choosing the generation from
-the boot menu leaves the installed GRUB alone.
+the boot menu leaves the installed GRUB alone, so that is what Yukimi suggests
+when it refuses a rollback.
 
 The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.

@@ -31,10 +31,7 @@ impl GrubConfig {
     }
 
     fn single_raw_bios_target(&self) -> Option<&str> {
-        if self.efi_target() != "no"
-            || self.boot_path != "/boot"
-            || self.devices.len() != 1
-        {
+        if self.efi_target() != "no" || self.boot_path != "/boot" || self.devices.len() != 1 {
             return None;
         }
         let target = self.devices[0].as_str();
@@ -57,22 +54,42 @@ fn is_raw_device(path: &str) -> bool {
     path.strip_prefix("/dev/").is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
+/// What someone can do when GRUB's configured target is another disk.
+#[derive(Clone, Copy, Debug)]
+pub enum Remedy {
+    /// The configuration can still change, so it can name the disk by ID.
+    SetDevice,
+    /// This generation is already built with the old name. Booting it from
+    /// the menu runs no installer.
+    BootMenu { generation: u32 },
+}
+
+impl Remedy {
+    fn advice(self, parent: &str) -> String {
+        match self {
+            Remedy::SetDevice => {
+                format!("set boot.loader.grub.device (or devices) to the /dev/disk/by-id path of /dev/{parent}")
+            }
+            Remedy::BootMenu { generation } => {
+                format!("to use generation {generation}, choose it from the boot menu at startup")
+            }
+        }
+    }
+}
+
 /// Verify that activating `target_system` will not write BIOS GRUB onto a
 /// reassigned raw `/dev/<disk>` name for Genkan's UUID-pinned XFS root layout.
 /// Menu-only updates (matching `/boot/grub/state`) are allowed even when the
-/// recorded device name shifted.
-pub fn preflight_system(target_system: &Path) -> Result<()> {
+/// recorded device name shifted. A refused disk ends with `remedy`'s advice.
+pub fn preflight_system(target_system: &Path, remedy: Remedy) -> Result<()> {
     let forced = std::env::var_os("NIXOS_INSTALL_BOOTLOADER").is_some_and(|v| v == "1")
         || std::env::var_os("NIXOS_INSTALL_GRUB").is_some_and(|v| v == "1");
-    preflight_system_with(target_system, Path::new("/boot"), forced, verify_disk_for_boot)
+    preflight_system_with(target_system, Path::new("/boot"), forced, |target_dev, expected_root, boot_root| {
+        verify_disk_for_boot(target_dev, expected_root, boot_root, remedy)
+    })
 }
 
-fn preflight_system_with<F>(
-    target_system: &Path,
-    boot_root: &Path,
-    forced: bool,
-    verify_disk: F,
-) -> Result<()>
+fn preflight_system_with<F>(target_system: &Path, boot_root: &Path, forced: bool, verify_disk: F) -> Result<()>
 where
     F: FnOnce(&str, &str, &Path) -> Result<()>,
 {
@@ -149,9 +166,7 @@ fn xfs_uuid_root_from_fstab(fstab: &str) -> Option<String> {
             continue;
         }
         let mut fields = trimmed.split_whitespace();
-        let (Some(device), Some(mount_point), Some(fs_type)) =
-            (fields.next(), fields.next(), fields.next())
-        else {
+        let (Some(device), Some(mount_point), Some(fs_type)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
         let normalized_mount = if mount_point == "/" { "/" } else { mount_point.trim_end_matches('/') };
@@ -159,9 +174,7 @@ fn xfs_uuid_root_from_fstab(fstab: &str) -> Option<String> {
             return None;
         }
         if normalized_mount == "/" {
-            if fs_type == "xfs"
-                && device.strip_prefix("/dev/disk/by-uuid/").is_some_and(|uuid| !uuid.is_empty())
-            {
+            if fs_type == "xfs" && device.strip_prefix("/dev/disk/by-uuid/").is_some_and(|uuid| !uuid.is_empty()) {
                 root_device = Some(device.to_owned());
             } else {
                 return None;
@@ -225,9 +238,8 @@ fn mentions_install_grub_pl(script: &str) -> bool {
 fn extract_install_bootloader(switch_script: &str) -> Option<PathBuf> {
     for line in switch_script.lines() {
         let trimmed = line.trim();
-        let rest = trimmed
-            .strip_prefix("export INSTALL_BOOTLOADER=")
-            .or_else(|| trimmed.strip_prefix("INSTALL_BOOTLOADER="));
+        let rest =
+            trimmed.strip_prefix("export INSTALL_BOOTLOADER=").or_else(|| trimmed.strip_prefix("INSTALL_BOOTLOADER="));
         if let Some(value) = rest {
             let unquoted = unquote_shell_value(value.trim());
             let first = unquoted.split_whitespace().next()?;
@@ -512,11 +524,12 @@ fn unescape_xml(value: &str) -> String {
     out
 }
 
-fn verify_disk_for_boot(target_dev: &str, expected_root: &str, boot_root: &Path) -> Result<()> {
+fn verify_disk_for_boot(target_dev: &str, expected_root: &str, boot_root: &Path, remedy: Remedy) -> Result<()> {
     let probe_path = if boot_root.is_dir() { boot_root } else { Path::new("/") };
     verify_disk_for_boot_with(
         target_dev,
         expected_root,
+        remedy,
         || run_trimmed("findmnt", &["-nro", "SOURCE", "--nofsroot", "--target", &probe_path.to_string_lossy()]),
         |part| run_trimmed("lsblk", &["-dnro", "TYPE", part]),
         |part| run_trimmed("lsblk", &["-dnro", "PKNAME", part]),
@@ -527,6 +540,7 @@ fn verify_disk_for_boot(target_dev: &str, expected_root: &str, boot_root: &Path)
 fn verify_disk_for_boot_with<FMount, FType, FParent, FSame>(
     target_dev: &str,
     expected_root: &str,
+    remedy: Remedy,
     find_mount_source: FMount,
     block_type: FType,
     parent_disk: FParent,
@@ -542,9 +556,7 @@ where
         Failure("Refusing to install BIOS GRUB: cannot identify the filesystem containing /boot".into())
     })?;
     if !same_device(&part, expected_root) {
-        return Err(Failure(format!(
-            "Refusing to install BIOS GRUB: /boot is on {part}, expected {expected_root}"
-        )));
+        return Err(Failure(format!("Refusing to install BIOS GRUB: /boot is on {part}, expected {expected_root}")));
     }
     let kind = block_type(&part).unwrap_or_default();
     if kind != "part" {
@@ -556,7 +568,8 @@ where
     let parent_path = format!("/dev/{parent}");
     if !same_device(target_dev, &parent_path) {
         return Err(Failure(format!(
-            "Refusing to install BIOS GRUB: {target_dev} is not the disk containing {expected_root}; set boot.loader.grub.device (or devices) to the /dev/disk/by-id path of /dev/{parent}"
+            "Refusing to install BIOS GRUB: {target_dev} is not the disk containing {expected_root}; {}",
+            remedy.advice(&parent)
         )));
     }
     Ok(())
@@ -672,12 +685,8 @@ mod tests {
         let gen1 = write_generation(&dir, "gen1", &sample_xml(stock, &["/dev/vdb"], &[], ""), false);
         let gen2 = write_generation(&dir, "gen2", &sample_xml(patched, &["/dev/vdb"], &[], ""), true);
         let gen3 = write_generation(&dir, "gen3", &sample_xml(zfs, &["/dev/vdb"], &[], ""), true);
-        let by_id = write_generation(
-            &dir,
-            "by-id",
-            &sample_xml(stock, &["/dev/disk/by-id/virtio-test"], &[], ""),
-            false,
-        );
+        let by_id =
+            write_generation(&dir, "by-id", &sample_xml(stock, &["/dev/disk/by-id/virtio-test"], &[], ""), false);
         let multi = write_generation(&dir, "multi", &sample_xml(stock, &["/dev/vda", "/dev/vdb"], &[], ""), false);
         let efi = write_generation(&dir, "efi", &sample_xml("", &["nodev"], &[], "/nix/store/efi-grub"), false);
 
@@ -768,10 +777,7 @@ mod tests {
                 "non-genkan-xfs",
                 with_etc("non-genkan-xfs", &xml_bios, "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n", false),
             ),
-            (
-                "genkan-ext4",
-                with_etc("genkan-ext4", &xml_bios, "/dev/disk/by-uuid/1111 / ext4 defaults 0 1\n", true),
-            ),
+            ("genkan-ext4", with_etc("genkan-ext4", &xml_bios, "/dev/disk/by-uuid/1111 / ext4 defaults 0 1\n", true)),
             (
                 "genkan-separate-boot",
                 with_etc(
@@ -781,10 +787,7 @@ mod tests {
                     true,
                 ),
             ),
-            (
-                "hybrid-efi",
-                with_etc("hybrid-efi", &xml_hybrid, "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n", true),
-            ),
+            ("hybrid-efi", with_etc("hybrid-efi", &xml_hybrid, "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n", true)),
         ];
 
         for (label, generation) in cases {
@@ -807,7 +810,10 @@ mod tests {
         let install_sh = dir.join("install-grub.sh");
         std::fs::write(
             &install_sh,
-            format!("#!/bin/sh\n/nix/store/aaaa-perl/bin/perl /nix/store/bbbb-install-grub.pl {} $@\n", xml_path.display()),
+            format!(
+                "#!/bin/sh\n/nix/store/aaaa-perl/bin/perl /nix/store/bbbb-install-grub.pl {} $@\n",
+                xml_path.display()
+            ),
         )
         .unwrap();
         let wrapper = dir.join("install-grub-xfs");
@@ -856,6 +862,7 @@ mod tests {
         let err = verify_disk_for_boot_with(
             "/dev/vdb",
             expected,
+            Remedy::SetDevice,
             || Some("/dev/vdb2".into()),
             |_| Some("part".into()),
             |_| Some("vdb".into()),
@@ -865,22 +872,35 @@ mod tests {
         assert!(err.0.contains("/boot is on /dev/vdb2, expected"), "{}", err.0);
 
         // Matching UUID partition whose parent disk shifted to /dev/vda is refused with hint.
-        let err = verify_disk_for_boot_with(
-            "/dev/vdb",
-            expected,
-            || Some("/dev/vda2".into()),
-            |_| Some("part".into()),
-            |_| Some("vda".into()),
-            |a, b| (a == "/dev/vda2" && b == expected) || a == b,
-        )
-        .unwrap_err();
-        assert!(err.0.contains("boot.loader.grub.device (or devices)"), "{}", err.0);
-        assert!(err.0.contains("/dev/vda"), "{}", err.0);
+        let shifted = |remedy| {
+            verify_disk_for_boot_with(
+                "/dev/vdb",
+                expected,
+                remedy,
+                || Some("/dev/vda2".into()),
+                |_| Some("part".into()),
+                |_| Some("vda".into()),
+                |a, b| (a == "/dev/vda2" && b == expected) || a == b,
+            )
+            .unwrap_err()
+            .0
+        };
+        let message = shifted(Remedy::SetDevice);
+        assert!(message.contains("boot.loader.grub.device (or devices)"), "{message}");
+        assert!(message.contains("/dev/vda"), "{message}");
+
+        // An earlier generation can't be reconfigured, so a refused rollback
+        // names the boot menu and not the setting.
+        let message = shifted(Remedy::BootMenu { generation: 7 });
+        assert!(message.contains("/dev/vdb is not the disk containing"), "{message}");
+        assert!(message.ends_with("to use generation 7, choose it from the boot menu at startup"), "{message}");
+        assert!(!message.contains("boot.loader"), "{message}");
 
         // Matching UUID partition on the configured target disk succeeds.
         verify_disk_for_boot_with(
             "/dev/vdb",
             expected,
+            Remedy::SetDevice,
             || Some("/dev/vdb2".into()),
             |_| Some("part".into()),
             |_| Some("vdb".into()),

@@ -133,6 +133,9 @@ let
               refused "$zfs_next/bin/switch-to-configuration" boot
               # Rolling back via Yukimi to unguarded stock generation 1 would rewrite GRUB.
               refused ${yukimiHelper}/bin/yukimi-helper rollback 1
+              # Generation 1 can't be reconfigured, so the message names the boot menu.
+              [[ "$output" == *"to use generation 1, choose it from the boot menu"* ]]
+              [[ "$output" != *"boot.loader.grub"* ]]
               test "$(readlink /nix/var/nix/profiles/system)" = "system-2-link"
               # Rolling back via Yukimi between generations sharing the installed GRUB is menu-only.
               ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$menu_next"
