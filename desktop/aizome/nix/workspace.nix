@@ -291,7 +291,8 @@ in
   # crates may be new: a third-party one means the two builds differ in
   # something Cargo fingerprints (sameEnvironment), and every build would
   # compile it again. Fail here, naming them, rather than build slower
-  # from then on.
+  # from then on. Failing when nothing matched at all keeps a future layout
+  # or hash-format change from silently turning this check into a no-op.
   onlyFirstParty = ''
     marker=$NIX_BUILD_TOP/.dependencies-restored
     if [ -e "$marker" ]; then
@@ -300,6 +301,11 @@ in
           | sed -E -n 's#^target/([^/]+/){1,2}build/([^/]+)/[0-9a-f]+(/.*)?$#\2#p' \
           | sed 'y/-/_/' | sort -u
       )
+      if [ -z "$compiled" ]; then
+        echo "error: no compiled crates matched under target/*/build/ or target/*/*/build/ after restoring dependencies:" >&2
+        echo "  Cargo's target directory layout changed (DEVELOPERS.md, Aizome's builds)." >&2
+        exit 1
+      fi
       unexpected=$(comm -23 <(printf '%s\n' "$compiled" | sed '/^$/d') \
         <(printf '%s\n' ${lib.escapeShellArgs firstParty} | sort -u))
       if [ -n "$unexpected" ]; then

@@ -84,6 +84,8 @@ class RepoGuardsTests(unittest.TestCase):
             "find target/release/deps -maxdepth 1 -type f -name 'disks_real-*'",
             "for test in target/${target}/release/deps/calamares_nixos-*; do",
             'rm -rf "target/x86_64-unknown-linux-gnu/release-lto/.fingerprint"',
+            "bin=$(find target/release/deps)",
+            "cp ${./target/release/deps} $out/",
         ]:
             with self.subTest(line=line), tempfile.TemporaryDirectory() as tmp:
                 root = self._make_repo(tmp)
@@ -102,7 +104,8 @@ class RepoGuardsTests(unittest.TestCase):
             root = self._make_repo(tmp)
             (root / "nix" / "tests.nix").write_text(
                 "# Cargo 1.100 moved test binaries out of target/<profile>/deps/.\n"
-                "''\n  ls target/release/build/calamares-nixos/*/out\n  cargoDeps = deps;\n''\n",
+                "''\n  ls target/release/build/calamares-nixos/*/out\n"
+                "  ls target/release/deps-extra\n  cargoDeps = deps;\n''\n",
                 encoding="utf-8",
             )
             (root / "target" / "release" / "deps").mkdir(parents=True)

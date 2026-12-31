@@ -2230,9 +2230,11 @@ runs in `<profile>/build/<package>/<hash>/` (since Cargo 1.100; `deps/` and
 saved directory would be restored as its crate, compiled and up to date, since
 the real source is dated 1970: the package would build the empty stub and
 fail only in its tests, which then find none of the crate's modules. So a
-dependency build that finds no first-party stub to leave out fails, saying
-Cargo's layout changed. Read the new layout from a small workspace built with
-the pinned Cargo, then change `saveTarget` and `onlyFirstParty` together.
+dependency build that finds no first-party stub to leave out — or a package
+build whose `onlyFirstParty` check matches no compiled crates under that
+layout — fails, saying Cargo's layout changed. Read the new layout from a
+small workspace built with the pinned Cargo, then change `saveTarget` and
+`onlyFirstParty` together.
 
 A derivation that overrides the package to run a Cargo command of its own
 shares nothing with the dependency build. The VM checks' test binaries

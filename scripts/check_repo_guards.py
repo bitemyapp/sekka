@@ -30,7 +30,7 @@ EXTEND_MODULES_CONFIG_ONLY_RE = re.compile(
     re.DOTALL,
 )
 KEYRING_SILENCED_RE = re.compile(r"gnome-keyring-daemon[^\n]*\|\|\s*true")
-CARGO_OLD_TARGET_LAYOUT_RE = re.compile(r"\btarget/[^\s'\"]*?/(?:deps|\.fingerprint)(?=[/\s'\";]|$)")
+CARGO_OLD_TARGET_LAYOUT_RE = re.compile(r"\btarget/[^\s'\"]*?/(?:deps|\.fingerprint)(?![A-Za-z0-9_.-])")
 # Directories of a checkout that hold no Sekka source.
 SKIPPED_PARTS = {".git", ".work", "node_modules", "result", "target"}
 

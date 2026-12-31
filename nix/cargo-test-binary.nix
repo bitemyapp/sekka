@@ -11,7 +11,7 @@ let
 in
 {
   build = arguments: ''
-    cargo test --no-run ${arguments} --message-format=json-render-diagnostics > "${messages}"
+    cargo test --no-run --message-format=json-render-diagnostics ${arguments} > "${messages}"
   '';
   install = destination: ''
     runHook preInstall
