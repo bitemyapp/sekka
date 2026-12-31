@@ -97,6 +97,8 @@ polkit = machine.succeed("systemctl show polkit -p MainPID --value").strip()
 propose("first")
 authenticate()
 machine.wait_until_succeeds("test -x /run/current-system/sw/bin/qa-first-package")
+# Let switch-to-configuration finish reloading polkit before restarting it.
+until("first activation finishes and its sheet closes", lambda: not find("Stop") and not find("Close"))
 # NixOS restarted polkit for a system package change until Nixpkgs 39b5f66
 # (December 2026) and reloads it since. Restart it here, with no prompt open:
 # the second install must still follow a daemon restart.
