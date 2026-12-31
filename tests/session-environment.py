@@ -16,13 +16,16 @@ os.environ["OMP_THREAD_LIMIT"] = "1"
 # Tatami's 26-pixel top bar is too small (its clock's colon read as a digit,
 # "05345" for 05:45).
 PASSWORD_ENTRY = ("password", "320x50+480+446", "-negate")
+# With GNOME Shell 51.2 the label sits above the old crop. Read the
+# placeholder alone, clear of the border and the buttons on the right.
+PASSWORD_LABEL = ("password-label", "230x28+486+424", "-negate")
 TATAMI_BAR = ("tatami-bar", "1280x26+0+0")
 # Xfce's Applications button, the first item of its top panel: the same
 # corner at the 1024x768 its X11 session chooses as at 1280x800.
 XFCE_MENU_BUTTON = ("xfce-menu-button", "120x26+0+0")
 
 
-def wait_text(machine, expected, timeout=60, regex=False, crop=None):
+def wait_text(machine, expected, timeout=60, regex=False, crop=None, alternate=None):
     # Preserve the full frame and bound OCR work. The driver's sparse OCR
     # preprocessing is excessively slow on GDM's mostly empty dark screen.
     deadline = time.monotonic() + timeout
@@ -45,6 +48,9 @@ def wait_text(machine, expected, timeout=60, regex=False, crop=None):
         if re.search(pattern, text, re.IGNORECASE):
             print(machine.name + " OCR: " + repr(text))
             return
+        # Try both layouts within the same deadline.
+        if alternate:
+            crop, alternate = alternate, crop
         time.sleep(0.5)
     raise AssertionError((expected, text))
 
@@ -130,7 +136,7 @@ def password_login(machine):
     machine.wait_until_succeeds("pgrep -G gdm gnome-shell", timeout=90)
     wait_text(machine, "Demo", timeout=90)
     machine.send_key("ret")
-    wait_text(machine, "Password", timeout=30, crop=PASSWORD_ENTRY)
+    wait_text(machine, "Password", timeout=30, crop=PASSWORD_ENTRY, alternate=PASSWORD_LABEL)
     machine.send_chars("demo")
     machine.send_key("ret")
 
