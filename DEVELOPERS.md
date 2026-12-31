@@ -1921,6 +1921,11 @@ unguarded; invoking an older generation's `switch-to-configuration` directly
 from a root shell (`nixos-rebuild --rollback`) still runs that generation's
 immutable installer.
 
+Rolling back to a generation from before this fix, in Yukimi or with
+`nixos-rebuild --rollback`, also reinstalls that generation's unpatched GRUB, so
+#520 can return even when the disk name is right. Choosing the generation from
+the boot menu leaves the installed GRUB alone.
+
 The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.
 The existing cache jobs publish and verify its runtime closure.
