@@ -22,6 +22,7 @@ let
     readsXfs
     && (options.calamares.installUser.isDefined or false)
     && builtins.match "/dev/[^/]+" grub.device != null
+    && builtins.isString (root.device or null)
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
     && (builtins.head grub.mirroredBoots).path == "/boot"
@@ -60,8 +61,10 @@ in
             refuse "$part is not a partition"
           parent=$(${util}/lsblk -dnro PKNAME "$part") ||
             refuse "cannot identify the parent disk of $part"
-          [[ -n "$parent" && -b "$target" && "$target" -ef "/dev/$parent" ]] ||
-            refuse "$target is not the disk containing $expected; correct boot.loader.grub.device"
+          [[ -n "$parent" ]] ||
+            refuse "cannot identify the parent disk of $part"
+          [[ -b "$target" && "$target" -ef "/dev/$parent" ]] ||
+            refuse "$target is not the disk containing $expected (currently on /dev/$parent); correct boot.loader.grub.device"
           exec ${original} "$@"
         '';
   };

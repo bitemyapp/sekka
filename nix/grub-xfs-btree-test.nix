@@ -7,9 +7,9 @@
   installer,
 }:
 let
-  package =
-    extra:
-    (installed.extendModules {
+  eval =
+    modules:
+    installed.extendModules {
       modules = [
         {
           boot.loader.grub = {
@@ -21,9 +21,16 @@ let
             device = "/dev/disk/by-uuid/fixture";
           };
         }
-        extra
-      ];
-    }).pkgs.grub2.outPath;
+      ]
+      ++ modules;
+    };
+  package = extra: (eval [ extra ]).pkgs.grub2.outPath;
+  loader =
+    extra:
+    (eval [
+      { calamares.installUser = "installer"; }
+      extra
+    ]).config.system.build.installBootLoader.name;
 in
 # Exercise the same module import used by existing installed flakes.
 assert installed.pkgs.grub2.outPath == pkgs.grub2.outPath;
@@ -37,6 +44,14 @@ assert
     };
   } == pkgs.grub2.outPath;
 assert package { fileSystems."/".fsType = pkgs.lib.mkForce "ext4"; } == pkgs.grub2.outPath;
+assert loader { } == "install-grub-xfs";
+assert (eval [ ]).config.system.build.installBootLoader.name == "install-grub.sh";
+assert
+  loader { boot.loader.grub.device = pkgs.lib.mkForce "/dev/disk/by-id/ata-fixture"; }
+  == "install-grub.sh";
+assert loader { boot.loader.grub.device = pkgs.lib.mkForce "nodev"; } == "install-grub.sh";
+assert loader { boot.loader.grub.devices = [ "/dev/vdb" ]; } == "install-grub.sh";
+assert loader { fileSystems."/".device = pkgs.lib.mkForce null; } == "install-grub.sh";
 assert builtins.any (p: toString p == grub.outPath) installer.config.system.extraDependencies;
 assert
   ((pkgs.extend (import ./overlays/grub.nix)).extend (import ./overlays/grub.nix)).grub2.outPath
@@ -87,14 +102,16 @@ pkgs.runCommand "grub-xfs-btree"
         commands = [arg for edit in edits for arg in ("-c", edit)]
         run(["xfs_db", "-x", "bad", *commands], check=True)
         result = run(["grub-fstest", "bad", "cmp", initrd, "payload"], capture_output=True, text=True)
-        assert result.returncode > 0 and f"invalid number of XFS {error}" in result.stderr, result
+        assert result.returncode > 0 and error in result.stderr, result
 
-    # A bad count must still fail before GRUB reads past the containing buffer.
+    # Corrupt geometry, fork bounds or counts must fail before an out-of-bounds read.
     child = "addr u3.bmbt.ptrs[1]"
-    reject("default", "root keys", f"path {store}", "write -c u3.bmbt.numrecs 255")
-    reject("deep", "root keys", f"path {store}", child, "write -c numrecs 4096")
-    reject("default", "extents", f"path {store}", child, "write -c numrecs 4096")
-    reject("default", "extents", f"path {initrd}", "write -c core.nextents 255")
+    reject("default", "invalid number of XFS root keys", f"path {store}", "write -c u3.bmbt.numrecs 255")
+    reject("deep", "invalid number of XFS root keys", f"path {store}", child, "write -c numrecs 4096")
+    reject("default", "invalid number of XFS extents", f"path {store}", child, "write -c numrecs 4096")
+    reject("default", "invalid number of XFS extents", f"path {initrd}", "write -c core.nextents 255")
+    reject("default", "invalid XFS data fork", f"path {store}", "write -c core.forkoff 255")
+    reject("default", "unknown filesystem", "sb 0", "write -c blocksize 8192")
     PY
     touch "$out"
   ''

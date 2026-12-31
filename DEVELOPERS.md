@@ -1914,14 +1914,16 @@ The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.
 The existing cache jobs publish and verify its runtime closure.
 `checks.x86_64-linux.grub-xfs-btree` covers default and compatibility XFS
-features, height-two B-trees and corrupt record counts.
+features, height-two B-trees, corrupt geometry and fork bounds, corrupt record
+counts, and bootloader guard selection.
 `checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk
 target, then upgrades a running BIOS/XFS system and boots the new initrd
 from its disk. These are component fixtures using minimal NixOS systems.
 ISO installation and physical BIOS hardware need their own validation.
-Remove the patch, overlay, module and imports when pinned Nixpkgs carries
-the corrected reader. Keep the filesystem and upgrade regression checks
-using the upstream package.
+Remove the patch and overlay when pinned Nixpkgs carries the corrected reader;
+keep the filesystem and upgrade regression checks using the upstream package,
+and account for the resulting `grub2` store-path change before removing the
+stale-disk guard in `modules/grub-fixes.nix`.
 
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
