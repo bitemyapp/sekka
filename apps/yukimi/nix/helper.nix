@@ -34,9 +34,10 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [ pkg-config ];
   nativeCheckInputs = [ util-linux ];
   buildInputs = [ sqlite ];
-  # The system's programs first, then a Git for Nix to fetch Sekka with, so
-  # that Git's own progress reaches Yukimi on installations without Git.
-  env.YUKIMI_HELPER_PATH = "/run/current-system/sw/bin:/run/wrappers/bin:${gitMinimal}/bin";
+  # The system's programs first, then Git for Nix to fetch Sekka with (so its
+  # progress reaches Yukimi on installations without Git) and util-linux for
+  # BIOS GRUB target verification before rollback.
+  env.YUKIMI_HELPER_PATH = "/run/current-system/sw/bin:/run/wrappers/bin:${gitMinimal}/bin:${lib.getBin util-linux}/bin";
   postInstall = ''
     # Names this exact helper, so polkit's prompt says what Yukimi is asking for.
     mkdir -p $out/share/polkit-1/actions

@@ -405,6 +405,7 @@
         grub-xfs-btree-vm = import ./nix/grub-xfs-btree-vm-test.nix {
           inherit pkgs;
           patchedGrub = biosGrub;
+          yukimiHelper = self.packages.${system}.yukimi.helper;
         };
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;

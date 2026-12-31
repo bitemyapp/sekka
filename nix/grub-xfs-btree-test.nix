@@ -31,6 +31,19 @@ let
       { calamares.installUser = "installer"; }
       extra
     ]).config.system.build.installBootLoader.name;
+  devicesOnly = eval [
+    {
+      calamares.installUser = "installer";
+      boot.loader.grub.device = pkgs.lib.mkForce "";
+      boot.loader.grub.devices = [ "/dev/vdb" ];
+    }
+  ];
+  zfsVariant = eval [
+    {
+      calamares.installUser = "installer";
+      boot.loader.grub.zfsSupport = true;
+    }
+  ];
 in
 # Exercise the same module import used by existing installed flakes.
 assert installed.pkgs.grub2.outPath == pkgs.grub2.outPath;
@@ -52,6 +65,17 @@ assert
 assert loader { boot.loader.grub.device = pkgs.lib.mkForce "nodev"; } == "install-grub.sh";
 assert loader { boot.loader.grub.devices = [ "/dev/vdb" ]; } == "install-grub.sh";
 assert loader { fileSystems."/".device = pkgs.lib.mkForce null; } == "install-grub.sh";
+assert devicesOnly.config.system.build.installBootLoader.name == "install-grub-xfs";
+assert pkgs.lib.hasInfix "/dev/vdb" devicesOnly.config.system.build.installBootLoader.text;
+assert pkgs.lib.hasInfix "boot.loader.grub.devices"
+  devicesOnly.config.system.build.installBootLoader.text;
+assert zfsVariant.config.system.build.grub.outPath != zfsVariant.pkgs.grub2.outPath;
+assert zfsVariant.config.system.build.installBootLoader.name == "install-grub-xfs";
+assert pkgs.lib.hasInfix
+  (builtins.unsafeDiscardStringContext zfsVariant.config.system.build.grub.outPath)
+  zfsVariant.config.system.build.installBootLoader.text;
+assert
+  !(pkgs.lib.hasInfix (builtins.unsafeDiscardStringContext zfsVariant.pkgs.grub2.outPath) zfsVariant.config.system.build.installBootLoader.text);
 assert builtins.any (p: toString p == grub.outPath) installer.config.system.extraDependencies;
 assert
   ((pkgs.extend (import ./overlays/grub.nix)).extend (import ./overlays/grub.nix)).grub2.outPath

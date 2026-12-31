@@ -2,25 +2,30 @@
 {
   pkgs,
   patchedGrub,
+  yukimiHelper,
 }:
 let
   device = "/dev/disk/by-id/virtio-SEKKA_GRUB_XFS_TEST";
   other = "/dev/disk/by-id/virtio-SEKKA_OTHER_DRIVE";
   rootUuid = "11111111-2222-4333-8444-555555555555";
   installedSystem =
-    generation:
+    {
+      generation,
+      extra ? { },
+    }:
     (pkgs.nixos {
       imports = [
         (pkgs.path + "/nixos/modules/profiles/minimal.nix")
       ]
-      ++ pkgs.lib.optionals (generation == 2) [
+      ++ pkgs.lib.optionals (generation >= 2) [
         ../modules/grub-fixes.nix
         # The full application catalog declares this Genkan option.
         {
           options.calamares.installUser = pkgs.lib.mkOption { type = pkgs.lib.types.str; };
           config.calamares.installUser = "installer";
         }
-      ];
+      ]
+      ++ [ extra ];
       system.stateVersion = "26.11";
       system.switch.enable = true;
       fileSystems."/" = {
@@ -82,9 +87,11 @@ let
           }
           ${pkgs.lib.optionalString (generation == 1) ''
             read -r next < /var/lib/next-system
+            read -r devices_next < /var/lib/devices-system
             # In the first run a different disk has taken the install-time name.
             if [[ ${other} -ef /dev/vdb ]]; then
               refused "$next/bin/switch-to-configuration" boot
+              refused "$devices_next/bin/switch-to-configuration" boot
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -111,6 +118,8 @@ let
             # The name is stale again, but GRUB is already current. The menu
             # still has to follow the generations; writing GRUB is refused.
             if [[ ${other} -ef /dev/vdb ]]; then
+              read -r zfs_next < /var/lib/zfs-system
+              read -r menu_next < /var/lib/menu-system
               update=/run/current-system/bin/switch-to-configuration
               rm /boot/grub/grub.cfg
               # nixos-rebuild sets 0 when it forces nothing; Yukimi sets nothing.
@@ -118,9 +127,20 @@ let
               test -s /boot/grub/grub.cfg
               "$update" boot
               refused env NIXOS_INSTALL_BOOTLOADER=1 "$update" boot
+              # Changing GRUB variants (ZFS) changes config.system.build.grub and must be refused.
+              refused "$zfs_next/bin/switch-to-configuration" boot
+              # Rolling back via Yukimi to unguarded stock generation 1 would rewrite GRUB.
+              refused ${yukimiHelper}/bin/yukimi-helper rollback 1
+              test "$(readlink /nix/var/nix/profiles/system)" = "system-2-link"
+              # Rolling back via Yukimi between generations sharing the installed GRUB is menu-only.
+              ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$menu_next"
+              test "$(readlink /nix/var/nix/profiles/system)" = "system-3-link"
+              ${yukimiHelper}/bin/yukimi-helper rollback 2
+              test "$(readlink /nix/var/nix/profiles/system)" = "system-2-link"
               sed -i 's/"extraGrubInstallArgs":\[\]/"extraGrubInstallArgs":["--old"]/' /boot/grub/state
               grep -F -- --old /boot/grub/state
               refused "$update" boot
+              refused ${yukimiHelper}/bin/yukimi-helper rollback 2
               echo SEKKA_GRUB_XFS_BOOT_OK marker=menu
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -133,7 +153,7 @@ let
       boot.loader.grub = {
         enable = true;
         # Existing Genkan configuration, unchanged across the update.
-        device = "/dev/vdb";
+        device = pkgs.lib.mkDefault "/dev/vdb";
         splashImage = null;
         extraConfig = ''
           serial --unit=0 --speed=115200
@@ -141,8 +161,23 @@ let
         '';
       };
     }).config.system.build.toplevel;
-  stockSystem = installedSystem 1;
-  patchedSystem = installedSystem 2;
+  stockSystem = installedSystem { generation = 1; };
+  patchedSystem = installedSystem { generation = 2; };
+  devicesSystem = installedSystem {
+    generation = 2;
+    extra = {
+      boot.loader.grub.device = "";
+      boot.loader.grub.devices = [ "/dev/vdb" ];
+    };
+  };
+  zfsSystem = installedSystem {
+    generation = 2;
+    extra.boot.loader.grub.zfsSupport = true;
+  };
+  menuSystem = installedSystem {
+    generation = 2;
+    extra.environment.etc."sekka-menu-generation".text = "3";
+  };
 in
 pkgs.testers.runNixOSTest {
   name = "grub-xfs-btree-vm";
@@ -154,6 +189,9 @@ pkgs.testers.runNixOSTest {
       additionalPaths = [
         stockSystem
         patchedSystem
+        devicesSystem
+        zfsSystem
+        menuSystem
       ];
       cores = 2;
       emptyDiskImages = [
@@ -237,8 +275,11 @@ pkgs.testers.runNixOSTest {
     )
     machine.succeed(
         "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
-        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem}",
+        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${zfsSystem} ${menuSystem}",
         "echo ${patchedSystem} > /mnt/var/lib/next-system",
+        "echo ${devicesSystem} > /mnt/var/lib/devices-system",
+        "echo ${zfsSystem} > /mnt/var/lib/zfs-system",
+        "echo ${menuSystem} > /mnt/var/lib/menu-system",
     )
     initrd1 = machine.succeed("readlink -f ${stockSystem}/initrd").strip()
     initrd2 = machine.succeed("readlink -f ${patchedSystem}/initrd").strip()

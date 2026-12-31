@@ -16,26 +16,30 @@ let
     && (root.fsType or null) == "xfs"
     && !(config.fileSystems ? "/boot");
   mirror = builtins.head grub.mirroredBoots;
+  target = builtins.head mirror.devices;
   # Genkan saved a kernel device name. Refuse to write GRUB to another disk
   # if that name was reassigned. Explicit persistent targets and mirrors
   # retain their existing NixOS behavior.
   guarded =
     readsXfs
     && (options.calamares.installUser.isDefined or false)
-    && builtins.match "/dev/[^/]+" grub.device != null
     && builtins.isString (root.device or null)
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
     && mirror.path == "/boot"
-    && mirror.devices == [ grub.device ];
+    && builtins.length mirror.devices == 1
+    && builtins.match "/dev/[^/]+" target != null;
   # What install-grub.pl has recorded when it has no GRUB to write: lines 3 to
   # 5 of its state, and the fields of the JSON object on line 6.
-  recorded = "no ${grub.device} ${
-    if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint
-  }";
-  package = ''"grub":${builtins.toJSON "${pkgs.grub2}"}'';
-  arguments = ''"extraGrubInstallArgs":${builtins.toJSON grub.extraGrubInstallArgs}'';
+  efiMountPoint = if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint;
+  grubPackage =
+    if config.system.build.grub != null && (config.system.build.grub.grubTarget or "") != "" then
+      "${config.system.build.grub}"
+    else
+      "";
+  deviceOption = if grub.device != "" then "boot.loader.grub.device" else "boot.loader.grub.devices";
   util = "${lib.getBin pkgs.util-linux}/bin";
+  jq = "${lib.getBin pkgs.jq}/bin/jq";
 in
 {
   # Delay the condition until grub2 is used to avoid a package-set cycle.
@@ -60,17 +64,21 @@ in
           # NixOS only rewrites the boot menu, which names no disk. Refusing
           # that would leave deleted generations in the menu.
           if [[ "''${NIXOS_INSTALL_BOOTLOADER:-}" != 1 && "''${NIXOS_INSTALL_GRUB:-}" != 1 &&
-            -r /boot/grub/state ]]; then
+            -n ${lib.escapeShellArg grubPackage} && -r /boot/grub/state ]]; then
             mapfile -t state < /boot/grub/state
-            if [[ "''${state[*]:2:3}" == ${lib.escapeShellArg recorded} &&
-              "''${state[5]:-}" == *${lib.escapeShellArg package}* &&
-              "''${state[5]:-}" == *${lib.escapeShellArg arguments}* &&
-              "''${state[5]:-}" == *'"grubEfi":""'* ]]; then
+            if [[ "''${state[2]:-}" == "no" &&
+              "''${state[3]:-}" == ${lib.escapeShellArg target} &&
+              "''${state[4]:-}" == ${lib.escapeShellArg efiMountPoint} ]] &&
+              printf '%s\n' "''${state[5]:-}" | ${jq} -e \
+                --arg grub ${lib.escapeShellArg grubPackage} \
+                --argjson args ${lib.escapeShellArg (builtins.toJSON grub.extraGrubInstallArgs)} \
+                'type == "object" and (.grub // "") == $grub and (.grubEfi // "") == "" and ((.extraGrubInstallArgs // []) | unique) == ($args | unique)' \
+                >/dev/null 2>&1; then
               exec ${original} "$@"
             fi
           fi
           expected=${lib.escapeShellArg root.device}
-          target=${lib.escapeShellArg grub.device}
+          target=${lib.escapeShellArg target}
           # A fresh installation has not created /boot yet.
           path=/boot
           if [[ ! -d /boot ]]; then path=/; fi
@@ -85,7 +93,7 @@ in
           [[ -n "$parent" ]] ||
             refuse "cannot identify the parent disk of $part"
           [[ -b "$target" && "$target" -ef "/dev/$parent" ]] ||
-            refuse "$target is not the disk containing $expected; set boot.loader.grub.device to the /dev/disk/by-id path of /dev/$parent"
+            refuse "$target is not the disk containing $expected; set ${deviceOption} to the /dev/disk/by-id path of /dev/$parent"
           exec ${original} "$@"
         '';
   };

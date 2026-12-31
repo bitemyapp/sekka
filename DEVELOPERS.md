@@ -1906,24 +1906,34 @@ boot files live on their XFS root. The reader checks each inode fork and
 external B-tree block against its own buffer. This fixes #520, where GRUB
 rejects a valid initrd with `invalid number of XFS root keys`.
 NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
-XFS root and a single raw BIOS target, activation verifies that the target
-still contains that root before writing GRUB, and refuses a reassigned device
-name. Set `boot.loader.grub.device` to the disk's `/dev/disk/by-id` path before
-retrying such an update. An update that only rewrites the boot menu names no
-disk, so it is not checked: the guard compares `/boot/grub/state` with what
-NixOS's `install-grub.pl` would record.
+XFS root and a single raw BIOS target (via `boot.loader.grub.device` or
+`boot.loader.grub.devices`), activation verifies that the target still contains
+that root before writing GRUB, and refuses a reassigned device name. Set
+`boot.loader.grub.device` (or `devices`) to the disk's `/dev/disk/by-id` path
+before retrying such an update. An update that only rewrites the boot menu
+names no disk, so it is not checked: the guard compares `/boot/grub/state`
+with what NixOS's `install-grub.pl` would record (using
+`config.system.build.grub`). `yukimi-helper` runs the same BIOS target check
+before switching profiles on `rollback`, `change`, `clean`, and `delete`,
+protecting against rolling back to a pre-fix generation whose own installer is
+unguarded; invoking an older generation's `switch-to-configuration` directly
+from a root shell (`nixos-rebuild --rollback`) still runs that generation's
+immutable installer.
 
 The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.
 The existing cache jobs publish and verify its runtime closure.
 `checks.x86_64-linux.grub-xfs-btree` covers default and compatibility XFS
 features, height-two B-trees, corrupt geometry and fork bounds, corrupt record
-counts, and bootloader guard selection.
-`checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk
-target, then upgrades a running BIOS/XFS system and boots the new initrd
-from its disk. With the name stale again it checks that a menu update succeeds
-and a forced or changed GRUB installation is refused. These are component
-fixtures using minimal NixOS systems.
+counts, and bootloader guard selection (including single-device `devices` and
+`zfsSupport` variants).
+`checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk target
+(for `device`, `devices`, a `zfsSupport` variant change, and `yukimi-helper`
+rollback to a pre-fix generation), then upgrades a running BIOS/XFS system and
+boots the new initrd from its disk. With the name stale again it checks that a
+menu update and a same-GRUB rollback succeed while forced or changed GRUB
+installations are refused. These are component fixtures using minimal NixOS
+systems.
 ISO installation and physical BIOS hardware need their own validation.
 Remove the patch and overlay when pinned Nixpkgs carries the corrected reader;
 keep the filesystem and upgrade regression checks using the upstream package,

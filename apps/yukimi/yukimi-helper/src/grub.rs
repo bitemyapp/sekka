@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Preflight BIOS GRUB target verification before activating an existing
+//! generation (such as rolling back to a pre-fix generation whose own
+//! bootloader installer has no stale-disk guard).
+use std::collections::BTreeSet;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use super::{Failure, Result, command};
+
+/// Parsed fields of a NixOS `grub-config.xml` that decide whether
+/// `install-grub.pl` will run `grub-install` on a BIOS disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrubConfig {
+    boot_path: String,
+    devices: Vec<String>,
+    efi_sys_mount_point: String,
+    grub: String,
+    grub_efi: String,
+    extra_grub_install_args: Vec<String>,
+}
+
+impl GrubConfig {
+    fn efi_target(&self) -> &'static str {
+        match (!self.grub.is_empty(), !self.grub_efi.is_empty()) {
+            (true, true) => "both",
+            (true, false) => "no",
+            (false, true) => "only",
+            (false, false) => "neither",
+        }
+    }
+
+    fn single_raw_bios_target(&self) -> Option<&str> {
+        if !matches!(self.efi_target(), "no" | "both")
+            || self.boot_path != "/boot"
+            || self.devices.len() != 1
+        {
+            return None;
+        }
+        let target = self.devices[0].as_str();
+        is_raw_device(target).then_some(target)
+    }
+}
+
+/// Parsed `/boot/grub/state` matching `install-grub.pl`'s `readGrubState`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GrubState {
+    efi: String,
+    devices: BTreeSet<String>,
+    efi_mount_point: String,
+    grub: String,
+    grub_efi: String,
+    extra_grub_install_args: BTreeSet<String>,
+}
+
+fn is_raw_device(path: &str) -> bool {
+    path.strip_prefix("/dev/").is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+/// Verify that activating `target_system` will not write BIOS GRUB onto a
+/// reassigned raw `/dev/<disk>` name. Menu-only updates (matching
+/// `/boot/grub/state`) are allowed even when the recorded device name shifted.
+pub fn preflight_system(target_system: &Path) -> Result<()> {
+    let forced = std::env::var_os("NIXOS_INSTALL_BOOTLOADER").is_some_and(|v| v == "1")
+        || std::env::var_os("NIXOS_INSTALL_GRUB").is_some_and(|v| v == "1");
+    preflight_system_with(target_system, Path::new("/boot"), forced, verify_disk_for_boot)
+}
+
+fn preflight_system_with<F>(
+    target_system: &Path,
+    boot_root: &Path,
+    forced: bool,
+    verify_disk: F,
+) -> Result<()>
+where
+    F: FnOnce(&str, &Path) -> Result<()>,
+{
+    let Some(config_paths) = find_grub_configs(target_system)? else {
+        return Ok(());
+    };
+    if config_paths.len() != 1 {
+        return Ok(());
+    }
+    let xml = std::fs::read_to_string(&config_paths[0]).map_err(|e| {
+        Failure(format!(
+            "Refusing to install BIOS GRUB: cannot read target GRUB configuration {}: {e}",
+            config_paths[0].display()
+        ))
+    })?;
+    let config = parse_grub_config_xml(&xml).map_err(|e| {
+        Failure(format!(
+            "Refusing to install BIOS GRUB: cannot parse target GRUB configuration {}: {e}",
+            config_paths[0].display()
+        ))
+    })?;
+    let Some(target_dev) = config.single_raw_bios_target() else {
+        return Ok(());
+    };
+    let state_path = boot_root.join("grub/state");
+    if !forced
+        && let Ok(state_text) = std::fs::read_to_string(&state_path)
+        && let Ok(state) = parse_grub_state(&state_text)
+        && state_matches_config(&state, &config)
+    {
+        return Ok(());
+    }
+    verify_disk(target_dev, boot_root)
+}
+
+fn state_matches_config(state: &GrubState, config: &GrubConfig) -> bool {
+    let config_devices: BTreeSet<String> = config.devices.iter().cloned().collect();
+    let config_args: BTreeSet<String> = config.extra_grub_install_args.iter().cloned().collect();
+    state.efi == config.efi_target()
+        && state.devices == config_devices
+        && state.efi_mount_point == config.efi_sys_mount_point
+        && state.grub == config.grub
+        && state.grub_efi == config.grub_efi
+        && state.extra_grub_install_args == config_args
+}
+
+/// Follow `target_system/bin/switch-to-configuration` → `INSTALL_BOOTLOADER`
+/// (through any wrapper such as `install-grub-xfs`) → `install-grub.pl` calls.
+/// Returns `Ok(None)` when the target does not invoke `install-grub.pl`.
+fn find_grub_configs(target_system: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let switch_path = target_system.join("bin/switch-to-configuration");
+    let Ok(switch_text) = std::fs::read_to_string(&switch_path) else {
+        return Ok(None);
+    };
+    let Some(mut script_path) = extract_install_bootloader(&switch_text) else {
+        return Ok(None);
+    };
+    for _ in 0..4 {
+        let Ok(script) = std::fs::read_to_string(&script_path) else {
+            return Ok(None);
+        };
+        let configs = extract_grub_config_paths(&script);
+        if !configs.is_empty() {
+            return Ok(Some(configs));
+        }
+        if script.contains("install-grub.pl") {
+            return Err(Failure(format!(
+                "Refusing to install BIOS GRUB: could not identify GRUB configuration in {}",
+                script_path.display()
+            )));
+        }
+        let Some(next) = extract_exec_wrapper_target(&script) else {
+            return Ok(None);
+        };
+        if next == script_path {
+            return Ok(None);
+        }
+        script_path = next;
+    }
+    Ok(None)
+}
+
+fn extract_install_bootloader(switch_script: &str) -> Option<PathBuf> {
+    for line in switch_script.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("export INSTALL_BOOTLOADER=")
+            .or_else(|| trimmed.strip_prefix("INSTALL_BOOTLOADER="));
+        if let Some(value) = rest {
+            let unquoted = unquote_shell_value(value.trim());
+            let first = unquoted.split_whitespace().next()?;
+            if first.starts_with('/') {
+                return Some(PathBuf::from(first));
+            }
+        }
+    }
+    None
+}
+
+fn extract_exec_wrapper_target(script: &str) -> Option<PathBuf> {
+    for line in script.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("exec ") {
+            let first = rest.split_whitespace().next()?;
+            let path = unquote_shell_value(first);
+            if path.starts_with('/') {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+fn extract_grub_config_paths(script: &str) -> Vec<PathBuf> {
+    let mut configs = Vec::new();
+    for line in script.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for pair in tokens.windows(2) {
+            let cmd = unquote_shell_value(pair[0]);
+            if cmd.starts_with('/') && cmd.ends_with("-install-grub.pl") {
+                let cfg = unquote_shell_value(pair[1]);
+                if cfg.starts_with('/') {
+                    configs.push(PathBuf::from(cfg));
+                }
+            }
+        }
+    }
+    configs
+}
+
+fn unquote_shell_value(raw: &str) -> String {
+    if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.replace("'\\''", "'");
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner.to_owned();
+    }
+    raw.to_owned()
+}
+
+fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 5 {
+        return Err("incomplete /boot/grub/state".into());
+    }
+    let efi = lines[2].to_owned();
+    let devices: BTreeSet<String> = lines[3]
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let efi_mount_point = lines[4].to_owned();
+    let json_line = lines.get(5).copied().unwrap_or("").trim();
+    let json_value: serde_json::Value = if json_line.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_str(json_line).map_err(|e| format!("malformed state JSON: {e}"))?
+    };
+    let obj = json_value.as_object().ok_or_else(|| "state JSON is not an object".to_owned())?;
+    let grub = match obj.get("grub") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err("state JSON grub is not a string".into()),
+    };
+    let grub_efi = match obj.get("grubEfi") {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(_) => return Err("state JSON grubEfi is not a string".into()),
+    };
+    let extra_grub_install_args = match obj.get("extraGrubInstallArgs") {
+        None | Some(serde_json::Value::Null) => BTreeSet::new(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut set = BTreeSet::new();
+            for item in items {
+                let s = item.as_str().ok_or_else(|| "extraGrubInstallArgs item is not a string".to_owned())?;
+                set.insert(s.to_owned());
+            }
+            set
+        }
+        Some(_) => return Err("state JSON extraGrubInstallArgs is not an array".into()),
+    };
+    Ok(GrubState { efi, devices, efi_mount_point, grub, grub_efi, extra_grub_install_args })
+}
+
+/// Parse Nix's `builtins.toXML` representation of `grub-config.xml`.
+/// Tracks `<attrs>` depth so nested maps (such as `users`) never collide with
+/// top-level attribute names.
+fn parse_grub_config_xml(xml: &str) -> std::result::Result<GrubConfig, String> {
+    let mut boot_path = None;
+    let mut devices = None;
+    let mut efi_sys_mount_point = None;
+    let mut grub = None;
+    let mut grub_efi = None;
+    let mut extra_grub_install_args = None;
+
+    let mut attrs_depth: usize = 0;
+    let mut top_attr: Option<String> = None;
+    let mut in_list = false;
+    let mut list_items: Vec<String> = Vec::new();
+
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('>') else {
+            return Err("unterminated XML tag".into());
+        };
+        let raw_tag = rest[..close].trim();
+        rest = &rest[close + 1..];
+
+        if raw_tag.starts_with('?') || raw_tag.starts_with('!') {
+            continue;
+        }
+        let self_closing = raw_tag.ends_with('/');
+        let tag = raw_tag.trim_end_matches('/').trim();
+
+        if tag == "attrs" {
+            if !self_closing {
+                attrs_depth += 1;
+            }
+            continue;
+        }
+        if tag == "/attrs" {
+            attrs_depth = attrs_depth.saturating_sub(1);
+            continue;
+        }
+        if attrs_depth != 1 {
+            continue;
+        }
+
+        if let Some(after) = tag.strip_prefix("attr")
+            && after.starts_with(char::is_whitespace)
+        {
+            if !self_closing {
+                top_attr = xml_attr(after, "name");
+                in_list = false;
+                list_items.clear();
+            }
+            continue;
+        }
+        if tag == "/attr" {
+            top_attr = None;
+            in_list = false;
+            list_items.clear();
+            continue;
+        }
+
+        let Some(name) = top_attr.as_deref() else {
+            continue;
+        };
+
+        if tag == "list" {
+            if self_closing {
+                match name {
+                    "devices" => devices = Some(Vec::new()),
+                    "extraGrubInstallArgs" => extra_grub_install_args = Some(Vec::new()),
+                    _ => {}
+                }
+            } else {
+                in_list = true;
+                list_items.clear();
+            }
+            continue;
+        }
+        if tag == "/list" {
+            if in_list {
+                match name {
+                    "devices" => devices = Some(std::mem::take(&mut list_items)),
+                    "extraGrubInstallArgs" => extra_grub_install_args = Some(std::mem::take(&mut list_items)),
+                    _ => list_items.clear(),
+                }
+                in_list = false;
+            }
+            continue;
+        }
+
+        if let Some(after) = tag.strip_prefix("string")
+            && after.starts_with(char::is_whitespace)
+        {
+            let value = xml_attr(after, "value").ok_or_else(|| format!("missing string value for {name}"))?;
+            if in_list {
+                list_items.push(value);
+            } else {
+                match name {
+                    "bootPath" => boot_path = Some(value),
+                    "efiSysMountPoint" => efi_sys_mount_point = Some(value),
+                    "grub" => grub = Some(value),
+                    "grubEfi" => grub_efi = Some(value),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    Ok(GrubConfig {
+        boot_path: boot_path.ok_or("missing bootPath")?,
+        devices: devices.ok_or("missing devices")?,
+        efi_sys_mount_point: efi_sys_mount_point.ok_or("missing efiSysMountPoint")?,
+        grub: grub.ok_or("missing grub")?,
+        grub_efi: grub_efi.ok_or("missing grubEfi")?,
+        extra_grub_install_args: extra_grub_install_args.ok_or("missing extraGrubInstallArgs")?,
+    })
+}
+
+fn xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let eq = rest.find('=')?;
+        let name = rest[..eq].trim();
+        rest = rest[eq + 1..].trim_start();
+        let quote = rest.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        rest = &rest[quote.len_utf8()..];
+        let end = rest.find(quote)?;
+        let value = &rest[..end];
+        rest = &rest[end + quote.len_utf8()..];
+        if name == key {
+            return Some(unescape_xml(value));
+        }
+    }
+    None
+}
+
+fn unescape_xml(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
+        let Some(semi) = rest.find(';') else {
+            out.push('&');
+            break;
+        };
+        let entity = &rest[..semi];
+        rest = &rest[semi + 1..];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                if let Some(ch) = u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32) {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ if entity.starts_with('#') => {
+                if let Some(ch) = entity[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                    out.push(ch);
+                } else {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            _ => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn verify_disk_for_boot(target_dev: &str, boot_root: &Path) -> Result<()> {
+    let probe_path = if boot_root.is_dir() { boot_root } else { Path::new("/") };
+    let part = run_trimmed("findmnt", &["-nro", "SOURCE", "--nofsroot", "--target", &probe_path.to_string_lossy()])
+        .ok_or_else(|| {
+            Failure("Refusing to install BIOS GRUB: cannot identify the filesystem containing /boot".into())
+        })?;
+    let part_meta = std::fs::metadata(&part).map_err(|_| {
+        Failure(format!("Refusing to install BIOS GRUB: /boot source {part} is not a block device"))
+    })?;
+    if !part_meta.file_type().is_block_device() {
+        return Err(Failure(format!("Refusing to install BIOS GRUB: /boot source {part} is not a block device")));
+    }
+    let kind = run_trimmed("lsblk", &["-dnro", "TYPE", &part]).unwrap_or_default();
+    if kind != "part" {
+        return Err(Failure(format!("Refusing to install BIOS GRUB: {part} is not a partition")));
+    }
+    let parent = run_trimmed("lsblk", &["-dnro", "PKNAME", &part])
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Failure(format!("Refusing to install BIOS GRUB: cannot identify the parent disk of {part}")))?;
+    let parent_path = Path::new("/dev").join(&parent);
+    if !same_block_device(Path::new(target_dev), &parent_path) {
+        return Err(Failure(format!(
+            "Refusing to install BIOS GRUB: {target_dev} is not the disk containing /boot; set boot.loader.grub.device to the /dev/disk/by-id path of /dev/{parent}"
+        )));
+    }
+    Ok(())
+}
+
+fn run_trimmed(program: &str, args: &[&str]) -> Option<String> {
+    let mut cmd = command(program);
+    cmd.args(args);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn same_block_device(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    ma.file_type().is_block_device() && mb.file_type().is_block_device() && ma.rdev() == mb.rdev()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn sample_xml(grub: &str, devices: &[&str], args: &[&str], grub_efi: &str) -> String {
+        let devs: String = devices.iter().map(|d| format!("        <string value=\"{d}\" />\n")).collect();
+        let extra: String = args.iter().map(|a| format!("        <string value=\"{a}\" />\n")).collect();
+        format!(
+            "<?xml version='1.0' encoding='utf-8'?>\n\
+             <expr>\n\
+               <attrs>\n\
+                 <attr name=\"bootPath\"><string value=\"/boot\" /></attr>\n\
+                 <attr name=\"devices\"><list>\n{devs}      </list></attr>\n\
+                 <attr name=\"efiSysMountPoint\"><string value=\"/boot\" /></attr>\n\
+                 <attr name=\"extraGrubInstallArgs\"><list>\n{extra}      </list></attr>\n\
+                 <attr name=\"grub\"><string value=\"{grub}\" /></attr>\n\
+                 <attr name=\"grubEfi\"><string value=\"{grub_efi}\" /></attr>\n\
+                 <attr name=\"users\"><attrs><attr name=\"grub\"><attrs><attr name=\"password\"><string value=\"nested\" /></attr></attrs></attr></attrs></attr>\n\
+               </attrs>\n\
+             </expr>\n"
+        )
+    }
+
+    fn sample_state(grub: &str, devices: &str, args_json: &str) -> String {
+        format!(
+            "grub\n2.14\nno\n{devices}\n/boot\n\
+             {{\"grub\":\"{grub}\",\"grubEfi\":\"\",\"extraGrubInstallArgs\":{args_json}}}\n"
+        )
+    }
+
+    fn write_generation(root: &Path, name: &str, xml: &str, wrapped: bool) -> PathBuf {
+        let generation = root.join(name);
+        std::fs::create_dir_all(generation.join("bin")).unwrap();
+        let xml_path = root.join(format!("{name}-grub-config.xml"));
+        std::fs::write(&xml_path, xml).unwrap();
+        let install_sh = root.join(format!("{name}-install-grub.sh"));
+        std::fs::write(
+            &install_sh,
+            format!(
+                "#!/bin/sh\n/nix/store/aaaa-perl/bin/perl /nix/store/bbbb-install-grub.pl {} $@\n",
+                xml_path.display()
+            ),
+        )
+        .unwrap();
+        let loader = if wrapped {
+            let wrapper = root.join(format!("{name}-install-grub-xfs"));
+            std::fs::write(&wrapper, format!("#!/bin/bash\nexec {} \"$@\"\n", install_sh.display())).unwrap();
+            wrapper
+        } else {
+            install_sh
+        };
+        std::fs::write(
+            generation.join("bin/switch-to-configuration"),
+            format!("#!/bin/bash -e\nexport INSTALL_BOOTLOADER='{}'\n", loader.display()),
+        )
+        .unwrap();
+        generation
+    }
+
+    #[test]
+    fn parses_xml_ignoring_nested_attrs_and_unescaping_entities() {
+        let xml = sample_xml("/nix/store/abc-grub-2.14", &["/dev/vdb"], &["--a&amp;b", "x&quot;y"], "");
+        let cfg = parse_grub_config_xml(&xml).unwrap();
+        assert_eq!(cfg.boot_path, "/boot");
+        assert_eq!(cfg.devices, vec!["/dev/vdb"]);
+        assert_eq!(cfg.grub, "/nix/store/abc-grub-2.14");
+        assert_eq!(cfg.grub_efi, "");
+        assert_eq!(cfg.extra_grub_install_args, vec!["--a&b", "x\"y"]);
+        assert_eq!(cfg.single_raw_bios_target(), Some("/dev/vdb"));
+    }
+
+    #[test]
+    fn preflight_allows_menu_only_and_refuses_unguarded_grub_change_on_stale_disk() {
+        let dir = std::env::temp_dir().join(format!("yukimi-grub-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boot = dir.join("boot");
+        std::fs::create_dir_all(boot.join("grub")).unwrap();
+
+        let stock = "/nix/store/stock-grub-2.14";
+        let patched = "/nix/store/patched-grub-2.14";
+        let zfs = "/nix/store/zfs-grub-2.14";
+        let gen1 = write_generation(&dir, "gen1", &sample_xml(stock, &["/dev/vdb"], &[], ""), false);
+        let gen2 = write_generation(&dir, "gen2", &sample_xml(patched, &["/dev/vdb"], &[], ""), true);
+        let gen3 = write_generation(&dir, "gen3", &sample_xml(zfs, &["/dev/vdb"], &[], ""), true);
+        let by_id = write_generation(
+            &dir,
+            "by-id",
+            &sample_xml(stock, &["/dev/disk/by-id/virtio-test"], &[], ""),
+            false,
+        );
+        let multi = write_generation(&dir, "multi", &sample_xml(stock, &["/dev/vda", "/dev/vdb"], &[], ""), false);
+        let efi = write_generation(&dir, "efi", &sample_xml("", &["nodev"], &[], "/nix/store/efi-grub"), false);
+
+        // Patched GRUB is currently installed on disk.
+        std::fs::write(boot.join("grub/state"), sample_state(patched, "/dev/vdb", "[]")).unwrap();
+
+        let stale_disk = |dev: &str, _: &Path| Err(Failure(format!("stale disk {dev}")));
+        let ok_disk = |_: &str, _: &Path| Ok(());
+
+        // Same GRUB (menu-only): allowed without touching the disk check.
+        let called = Cell::new(false);
+        preflight_system_with(&gen2, &boot, false, |_, _| {
+            called.set(true);
+            Err(Failure("should not check".into()))
+        })
+        .unwrap();
+        assert!(!called.get());
+
+        // Forced reinstall runs the disk check even when state matches.
+        assert!(preflight_system_with(&gen2, &boot, true, stale_disk).is_err());
+
+        // Rolling back to unguarded stock gen1 with stale /dev/vdb is refused.
+        let err = preflight_system_with(&gen1, &boot, false, stale_disk).unwrap_err();
+        assert!(err.0.contains("stale disk /dev/vdb"), "{}", err.0);
+        // Allowed when /dev/vdb still points to the real OS disk.
+        preflight_system_with(&gen1, &boot, false, ok_disk).unwrap();
+
+        // Changing to ZFS variant on stale disk is also refused before profile mutation.
+        assert!(preflight_system_with(&gen3, &boot, false, stale_disk).is_err());
+
+        // Persistent target, multi-device mirror and EFI-only stay unguarded.
+        preflight_system_with(&by_id, &boot, false, stale_disk).unwrap();
+        preflight_system_with(&multi, &boot, false, stale_disk).unwrap();
+        preflight_system_with(&efi, &boot, false, stale_disk).unwrap();
+
+        // Stock-to-stock control: gen1 matches stock state -> menu-only allowed even when stale.
+        std::fs::write(boot.join("grub/state"), sample_state(stock, "/dev/vdb", "[]")).unwrap();
+        preflight_system_with(&gen1, &boot, false, stale_disk).unwrap();
+
+        // Non-GRUB bootloader (systemd-boot) is unaffected.
+        let sd = dir.join("systemd-boot");
+        std::fs::create_dir_all(sd.join("bin")).unwrap();
+        std::fs::write(
+            sd.join("bin/switch-to-configuration"),
+            "#!/bin/bash\nexport INSTALL_BOOTLOADER='/nix/store/xxxx-install-systemd-boot.sh'\n",
+        )
+        .unwrap();
+        preflight_system_with(&sd, &boot, false, stale_disk).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
