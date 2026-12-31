@@ -198,6 +198,22 @@ let
     lib.nameValuePair "xdg/tatami/walker/themes/tatami-default/item_menus-${name}.xml" {
       source = ./config/walker/themes/tatami-default/menu-item.xml;
     };
+  # Mako's commands (makoctl for the key bindings), manuals and completions,
+  # without its D-Bus activation file and stock unit. The system profile's
+  # serve every session: a notification sent before the session's own server
+  # has the bus name would start a Mako with no configuration, which never
+  # lets the name go. tatami-mako runs the configured one.
+  makoCommands = pkgs.buildEnv {
+    name = "mako-commands-${pkgs.mako.version}";
+    paths = [ pkgs.mako ];
+    pathsToLink = [
+      "/bin"
+      "/share/bash-completion"
+      "/share/fish"
+      "/share/man"
+      "/share/zsh"
+    ];
+  };
   # Session units: started with wayland-session@tatami.target (uwsm names it
   # after the compositor command), so they never run in other desktops. A
   # target orders the units it wants before itself, and it precedes
@@ -512,7 +528,7 @@ in
       pkgs.walker
       # walker finds its backend through PATH.
       elephant
-      pkgs.mako
+      makoCommands
       pkgs.swayosd
       pkgs.hyprlock
       pkgs.hyprpicker
