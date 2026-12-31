@@ -10,6 +10,8 @@ let
       ../nix
       ../scripts/check_repo_guards.py
       ../tests
+      # Every Nix file, for the guard on Cargo's target layout.
+      (pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./..)
     ];
   };
 in

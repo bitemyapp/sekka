@@ -208,7 +208,9 @@ pkgs.testers.runNixOSTest {
           # Avahi may not answer yet at boot.
           Restart = "on-failure";
           RestartSec = 2;
-          ExecStart = "${pkgs.cups}/bin/ippeveprinter -K /var/lib/aizome-test-printer -p 8631 -r _print -M Aizome -m 'Test Printer' -f application/pdf,image/pwg-raster,image/urf 'Aizome Test Printer'";
+          # CUPS reaches a printer on this machine as localhost, which
+          # ippeveprinter (since CUPS 2.4.21) refuses unless that is its name.
+          ExecStart = "${pkgs.cups}/bin/ippeveprinter -n localhost -K /var/lib/aizome-test-printer -p 8631 -r _print -M Aizome -m 'Test Printer' -f application/pdf,image/pwg-raster,image/urf 'Aizome Test Printer'";
           DynamicUser = true;
           StateDirectory = "aizome-test-printer";
           WorkingDirectory = "/var/lib/aizome-test-printer";

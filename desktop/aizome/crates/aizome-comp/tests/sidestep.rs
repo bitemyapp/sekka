@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -28,9 +28,9 @@ impl Drop for Program {
 }
 
 fn client_binary() -> PathBuf {
-    // target/<profile>/deps/sidestep-… → target/<profile>/examples/
-    let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().join("examples").join("sidestep_client")
+    // target/<profile>/examples/, beside the compositor Cargo built for this
+    // test. Where the test itself is depends on Cargo's version.
+    Path::new(env!("CARGO_BIN_EXE_aizome")).with_file_name("examples").join("sidestep_client")
 }
 
 fn run(c: &Compositor, mode: &str) -> Program {

@@ -181,7 +181,7 @@ impl Launcher {
             return Err(OpenUrlError::InvalidTarget);
         }
         self.pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LIMIT).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LIMIT).then_some(n + 1))
             .map_err(|_| OpenUrlError::Busy)?;
         let request = Request { target: target.into(), completion, _permit: Permit(self.pending.clone()) };
         self.tx.try_send(request).map_err(|error| match error {

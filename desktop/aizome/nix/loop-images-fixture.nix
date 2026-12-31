@@ -1,5 +1,8 @@
 # Only the real-UDisks test executable, linked to the same aizome-sys source.
 { self, pkgs }:
+let
+  testBinary = pkgs.callPackage ../../../nix/cargo-test-binary.nix { };
+in
 self.packages.${pkgs.stdenv.hostPlatform.system}.aizome.overrideAttrs (old: {
   pname = "aizome-loop-images-fixture";
   # This compiles with a Cargo command of its own, in another profile and
@@ -16,15 +19,10 @@ self.packages.${pkgs.stdenv.hostPlatform.system}.aizome.overrideAttrs (old: {
   outputs = [ "out" ];
   buildPhase = ''
     runHook preBuild
-    cargo test --offline --release -j "$NIX_BUILD_CORES" \
-      -p aizome-sys --test disks_real --no-run
+    ${testBinary.build ''--offline --release -j "$NIX_BUILD_CORES" -p aizome-sys --test disks_real''}
     runHook postBuild
   '';
-  installPhase = ''
-    mkdir -p "$out/bin"
-    find target/release/deps -maxdepth 1 -type f -executable -name 'disks_real-*' \
-      -exec install -m755 '{}' "$out/bin/aizome-loop-images-fixture" \;
-  '';
+  installPhase = testBinary.install "$out/bin/aizome-loop-images-fixture";
   postInstall = "";
   postFixup = "";
 })

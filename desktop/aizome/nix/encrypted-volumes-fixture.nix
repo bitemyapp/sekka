@@ -1,5 +1,8 @@
 # Read-only snapshot assertion binary linked to the exact product's aizome-sys.
 { self, pkgs }:
+let
+  testBinary = pkgs.callPackage ../../../nix/cargo-test-binary.nix { };
+in
 self.packages.${pkgs.stdenv.hostPlatform.system}.aizome.overrideAttrs (old: {
   pname = "aizome-encrypted-volumes-fixture";
   # This compiles with a Cargo command of its own, in another profile and
@@ -16,14 +19,10 @@ self.packages.${pkgs.stdenv.hostPlatform.system}.aizome.overrideAttrs (old: {
   outputs = [ "out" ];
   buildPhase = ''
     runHook preBuild
-    cargo test --offline --release -j "$NIX_BUILD_CORES" -p aizome-sys --test disks_encrypted_real --no-run
+    ${testBinary.build ''--offline --release -j "$NIX_BUILD_CORES" -p aizome-sys --test disks_encrypted_real''}
     runHook postBuild
   '';
-  installPhase = ''
-    mkdir -p "$out/bin"
-    find target/release/deps -maxdepth 1 -type f -executable -name 'disks_encrypted_real-*' \
-      -exec install -m755 '{}' "$out/bin/aizome-encrypted-volumes-fixture" \;
-  '';
+  installPhase = testBinary.install "$out/bin/aizome-encrypted-volumes-fixture";
   postInstall = "";
   postFixup = "";
 })

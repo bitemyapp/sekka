@@ -68,7 +68,9 @@ let
     exit 37
   '';
   nestedJob = pkgs.writeShellScript "nested-harness" ''
-    ${sleep} 3
+    # Keep this PID in the background until the driver has seen it there.
+    # On a busy builder the driver can miss the entire sleep before exec.
+    until [ -e /run/start-nested-harness ]; do ${sleep} 0.2; done
     exec ${probe}/bin/codex jobs ${probe}/bin/probe
   '';
 in
@@ -268,12 +270,13 @@ pkgs.testers.runNixOSTest {
         parent = machine.succeed(user("systemctl --user show -P MainPID nested-parent")).strip()
         machine.succeed(f"kill -USR1 {parent}")
         nested = started(".", parent)
-        machine.wait_until_succeeds(f"grep -q '/app-background.slice/' /proc/{nested}/cgroup")
-        machine.wait_until_succeeds(f"grep -q '/app.slice/app-sekka-agent-' /proc/{nested}/cgroup")
+        machine.wait_until_succeeds(f"grep -Fq '/app-background.slice/' /proc/{nested}/cgroup", timeout=WAIT)
+        machine.succeed("touch /run/start-nested-harness")
+        machine.wait_until_succeeds(f"grep -Fq '/app.slice/app-sekka-agent-' /proc/{nested}/cgroup", timeout=WAIT)
         wait_nice(nested, -4)
         machine.succeed(f"kill -USR1 {nested}")
         child = started(".", nested)
-        machine.wait_until_succeeds(f"grep -q '/app-background.slice/' /proc/{child}/cgroup")
+        machine.wait_until_succeeds(f"grep -Fq '/app-background.slice/' /proc/{child}/cgroup", timeout=WAIT)
 
     with subtest("Nix daemon policy is established before workers start"):
         assert machine.succeed("systemctl show -P CPUSchedulingPolicy nix-daemon").strip() == "5"

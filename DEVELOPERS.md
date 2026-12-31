@@ -2224,6 +2224,18 @@ build script newer than that fails the build and names the crates. After
 changing a package's build, that failure says the two derivations differ in
 something Cargo fingerprints; even it out in both, as `sameEnvironment` does.
 
+Cargo keeps what it compiled for a package, its fingerprints and build script
+runs in `<profile>/build/<package>/<hash>/` (since Cargo 1.100; `deps/` and
+`.fingerprint/` before), and both steps read that layout. A stub left in the
+saved directory would be restored as its crate, compiled and up to date, since
+the real source is dated 1970: the package would build the empty stub and
+fail only in its tests, which then find none of the crate's modules. So a
+dependency build that finds no first-party stub to leave out — or a package
+build whose `onlyFirstParty` check matches no compiled crates under that
+layout — fails, saying Cargo's layout changed. Read the new layout from a
+small workspace built with the pinned Cargo, then change `saveTarget` and
+`onlyFirstParty` together.
+
 A derivation that overrides the package to run a Cargo command of its own
 shares nothing with the dependency build. The VM checks' test binaries
 (`encrypted-volumes-fixture.nix`, `loop-images-fixture.nix`) are such: they

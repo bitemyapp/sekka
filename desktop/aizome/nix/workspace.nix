@@ -221,17 +221,39 @@ in
 
   # A dependency build's install phase: its target directory without the
   # first-party stubs, which the package must compile from its own source.
+  # Cargo keeps everything it compiled for a package, fingerprints and build
+  # script runs included, in <profile>/build/<package>/<hash>/; a profile is
+  # target/<profile>/ for what runs on the host (build scripts, proc macros)
+  # and target/<triple>/<profile>/ for the rest.
+  #
+  # A stub left behind is restored as that crate, compiled and up to date,
+  # since the real source is dated 1970 (restoreTarget): the package then
+  # builds the empty stub instead of the crate. So finding no stub at all
+  # fails here: the dependency build always compiles the package's own, and
+  # none means Cargo keeps them somewhere else (Cargo 1.100 moved them out of
+  # deps/ and .fingerprint/, and the stubs went unnoticed into every package).
   saveTarget = ''
     runHook preInstall
+    removed=0
     for profile in target/*/ target/*/*/; do
-      [ -d "$profile/.fingerprint" ] || continue
+      case "$profile" in
+        */build/) continue ;;
+      esac
+      [ -d "$profile"build ] || continue
       for name in ${lib.escapeShellArgs names}; do
-        rm -rf "$profile".fingerprint/"$name"-* "$profile"build/"$name"-* \
-          "$profile"deps/lib"''${name//-/_}"-* "$profile"deps/"''${name//-/_}"-*
+        if [ -d "$profile"build/"$name" ]; then
+          rm -rf "$profile"build/"$name"
+          removed=$((removed + 1))
+        fi
       done
-      # Binaries and libraries Cargo copied out of deps/.
+      # Binaries and libraries Cargo copied out of build/.
       find "$profile" -maxdepth 1 -type f -delete
     done
+    if [ "$removed" -eq 0 ]; then
+      echo "error: no first-party stubs under target/*/build/ or target/*/*/build/ to leave out of the dependency build:" >&2
+      echo "  Cargo's target directory layout changed (DEVELOPERS.md, Aizome's builds)." >&2
+      exit 1
+    fi
     mkdir -p $out
     tar -I 'zstd -T0' -cf $out/target.tar.zst target
     runHook postInstall
@@ -263,22 +285,27 @@ in
   '';
 
   # After a package's build, and again after its tests: what Cargo compiled
-  # since the dependency build's crates were restored, by package. A
-  # library lands in target/*/*/deps/ (a build script or proc macro, built
-  # for the host, in target/*/deps/) as lib<crate>-<hash>.*, and a build
-  # script runs in target/*/build/<package>-<hash>/. Only first-party
+  # since the dependency build's crates were restored, by package. Whatever
+  # Cargo compiles for a package, or a build script writes, lands in
+  # <profile>/build/<package>/<hash>/ (saveTarget). Only first-party
   # crates may be new: a third-party one means the two builds differ in
   # something Cargo fingerprints (sameEnvironment), and every build would
   # compile it again. Fail here, naming them, rather than build slower
-  # from then on.
+  # from then on. Failing when nothing matched at all keeps a future layout
+  # or hash-format change from silently turning this check into a no-op.
   onlyFirstParty = ''
     marker=$NIX_BUILD_TOP/.dependencies-restored
     if [ -e "$marker" ]; then
       compiled=$(
-        find target -mindepth 3 -newer "$marker" \( -path '*/deps/lib*' -o -path '*/build/*' \) \
-          | sed -E -n 's#.*/deps/lib([^/]+)-[0-9a-f]+\.[a-z]+$#\1#p; s#.*/build/([^/]+)-[0-9a-f]+(/.*)?$#\1#p' \
+        find target -newer "$marker" -path '*/build/*' \
+          | sed -E -n 's#^target/([^/]+/){1,2}build/([^/]+)/[0-9a-f]+(/.*)?$#\2#p' \
           | sed 'y/-/_/' | sort -u
       )
+      if [ -z "$compiled" ]; then
+        echo "error: no compiled crates matched under target/*/build/ or target/*/*/build/ after restoring dependencies:" >&2
+        echo "  Cargo's target directory layout changed (DEVELOPERS.md, Aizome's builds)." >&2
+        exit 1
+      fi
       unexpected=$(comm -23 <(printf '%s\n' "$compiled" | sed '/^$/d') \
         <(printf '%s\n' ${lib.escapeShellArgs firstParty} | sort -u))
       if [ -n "$unexpected" ]; then
