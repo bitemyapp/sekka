@@ -31,11 +31,14 @@ impl GrubConfig {
     }
 
     fn single_raw_bios_target(&self) -> Option<&str> {
-        if self.efi_target() != "no" || self.boot_path != "/boot" || self.devices.len() != 1 {
+        if self.efi_target() != "no" || self.boot_path != "/boot" {
             return None;
         }
-        let target = self.devices[0].as_str();
-        is_raw_device(target).then_some(target)
+        // install-grub.pl skips nodev only when installing. Keep the
+        // original list for comparison with the recorded GRUB state.
+        let mut targets = self.devices.iter().map(String::as_str).filter(|&device| device != "nodev");
+        let target = targets.next()?;
+        (targets.next().is_none() && is_raw_device(target)).then_some(target)
     }
 }
 
@@ -297,7 +300,9 @@ fn unquote_shell_value(raw: &str) -> String {
 }
 
 fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
-    let lines: Vec<&str> = text.lines().collect();
+    // Match install-grub.pl's chomp on Linux. str::lines would silently
+    // remove a trailing CR and mistake a reinstall for a menu update.
+    let lines: Vec<&str> = text.split_terminator('\n').take(6).collect();
     if lines.len() < 5 {
         return Err("incomplete /boot/grub/state".into());
     }
@@ -672,6 +677,19 @@ mod tests {
     }
 
     #[test]
+    fn nodev_is_recorded_but_is_not_a_second_install_target() {
+        let grub = "/nix/store/patched-grub-2.14";
+        for devices in [["nodev", "/dev/vdb"], ["/dev/vdb", "nodev"]] {
+            let config = parse_grub_config_xml(&sample_xml(grub, &devices, &[], "")).unwrap();
+            assert_eq!(config.single_raw_bios_target(), Some("/dev/vdb"));
+            let state = parse_grub_state(&sample_state(grub, &devices.join(","), "[]")).unwrap();
+            assert!(state_matches_config(&state, &config));
+            let previous = parse_grub_state(&sample_state(grub, "/dev/vdb", "[]")).unwrap();
+            assert!(!state_matches_config(&previous, &config));
+        }
+    }
+
+    #[test]
     fn preflight_allows_menu_only_and_refuses_unguarded_grub_change_on_stale_disk() {
         let dir = std::env::temp_dir().join(format!("yukimi-grub-preflight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -731,6 +749,12 @@ mod tests {
         // Stock-to-stock control: gen1 matches stock state -> menu-only allowed even when stale.
         std::fs::write(boot.join("grub/state"), sample_state(stock, "/dev/vdb", "[]")).unwrap();
         preflight_system_with(&gen1, &boot, false, stale_disk).unwrap();
+
+        // Perl's chomp leaves a carriage return on the device and mount lines.
+        // The unguarded installer will reinstall even when the package matches.
+        let crlf = sample_state(stock, "/dev/vdb", "[]").replace('\n', "\r\n");
+        std::fs::write(boot.join("grub/state"), crlf).unwrap();
+        assert!(preflight_system_with(&gen1, &boot, false, stale_disk).is_err());
 
         // Non-GRUB bootloader (systemd-boot) is unaffected.
         let sd = dir.join("systemd-boot");

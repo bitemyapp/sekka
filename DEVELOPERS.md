@@ -1909,7 +1909,9 @@ NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
 XFS root and a single raw BIOS target (via `boot.loader.grub.device`,
 `boot.loader.grub.devices`, or `boot.loader.grub.mirroredBoots`), activation
 verifies that the target still contains that root before writing GRUB, and
-refuses a reassigned device name. Set `boot.loader.grub.device` (or `devices`)
+refuses a reassigned device name. GRUB skips `nodev` when installing but keeps
+it in the recorded device list. A list with `nodev` and one disk therefore
+needs the same check as that disk alone. Set `boot.loader.grub.device` (or `devices`)
 to the disk's `/dev/disk/by-id` path before retrying such an update. An update
 that only rewrites the boot menu names no disk, so it is not checked: the guard
 compares `/boot/grub/state` with what NixOS's `install-grub.pl` would record
@@ -1934,13 +1936,13 @@ The existing cache jobs publish and verify its runtime closure.
 features, height-two B-trees, corrupt geometry and fork bounds, corrupt record
 counts, and bootloader guard selection (including single-device `devices` and
 `zfsSupport` variants).
-`checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk target
-(for `device`, `devices`, a `zfsSupport` variant change, and `yukimi-helper`
-rollback to a pre-fix generation), then upgrades a running BIOS/XFS system and
-boots the new initrd from its disk. With the name stale again it checks that a
-menu update and a same-GRUB rollback succeed while forced or changed GRUB
-installations are refused. These are component fixtures using minimal NixOS
-systems.
+`checks.x86_64-linux.grub-xfs-btree-vm` checks a reassigned disk name with
+both `device` and `devices`, then upgrades a running BIOS/XFS system and boots
+the new initrd from its disk. With the name stale again, a menu update and a
+same-GRUB rollback must succeed. A forced reinstall, a change to the ZFS
+variant and a Yukimi rollback to that variant or a pre-fix generation must
+leave the profile, update receipt, boot menu, GRUB state and other disk
+unchanged. These are component fixtures using minimal NixOS systems.
 ISO installation and physical BIOS hardware need their own validation.
 Remove the patch and overlay when pinned Nixpkgs carries the corrected reader;
 keep the filesystem and upgrade regression checks using the upstream package,

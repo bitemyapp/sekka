@@ -16,7 +16,10 @@ let
     && (root.fsType or null) == "xfs"
     && !(config.fileSystems ? "/boot");
   mirror = builtins.head grub.mirroredBoots;
-  target = builtins.head mirror.devices;
+  # install-grub.pl records the entire list, but skips "nodev" in its
+  # grub-install loop. A merged list can contain both nodev and one disk.
+  installTargets = builtins.filter (dev: dev != "nodev") mirror.devices;
+  target = builtins.head installTargets;
   # Genkan saved a kernel device name. Refuse to write GRUB to another disk
   # if that name was reassigned. Explicit persistent targets and mirrors
   # retain their existing NixOS behavior.
@@ -27,7 +30,7 @@ let
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
     && mirror.path == "/boot"
-    && builtins.length mirror.devices == 1
+    && builtins.length installTargets == 1
     && builtins.match "/dev/[^/]+" target != null;
   # What install-grub.pl has recorded when it has no GRUB to write: lines 3 to
   # 5 of its state, and the fields of the JSON object on line 6.
@@ -38,7 +41,7 @@ let
     else
       "";
   deviceOption =
-    if grub.device != "" then
+    if grub.device == target then
       "boot.loader.grub.device"
     else if grub.devices != [ ] then
       "boot.loader.grub.devices"
@@ -69,16 +72,20 @@ in
           # Unless a reinstallation is forced or the recorded state differs,
           # NixOS only rewrites the boot menu, which names no disk. Refusing
           # that would leave deleted generations in the menu.
+          # Supply defaults for absent JSON keys only. jq's // also replaces
+          # false, which install-grub.pl distinguishes from an empty path.
           if [[ "''${NIXOS_INSTALL_BOOTLOADER:-}" != 1 && "''${NIXOS_INSTALL_GRUB:-}" != 1 &&
             -n ${lib.escapeShellArg grubPackage} && -r /boot/grub/state ]]; then
             mapfile -t state < /boot/grub/state
             if [[ "''${state[2]:-}" == "no" &&
-              "''${state[3]:-}" == ${lib.escapeShellArg target} &&
+              "''${state[3]:-}" == ${lib.escapeShellArg (lib.concatStringsSep "," mirror.devices)} &&
               "''${state[4]:-}" == ${lib.escapeShellArg efiMountPoint} ]] &&
               printf '%s\n' "''${state[5]:-}" | ${jq} -e \
                 --arg grub ${lib.escapeShellArg grubPackage} \
                 --argjson args ${lib.escapeShellArg (builtins.toJSON grub.extraGrubInstallArgs)} \
-                'type == "object" and (.grub // "") == $grub and (.grubEfi // "") == "" and ((.extraGrubInstallArgs // []) | unique) == ($args | unique)' \
+                '{grubEfi: "", extraGrubInstallArgs: []} + .
+                 | .grub == $grub and .grubEfi == ""
+                   and (.extraGrubInstallArgs | unique) == ($args | unique)' \
                 >/dev/null 2>&1; then
               exec ${original} "$@"
             fi

@@ -79,13 +79,24 @@ let
           test "$(findmnt -nro FSTYPE /)" = xfs
           test "$(findmnt -nro LABEL /)" = SEKKA_XFS
           test "$(readlink -f /run/current-system)" = "$(readlink -f /nix/var/nix/profiles/system-${toString generation}-link)"
+          profile=/nix/var/nix/profiles/system
+          boot_state() {
+            readlink "$profile"
+            sha256sum /boot/grub/{grub.cfg,state}
+            if [[ -e /var/lib/yukimi/update.json ]]; then
+              sha256sum /var/lib/yukimi/update.json
+            fi
+          }
           refused() {
+            local before
+            before=$(boot_state)
             if output=$("$@" 2>&1); then
-              echo "Accepted a stale bootloader target" >&2
+              echo "Accepted a stale bootloader target: $*" >&2
               exit 1
             fi
             echo "$output"
-            [[ "$output" == *"Refusing to install BIOS GRUB"* ]]
+            [[ "$output" == *"Refusing to install BIOS GRUB: /dev/vdb is not the disk containing"* ]]
+            test "$(boot_state)" = "$before"
           }
           ${pkgs.lib.optionalString (generation == 1) ''
             read -r next < /var/lib/next-system
@@ -94,6 +105,7 @@ let
             if [[ ${other} -ef /dev/vdb ]]; then
               refused "$next/bin/switch-to-configuration" boot
               refused "$devices_next/bin/switch-to-configuration" boot
+              [[ "$output" == *"set boot.loader.grub.devices to"* ]]
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -113,7 +125,7 @@ let
               test "$(stat -c %s "/nix/store/$name")" = 256
               sync -f "$root/nix/store"
             )
-            ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$next"
+            ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$next"
             "$next/bin/switch-to-configuration" boot
           ''}
           ${pkgs.lib.optionalString (generation == 2) ''
@@ -121,13 +133,16 @@ let
             # still has to follow the generations; writing GRUB is refused.
             if [[ ${other} -ef /dev/vdb ]]; then
               read -r zfs_next < /var/lib/zfs-system
-              read -r menu_next < /var/lib/menu-system
+              read -r devices_next < /var/lib/devices-system
+              read -r nodev_next < /var/lib/nodev-system
               update=/run/current-system/bin/switch-to-configuration
               rm /boot/grub/grub.cfg
               # nixos-rebuild sets 0 when it forces nothing; Yukimi sets nothing.
               NIXOS_INSTALL_BOOTLOADER=0 "$update" boot
               test -s /boot/grub/grub.cfg
               "$update" boot
+              # The equivalent single-entry devices list also permits a menu update.
+              "$devices_next/bin/switch-to-configuration" boot
               refused env NIXOS_INSTALL_BOOTLOADER=1 "$update" boot
               # Changing GRUB variants (ZFS) changes config.system.build.grub and must be refused.
               refused "$zfs_next/bin/switch-to-configuration" boot
@@ -136,12 +151,24 @@ let
               # Generation 1 can't be reconfigured, so the message names the boot menu.
               [[ "$output" == *"to use generation 1, choose it from the boot menu"* ]]
               [[ "$output" != *"boot.loader.grub"* ]]
-              test "$(readlink /nix/var/nix/profiles/system)" = "system-2-link"
-              # Rolling back via Yukimi between generations sharing the installed GRUB is menu-only.
-              ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$menu_next"
-              test "$(readlink /nix/var/nix/profiles/system)" = "system-3-link"
+              # Register two generations without activating either. Yukimi must
+              # reject the ZFS variant before changing the selected profile.
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$zfs_next"
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$devices_next"
+              test "$(readlink "$profile")" = "system-4-link"
+              refused ${yukimiHelper}/bin/yukimi-helper rollback 3
+              [[ "$output" == *"to use generation 3, choose it from the boot menu"* ]]
+              # Rolling back between generations sharing the installed GRUB is menu-only.
               ${yukimiHelper}/bin/yukimi-helper rollback 2
-              test "$(readlink /nix/var/nix/profiles/system)" = "system-2-link"
+              test "$(readlink "$profile")" = "system-2-link"
+              # A JSON boolean is not the empty EFI package path recorded by GRUB.
+              cp /boot/grub/state /run/grub-state
+              sed -i 's/"grubEfi":""/"grubEfi":false/' /boot/grub/state
+              grep -F '"grubEfi":false' /boot/grub/state
+              refused "$update" boot
+              cp /run/grub-state /boot/grub/state
+              # GRUB records nodev in its state but skips it when writing disks.
+              refused "$nodev_next/bin/switch-to-configuration" boot
               sed -i 's/"extraGrubInstallArgs":\[\]/"extraGrubInstallArgs":["--old"]/' /boot/grub/state
               grep -F -- --old /boot/grub/state
               refused "$update" boot
@@ -179,9 +206,12 @@ let
     generation = 2;
     extra.boot.loader.grub.zfsSupport = true;
   };
-  menuSystem = installedSystem {
+  nodevSystem = installedSystem {
     generation = 2;
-    extra.environment.etc."sekka-menu-generation".text = "3";
+    extra.boot.loader.grub = {
+      device = "nodev";
+      devices = [ "/dev/vdb" ];
+    };
   };
 in
 pkgs.testers.runNixOSTest {
@@ -196,7 +226,7 @@ pkgs.testers.runNixOSTest {
         patchedSystem
         devicesSystem
         zfsSystem
-        menuSystem
+        nodevSystem
       ];
       cores = 2;
       emptyDiskImages = [
@@ -280,11 +310,11 @@ pkgs.testers.runNixOSTest {
     )
     machine.succeed(
         "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
-        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${zfsSystem} ${menuSystem}",
+        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${zfsSystem} ${nodevSystem}",
         "echo ${patchedSystem} > /mnt/var/lib/next-system",
         "echo ${devicesSystem} > /mnt/var/lib/devices-system",
         "echo ${zfsSystem} > /mnt/var/lib/zfs-system",
-        "echo ${menuSystem} > /mnt/var/lib/menu-system",
+        "echo ${nodevSystem} > /mnt/var/lib/nodev-system",
     )
     initrd1 = machine.succeed("readlink -f ${stockSystem}/initrd").strip()
     initrd2 = machine.succeed("readlink -f ${patchedSystem}/initrd").strip()

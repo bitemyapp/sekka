@@ -75,6 +75,7 @@ assert
   loader { boot.loader.grub.device = pkgs.lib.mkForce "/dev/disk/by-id/ata-fixture"; }
   == "install-grub.sh";
 assert loader { boot.loader.grub.device = pkgs.lib.mkForce "nodev"; } == "install-grub.sh";
+assert loader { boot.loader.grub.devices = [ "nodev" ]; } == "install-grub-xfs";
 assert loader { boot.loader.grub.devices = [ "/dev/vdb" ]; } == "install-grub.sh";
 assert loader { fileSystems."/".device = pkgs.lib.mkForce null; } == "install-grub.sh";
 assert devicesOnly.config.system.build.installBootLoader.name == "install-grub-xfs";
