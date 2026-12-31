@@ -15,7 +15,8 @@ let
     && !grub.efiSupport
     && (root.fsType or null) == "xfs"
     && !(config.fileSystems ? "/boot");
-  # Genkan saved a kernel device name. Refuse to reinstall on another disk
+  mirror = builtins.head grub.mirroredBoots;
+  # Genkan saved a kernel device name. Refuse to write GRUB to another disk
   # if that name was reassigned. Explicit persistent targets and mirrors
   # retain their existing NixOS behavior.
   guarded =
@@ -25,8 +26,15 @@ let
     && builtins.isString (root.device or null)
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
-    && (builtins.head grub.mirroredBoots).path == "/boot"
-    && (builtins.head grub.mirroredBoots).devices == [ grub.device ];
+    && mirror.path == "/boot"
+    && mirror.devices == [ grub.device ];
+  # What install-grub.pl has recorded when it has no GRUB to write: lines 3 to
+  # 5 of its state, and the fields of the JSON object on line 6.
+  recorded = "no ${grub.device} ${
+    if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint
+  }";
+  package = ''"grub":${builtins.toJSON "${pkgs.grub2}"}'';
+  arguments = ''"extraGrubInstallArgs":${builtins.toJSON grub.extraGrubInstallArgs}'';
   util = "${lib.getBin pkgs.util-linux}/bin";
 in
 {
@@ -48,6 +56,19 @@ in
             echo "Refusing to install BIOS GRUB: $*" >&2
             exit 1
           }
+          # Unless a reinstallation is forced or the recorded state differs,
+          # NixOS only rewrites the boot menu, which names no disk. Refusing
+          # that would leave deleted generations in the menu.
+          if [[ "''${NIXOS_INSTALL_BOOTLOADER:-}" != 1 && "''${NIXOS_INSTALL_GRUB:-}" != 1 &&
+            -r /boot/grub/state ]]; then
+            mapfile -t state < /boot/grub/state
+            if [[ "''${state[*]:2:3}" == ${lib.escapeShellArg recorded} &&
+              "''${state[5]:-}" == *${lib.escapeShellArg package}* &&
+              "''${state[5]:-}" == *${lib.escapeShellArg arguments}* &&
+              "''${state[5]:-}" == *'"grubEfi":""'* ]]; then
+              exec ${original} "$@"
+            fi
+          fi
           expected=${lib.escapeShellArg root.device}
           target=${lib.escapeShellArg grub.device}
           # A fresh installation has not created /boot yet.
@@ -64,7 +85,7 @@ in
           [[ -n "$parent" ]] ||
             refuse "cannot identify the parent disk of $part"
           [[ -b "$target" && "$target" -ef "/dev/$parent" ]] ||
-            refuse "$target is not the disk containing $expected (currently on /dev/$parent); correct boot.loader.grub.device"
+            refuse "$target is not the disk containing $expected; set boot.loader.grub.device to the /dev/disk/by-id path of /dev/$parent"
           exec ${original} "$@"
         '';
   };

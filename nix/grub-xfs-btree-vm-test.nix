@@ -72,16 +72,19 @@ let
           test "$(findmnt -nro FSTYPE /)" = xfs
           test "$(findmnt -nro LABEL /)" = SEKKA_XFS
           test "$(readlink -f /run/current-system)" = "$(readlink -f /nix/var/nix/profiles/system-${toString generation}-link)"
+          refused() {
+            if output=$("$@" 2>&1); then
+              echo "Accepted a stale bootloader target" >&2
+              exit 1
+            fi
+            echo "$output"
+            [[ "$output" == *"Refusing to install BIOS GRUB"* ]]
+          }
           ${pkgs.lib.optionalString (generation == 1) ''
             read -r next < /var/lib/next-system
             # In the first run a different disk has taken the install-time name.
             if [[ ${other} -ef /dev/vdb ]]; then
-              if output=$("$next/bin/switch-to-configuration" boot 2>&1); then
-                echo "Accepted a stale bootloader target" >&2
-                exit 1
-              fi
-              echo "$output"
-              [[ "$output" == *"Refusing to install BIOS GRUB"* ]]
+              refused "$next/bin/switch-to-configuration" boot
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -103,6 +106,24 @@ let
             )
             ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$next"
             "$next/bin/switch-to-configuration" boot
+          ''}
+          ${pkgs.lib.optionalString (generation == 2) ''
+            # The name is stale again, but GRUB is already current. The menu
+            # still has to follow the generations; writing GRUB is refused.
+            if [[ ${other} -ef /dev/vdb ]]; then
+              update=/run/current-system/bin/switch-to-configuration
+              rm /boot/grub/grub.cfg
+              # nixos-rebuild sets 0 when it forces nothing; Yukimi sets nothing.
+              NIXOS_INSTALL_BOOTLOADER=0 "$update" boot
+              test -s /boot/grub/grub.cfg
+              "$update" boot
+              refused env NIXOS_INSTALL_BOOTLOADER=1 "$update" boot
+              sed -i 's/"extraGrubInstallArgs":\[\]/"extraGrubInstallArgs":["--old"]/' /boot/grub/state
+              grep -F -- --old /boot/grub/state
+              refused "$update" boot
+              echo SEKKA_GRUB_XFS_BOOT_OK marker=menu
+              exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
+            fi
           ''}
           echo SEKKA_GRUB_XFS_BOOT_OK marker=gen${toString generation}
           ${pkgs.systemd}/bin/systemctl --no-block poweroff
@@ -242,9 +263,14 @@ pkgs.testers.runNixOSTest {
     machine.shutdown()
     boot("gen2")
 
-    # Exercise the guard inside nixos-install's chroot on a fresh filesystem.
+    boot("menu", swapped=True)
+
     machine.start()
     machine.wait_for_unit("multi-user.target")
+    assert machine.succeed(f"sha256sum {other}") == other_before, "GRUB changed the wrong disk"
+    core = machine.succeed(f"sha256sum {disk_by_id}-part1").split()[0]
+    assert core == new_core, "A menu update rewrote GRUB"
+    # Exercise the guard inside nixos-install's chroot on a fresh filesystem.
     machine.succeed(
         f"mkfs.xfs -f -m uuid=${rootUuid} -L SEKKA_XFS {root_part}",
         f"udevadm trigger --action=change --settle {root_part}",

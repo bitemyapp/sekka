@@ -1907,8 +1907,11 @@ external B-tree block against its own buffer. This fixes #520, where GRUB
 rejects a valid initrd with `invalid number of XFS root keys`.
 NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
 XFS root and a single raw BIOS target, activation verifies that the target
-still contains that root and refuses a reassigned device name. Correct
-`boot.loader.grub.device` before retrying such an update.
+still contains that root before writing GRUB, and refuses a reassigned device
+name. Set `boot.loader.grub.device` to the disk's `/dev/disk/by-id` path before
+retrying such an update. An update that only rewrites the boot menu names no
+disk, so it is not checked: the guard compares `/boot/grub/state` with what
+NixOS's `install-grub.pl` would record.
 
 The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.
@@ -1918,7 +1921,9 @@ features, height-two B-trees, corrupt geometry and fork bounds, corrupt record
 counts, and bootloader guard selection.
 `checks.x86_64-linux.grub-xfs-btree-vm` checks refusal of a stale disk
 target, then upgrades a running BIOS/XFS system and boots the new initrd
-from its disk. These are component fixtures using minimal NixOS systems.
+from its disk. With the name stale again it checks that a menu update succeeds
+and a forced or changed GRUB installation is refused. These are component
+fixtures using minimal NixOS systems.
 ISO installation and physical BIOS hardware need their own validation.
 Remove the patch and overlay when pinned Nixpkgs carries the corrected reader;
 keep the filesystem and upgrade regression checks using the upstream package,
