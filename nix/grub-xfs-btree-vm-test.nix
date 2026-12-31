@@ -28,6 +28,8 @@ let
       ++ [ extra ];
       system.stateVersion = "26.11";
       system.switch.enable = true;
+      # Pre-fix and post-fix Genkan installations both carry the application catalog manifest.
+      environment.etc."installer-applications.json".text = "{}";
       fileSystems."/" = {
         device = "/dev/disk/by-uuid/${rootUuid}";
         fsType = "xfs";

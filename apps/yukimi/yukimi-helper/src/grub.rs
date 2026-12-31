@@ -31,7 +31,7 @@ impl GrubConfig {
     }
 
     fn single_raw_bios_target(&self) -> Option<&str> {
-        if !matches!(self.efi_target(), "no" | "both")
+        if self.efi_target() != "no"
             || self.boot_path != "/boot"
             || self.devices.len() != 1
         {
@@ -46,7 +46,7 @@ impl GrubConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GrubState {
     efi: String,
-    devices: BTreeSet<String>,
+    devices: String,
     efi_mount_point: String,
     grub: String,
     grub_efi: String,
@@ -58,8 +58,9 @@ fn is_raw_device(path: &str) -> bool {
 }
 
 /// Verify that activating `target_system` will not write BIOS GRUB onto a
-/// reassigned raw `/dev/<disk>` name. Menu-only updates (matching
-/// `/boot/grub/state`) are allowed even when the recorded device name shifted.
+/// reassigned raw `/dev/<disk>` name for Genkan's UUID-pinned XFS root layout.
+/// Menu-only updates (matching `/boot/grub/state`) are allowed even when the
+/// recorded device name shifted.
 pub fn preflight_system(target_system: &Path) -> Result<()> {
     let forced = std::env::var_os("NIXOS_INSTALL_BOOTLOADER").is_some_and(|v| v == "1")
         || std::env::var_os("NIXOS_INSTALL_GRUB").is_some_and(|v| v == "1");
@@ -73,9 +74,15 @@ fn preflight_system_with<F>(
     verify_disk: F,
 ) -> Result<()>
 where
-    F: FnOnce(&str, &Path) -> Result<()>,
+    F: FnOnce(&str, &str, &Path) -> Result<()>,
 {
-    let Some(config_paths) = find_grub_configs(target_system)? else {
+    let Some(loader_script) = extract_target_install_bootloader(target_system) else {
+        return Ok(());
+    };
+    let Some(expected_root) = guarded_xfs_root(target_system, &loader_script) else {
+        return Ok(());
+    };
+    let Some(config_paths) = find_grub_configs_from(&loader_script)? else {
         return Ok(());
     };
     if config_paths.len() != 1 {
@@ -104,31 +111,85 @@ where
     {
         return Ok(());
     }
-    verify_disk(target_dev, boot_root)
+    verify_disk(target_dev, &expected_root, boot_root)
 }
 
 fn state_matches_config(state: &GrubState, config: &GrubConfig) -> bool {
-    let config_devices: BTreeSet<String> = config.devices.iter().cloned().collect();
     let config_args: BTreeSet<String> = config.extra_grub_install_args.iter().cloned().collect();
     state.efi == config.efi_target()
-        && state.devices == config_devices
+        && state.devices == config.devices.join(",")
         && state.efi_mount_point == config.efi_sys_mount_point
         && state.grub == config.grub
         && state.grub_efi == config.grub_efi
         && state.extra_grub_install_args == config_args
 }
 
+/// Return the expected `/dev/disk/by-uuid/...` root device when `target_system`
+/// matches `modules/grub-fixes.nix`'s guard scope: a Genkan installation (or a
+/// generation already wrapped with `install-grub-xfs`) booting directly from a
+/// UUID-pinned XFS root without a separate `/boot` filesystem.
+fn guarded_xfs_root(target_system: &Path, loader_script: &Path) -> Option<String> {
+    let is_genkan_or_guarded = target_system.join("etc/installer-applications.json").exists()
+        || loader_script
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.ends_with("-install-grub-xfs"));
+    if !is_genkan_or_guarded {
+        return None;
+    }
+    let fstab = std::fs::read_to_string(target_system.join("etc/fstab")).ok()?;
+    xfs_uuid_root_from_fstab(&fstab)
+}
+
+fn xfs_uuid_root_from_fstab(fstab: &str) -> Option<String> {
+    let mut root_device = None;
+    for line in fstab.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut fields = trimmed.split_whitespace();
+        let (Some(device), Some(mount_point), Some(fs_type)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let normalized_mount = if mount_point == "/" { "/" } else { mount_point.trim_end_matches('/') };
+        if normalized_mount == "/boot" {
+            return None;
+        }
+        if normalized_mount == "/" {
+            if fs_type == "xfs"
+                && device.strip_prefix("/dev/disk/by-uuid/").is_some_and(|uuid| !uuid.is_empty())
+            {
+                root_device = Some(device.to_owned());
+            } else {
+                return None;
+            }
+        }
+    }
+    root_device
+}
+
+fn extract_target_install_bootloader(target_system: &Path) -> Option<PathBuf> {
+    let switch_path = target_system.join("bin/switch-to-configuration");
+    let switch_text = std::fs::read_to_string(&switch_path).ok()?;
+    extract_install_bootloader(&switch_text)
+}
+
 /// Follow `target_system/bin/switch-to-configuration` → `INSTALL_BOOTLOADER`
 /// (through any wrapper such as `install-grub-xfs`) → `install-grub.pl` calls.
 /// Returns `Ok(None)` when the target does not invoke `install-grub.pl`.
+#[cfg(test)]
 fn find_grub_configs(target_system: &Path) -> Result<Option<Vec<PathBuf>>> {
-    let switch_path = target_system.join("bin/switch-to-configuration");
-    let Ok(switch_text) = std::fs::read_to_string(&switch_path) else {
+    let Some(loader_script) = extract_target_install_bootloader(target_system) else {
         return Ok(None);
     };
-    let Some(mut script_path) = extract_install_bootloader(&switch_text) else {
-        return Ok(None);
-    };
+    find_grub_configs_from(&loader_script)
+}
+
+fn find_grub_configs_from(loader_script: &Path) -> Result<Option<Vec<PathBuf>>> {
+    let mut script_path = loader_script.to_path_buf();
     for _ in 0..4 {
         let Ok(script) = std::fs::read_to_string(&script_path) else {
             return Ok(None);
@@ -137,21 +198,28 @@ fn find_grub_configs(target_system: &Path) -> Result<Option<Vec<PathBuf>>> {
         if !configs.is_empty() {
             return Ok(Some(configs));
         }
-        if script.contains("install-grub.pl") {
+        if let Some(next) = extract_exec_wrapper_target(&script)
+            && next != script_path
+        {
+            script_path = next;
+            continue;
+        }
+        if mentions_install_grub_pl(&script) {
             return Err(Failure(format!(
                 "Refusing to install BIOS GRUB: could not identify GRUB configuration in {}",
                 script_path.display()
             )));
         }
-        let Some(next) = extract_exec_wrapper_target(&script) else {
-            return Ok(None);
-        };
-        if next == script_path {
-            return Ok(None);
-        }
-        script_path = next;
+        return Ok(None);
     }
     Ok(None)
+}
+
+fn mentions_install_grub_pl(script: &str) -> bool {
+    script.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.starts_with('#') && trimmed.contains("install-grub.pl")
+    })
 }
 
 fn extract_install_bootloader(switch_script: &str) -> Option<PathBuf> {
@@ -188,7 +256,11 @@ fn extract_exec_wrapper_target(script: &str) -> Option<PathBuf> {
 fn extract_grub_config_paths(script: &str) -> Vec<PathBuf> {
     let mut configs = Vec::new();
     for line in script.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
         for pair in tokens.windows(2) {
             let cmd = unquote_shell_value(pair[0]);
             if cmd.starts_with('/') && cmd.ends_with("-install-grub.pl") {
@@ -218,11 +290,7 @@ fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
         return Err("incomplete /boot/grub/state".into());
     }
     let efi = lines[2].to_owned();
-    let devices: BTreeSet<String> = lines[3]
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let devices = lines[3].to_owned();
     let efi_mount_point = lines[4].to_owned();
     let json_line = lines.get(5).copied().unwrap_or("").trim();
     let json_value: serde_json::Value = if json_line.is_empty() {
@@ -444,29 +512,51 @@ fn unescape_xml(value: &str) -> String {
     out
 }
 
-fn verify_disk_for_boot(target_dev: &str, boot_root: &Path) -> Result<()> {
+fn verify_disk_for_boot(target_dev: &str, expected_root: &str, boot_root: &Path) -> Result<()> {
     let probe_path = if boot_root.is_dir() { boot_root } else { Path::new("/") };
-    let part = run_trimmed("findmnt", &["-nro", "SOURCE", "--nofsroot", "--target", &probe_path.to_string_lossy()])
-        .ok_or_else(|| {
-            Failure("Refusing to install BIOS GRUB: cannot identify the filesystem containing /boot".into())
-        })?;
-    let part_meta = std::fs::metadata(&part).map_err(|_| {
-        Failure(format!("Refusing to install BIOS GRUB: /boot source {part} is not a block device"))
+    verify_disk_for_boot_with(
+        target_dev,
+        expected_root,
+        || run_trimmed("findmnt", &["-nro", "SOURCE", "--nofsroot", "--target", &probe_path.to_string_lossy()]),
+        |part| run_trimmed("lsblk", &["-dnro", "TYPE", part]),
+        |part| run_trimmed("lsblk", &["-dnro", "PKNAME", part]),
+        |a, b| same_block_device(Path::new(a), Path::new(b)),
+    )
+}
+
+fn verify_disk_for_boot_with<FMount, FType, FParent, FSame>(
+    target_dev: &str,
+    expected_root: &str,
+    find_mount_source: FMount,
+    block_type: FType,
+    parent_disk: FParent,
+    same_device: FSame,
+) -> Result<()>
+where
+    FMount: FnOnce() -> Option<String>,
+    FType: FnOnce(&str) -> Option<String>,
+    FParent: FnOnce(&str) -> Option<String>,
+    FSame: Fn(&str, &str) -> bool,
+{
+    let part = find_mount_source().ok_or_else(|| {
+        Failure("Refusing to install BIOS GRUB: cannot identify the filesystem containing /boot".into())
     })?;
-    if !part_meta.file_type().is_block_device() {
-        return Err(Failure(format!("Refusing to install BIOS GRUB: /boot source {part} is not a block device")));
+    if !same_device(&part, expected_root) {
+        return Err(Failure(format!(
+            "Refusing to install BIOS GRUB: /boot is on {part}, expected {expected_root}"
+        )));
     }
-    let kind = run_trimmed("lsblk", &["-dnro", "TYPE", &part]).unwrap_or_default();
+    let kind = block_type(&part).unwrap_or_default();
     if kind != "part" {
         return Err(Failure(format!("Refusing to install BIOS GRUB: {part} is not a partition")));
     }
-    let parent = run_trimmed("lsblk", &["-dnro", "PKNAME", &part])
+    let parent = parent_disk(&part)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| Failure(format!("Refusing to install BIOS GRUB: cannot identify the parent disk of {part}")))?;
-    let parent_path = Path::new("/dev").join(&parent);
-    if !same_block_device(Path::new(target_dev), &parent_path) {
+    let parent_path = format!("/dev/{parent}");
+    if !same_device(target_dev, &parent_path) {
         return Err(Failure(format!(
-            "Refusing to install BIOS GRUB: {target_dev} is not the disk containing /boot; set boot.loader.grub.device to the /dev/disk/by-id path of /dev/{parent}"
+            "Refusing to install BIOS GRUB: {target_dev} is not the disk containing {expected_root}; set boot.loader.grub.device (or devices) to the /dev/disk/by-id path of /dev/{parent}"
         )));
     }
     Ok(())
@@ -523,6 +613,13 @@ mod tests {
     fn write_generation(root: &Path, name: &str, xml: &str, wrapped: bool) -> PathBuf {
         let generation = root.join(name);
         std::fs::create_dir_all(generation.join("bin")).unwrap();
+        std::fs::create_dir_all(generation.join("etc")).unwrap();
+        std::fs::write(
+            generation.join("etc/fstab"),
+            "/dev/disk/by-uuid/11111111-2222-4333-8444-555555555555 / xfs defaults 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(generation.join("etc/installer-applications.json"), "{}").unwrap();
         let xml_path = root.join(format!("{name}-grub-config.xml"));
         std::fs::write(&xml_path, xml).unwrap();
         let install_sh = root.join(format!("{name}-install-grub.sh"));
@@ -571,6 +668,7 @@ mod tests {
         let stock = "/nix/store/stock-grub-2.14";
         let patched = "/nix/store/patched-grub-2.14";
         let zfs = "/nix/store/zfs-grub-2.14";
+        let expected_uuid = "/dev/disk/by-uuid/11111111-2222-4333-8444-555555555555";
         let gen1 = write_generation(&dir, "gen1", &sample_xml(stock, &["/dev/vdb"], &[], ""), false);
         let gen2 = write_generation(&dir, "gen2", &sample_xml(patched, &["/dev/vdb"], &[], ""), true);
         let gen3 = write_generation(&dir, "gen3", &sample_xml(zfs, &["/dev/vdb"], &[], ""), true);
@@ -586,12 +684,18 @@ mod tests {
         // Patched GRUB is currently installed on disk.
         std::fs::write(boot.join("grub/state"), sample_state(patched, "/dev/vdb", "[]")).unwrap();
 
-        let stale_disk = |dev: &str, _: &Path| Err(Failure(format!("stale disk {dev}")));
-        let ok_disk = |_: &str, _: &Path| Ok(());
+        let stale_disk = |dev: &str, expected: &str, _: &Path| {
+            assert_eq!(expected, expected_uuid);
+            Err(Failure(format!("stale disk {dev}")))
+        };
+        let ok_disk = |_: &str, expected: &str, _: &Path| {
+            assert_eq!(expected, expected_uuid);
+            Ok(())
+        };
 
         // Same GRUB (menu-only): allowed without touching the disk check.
         let called = Cell::new(false);
-        preflight_system_with(&gen2, &boot, false, |_, _| {
+        preflight_system_with(&gen2, &boot, false, |_, _, _| {
             called.set(true);
             Err(Failure("should not check".into()))
         })
@@ -630,5 +734,158 @@ mod tests {
         preflight_system_with(&sd, &boot, false, stale_disk).unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_genkan_complex_storage_and_non_xfs_layouts_bypass_preflight() {
+        let dir = std::env::temp_dir().join(format!("yukimi-grub-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boot = dir.join("boot");
+        std::fs::create_dir_all(boot.join("grub")).unwrap();
+
+        let stock = "/nix/store/stock-grub-2.14";
+        let patched = "/nix/store/patched-grub-2.14";
+        std::fs::write(boot.join("grub/state"), sample_state(patched, "/dev/vdb", "[]")).unwrap();
+
+        let stale_disk = |dev: &str, _: &str, _: &Path| Err(Failure(format!("stale disk {dev}")));
+
+        let with_etc = |name: &str, xml: &str, fstab: &str, genkan: bool| {
+            let generation = write_generation(&dir, name, xml, false);
+            std::fs::write(generation.join("etc/fstab"), fstab).unwrap();
+            if !genkan {
+                std::fs::remove_file(generation.join("etc/installer-applications.json")).unwrap();
+            }
+            generation
+        };
+
+        let xml_bios = sample_xml(stock, &["/dev/vdb"], &[], "");
+        let xml_hybrid = sample_xml(stock, &["/dev/vdb"], &[], "/nix/store/efi-grub");
+
+        let cases = [
+            ("lvm", with_etc("lvm", &xml_bios, "/dev/mapper/vg-root / ext4 defaults 0 1\n", false)),
+            ("zfs", with_etc("zfs", &xml_bios, "rpool/root / zfs defaults 0 0\n", false)),
+            (
+                "non-genkan-xfs",
+                with_etc("non-genkan-xfs", &xml_bios, "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n", false),
+            ),
+            (
+                "genkan-ext4",
+                with_etc("genkan-ext4", &xml_bios, "/dev/disk/by-uuid/1111 / ext4 defaults 0 1\n", true),
+            ),
+            (
+                "genkan-separate-boot",
+                with_etc(
+                    "genkan-separate-boot",
+                    &xml_bios,
+                    "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n/dev/disk/by-uuid/2222 /boot ext4 defaults 0 2\n",
+                    true,
+                ),
+            ),
+            (
+                "hybrid-efi",
+                with_etc("hybrid-efi", &xml_hybrid, "/dev/disk/by-uuid/1111 / xfs defaults 0 0\n", true),
+            ),
+        ];
+
+        for (label, generation) in cases {
+            preflight_system_with(&generation, &boot, false, stale_disk)
+                .unwrap_or_else(|e| panic!("{label} should bypass BIOS XFS preflight, got: {}", e.0));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrapper_comment_mentioning_install_grub_pl_still_follows_exec() {
+        let dir = std::env::temp_dir().join(format!("yukimi-grub-wrapper-comment-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let generation = dir.join("wrapped-comment");
+        std::fs::create_dir_all(generation.join("bin")).unwrap();
+
+        let xml_path = dir.join("grub-config.xml");
+        std::fs::write(&xml_path, sample_xml("/nix/store/patched-grub-2.14", &["/dev/vdb"], &[], "")).unwrap();
+        let install_sh = dir.join("install-grub.sh");
+        std::fs::write(
+            &install_sh,
+            format!("#!/bin/sh\n/nix/store/aaaa-perl/bin/perl /nix/store/bbbb-install-grub.pl {} $@\n", xml_path.display()),
+        )
+        .unwrap();
+        let wrapper = dir.join("install-grub-xfs");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/bash\n# Matches install-grub.pl readGrubState before delegating.\nexec {} \"$@\"\n",
+                install_sh.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            generation.join("bin/switch-to-configuration"),
+            format!("#!/bin/bash -e\nexport INSTALL_BOOTLOADER='{}'\n", wrapper.display()),
+        )
+        .unwrap();
+
+        let found = find_grub_configs(&generation).unwrap().expect("expected grub config path");
+        assert_eq!(found, vec![xml_path]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_state_devices_with_empty_segment_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("yukimi-grub-malformed-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let boot = dir.join("boot");
+        std::fs::create_dir_all(boot.join("grub")).unwrap();
+
+        let patched = "/nix/store/patched-grub-2.14";
+        let generation = write_generation(&dir, "gen", &sample_xml(patched, &["/dev/vdb"], &[], ""), true);
+        std::fs::write(boot.join("grub/state"), sample_state(patched, ",/dev/vdb", "[]")).unwrap();
+
+        let stale_disk = |dev: &str, _: &str, _: &Path| Err(Failure(format!("stale disk {dev}")));
+        assert!(preflight_system_with(&generation, &boot, false, stale_disk).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_disk_checks_expected_root_uuid_and_parent_disk() {
+        let expected = "/dev/disk/by-uuid/11111111-2222-4333-8444-555555555555";
+
+        // Wrong partition mounted at /boot, even on target_dev /dev/vdb, is refused.
+        let err = verify_disk_for_boot_with(
+            "/dev/vdb",
+            expected,
+            || Some("/dev/vdb2".into()),
+            |_| Some("part".into()),
+            |_| Some("vdb".into()),
+            |a, b| a == b,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("/boot is on /dev/vdb2, expected"), "{}", err.0);
+
+        // Matching UUID partition whose parent disk shifted to /dev/vda is refused with hint.
+        let err = verify_disk_for_boot_with(
+            "/dev/vdb",
+            expected,
+            || Some("/dev/vda2".into()),
+            |_| Some("part".into()),
+            |_| Some("vda".into()),
+            |a, b| (a == "/dev/vda2" && b == expected) || a == b,
+        )
+        .unwrap_err();
+        assert!(err.0.contains("boot.loader.grub.device (or devices)"), "{}", err.0);
+        assert!(err.0.contains("/dev/vda"), "{}", err.0);
+
+        // Matching UUID partition on the configured target disk succeeds.
+        verify_disk_for_boot_with(
+            "/dev/vdb",
+            expected,
+            || Some("/dev/vdb2".into()),
+            |_| Some("part".into()),
+            |_| Some("vdb".into()),
+            |a, b| (a == "/dev/vdb2" && b == expected) || a == b,
+        )
+        .unwrap();
     }
 }

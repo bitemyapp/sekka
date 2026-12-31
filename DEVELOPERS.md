@@ -1906,14 +1906,15 @@ boot files live on their XFS root. The reader checks each inode fork and
 external B-tree block against its own buffer. This fixes #520, where GRUB
 rejects a valid initrd with `invalid number of XFS root keys`.
 NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
-XFS root and a single raw BIOS target (via `boot.loader.grub.device` or
-`boot.loader.grub.devices`), activation verifies that the target still contains
-that root before writing GRUB, and refuses a reassigned device name. Set
-`boot.loader.grub.device` (or `devices`) to the disk's `/dev/disk/by-id` path
-before retrying such an update. An update that only rewrites the boot menu
-names no disk, so it is not checked: the guard compares `/boot/grub/state`
-with what NixOS's `install-grub.pl` would record (using
-`config.system.build.grub`). `yukimi-helper` runs the same BIOS target check
+XFS root and a single raw BIOS target (via `boot.loader.grub.device`,
+`boot.loader.grub.devices`, or `boot.loader.grub.mirroredBoots`), activation
+verifies that the target still contains that root before writing GRUB, and
+refuses a reassigned device name. Set `boot.loader.grub.device` (or `devices`)
+to the disk's `/dev/disk/by-id` path before retrying such an update. An update
+that only rewrites the boot menu names no disk, so it is not checked: the guard
+compares `/boot/grub/state` with what NixOS's `install-grub.pl` would record
+(using `config.system.build.grub`). `yukimi-helper` runs the same BIOS target
+check (scoped to Genkan's UUID-pinned XFS root without a separate `/boot`)
 before switching profiles on `rollback`, `change`, `clean`, and `delete`,
 protecting against rolling back to a pre-fix generation whose own installer is
 unguarded; invoking an older generation's `switch-to-configuration` directly

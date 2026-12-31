@@ -37,7 +37,13 @@ let
       "${config.system.build.grub}"
     else
       "";
-  deviceOption = if grub.device != "" then "boot.loader.grub.device" else "boot.loader.grub.devices";
+  deviceOption =
+    if grub.device != "" then
+      "boot.loader.grub.device"
+    else if grub.devices != [ ] then
+      "boot.loader.grub.devices"
+    else
+      "boot.loader.grub.mirroredBoots";
   util = "${lib.getBin pkgs.util-linux}/bin";
   jq = "${lib.getBin pkgs.jq}/bin/jq";
 in
