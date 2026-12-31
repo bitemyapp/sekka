@@ -1,7 +1,9 @@
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import check_repo_guards as guards
@@ -114,6 +116,40 @@ class RepoGuardsTests(unittest.TestCase):
             worktree.mkdir(parents=True)
             (worktree / "tests.nix").write_text("target/release/deps\n", encoding="utf-8")
             self.assertEqual(guards.check_repo(root), [])
+
+    def test_skipped_directories_are_not_traversed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(str(Path(tmp) / ".work" / "branch"))
+            for name in sorted(guards.SKIPPED_PARTS):
+                nested = root / name / "deep" / "sub"
+                nested.mkdir(parents=True)
+                (nested / "stale.nix").write_text("target/release/deps\n", encoding="utf-8")
+            nested_target = root / "desktop" / "aizome" / "target" / "release"
+            nested_target.mkdir(parents=True)
+            (nested_target / "stale.nix").write_text("target/release/deps\n", encoding="utf-8")
+
+            scanned: list[Path] = []
+            real_scandir = os.scandir
+
+            def tracking_scandir(path="."):
+                scanned.append(Path(os.fspath(path)))
+                return real_scandir(path)
+
+            with mock.patch("os.scandir", side_effect=tracking_scandir):
+                self.assertEqual(guards.check_repo(root), [])
+
+            entered_skipped = [
+                p.relative_to(root).as_posix()
+                for p in scanned
+                if p.is_relative_to(root) and guards.SKIPPED_PARTS.intersection(p.relative_to(root).parts)
+            ]
+            self.assertEqual(entered_skipped, [])
+
+            # A checkout living under a skipped ancestor (like `.work/branch`)
+            # is still checked normally.
+            (root / "nix" / "bad.nix").write_text("''\n  ls target/release/deps\n''\n", encoding="utf-8")
+            errors = guards.check_repo(root)
+            self.assertTrue(any("nix/bad.nix:2" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

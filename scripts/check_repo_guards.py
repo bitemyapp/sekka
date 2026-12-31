@@ -18,6 +18,7 @@ Catches recurring review defects mechanically before a human or agent review:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import re
 import shlex
@@ -124,16 +125,27 @@ def check_cargo_target_layout(path: Path, rel: str, text: str) -> list[str]:
     return errors
 
 
+def iter_nix_files(root: Path) -> list[Path]:
+    nix_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIPPED_PARTS)
+        for filename in sorted(filenames):
+            if not filename.endswith(".nix"):
+                continue
+            path = Path(dirpath) / filename
+            if path.is_file():
+                nix_files.append(path)
+    return sorted(nix_files)
+
+
 def check_repo(root: Path) -> list[str]:
     errors: list[str] = []
     errors.extend(check_carried_override_docs(root))
 
-    for path in sorted(root.rglob("*.nix")):
-        rel_path = path.relative_to(root)
-        if SKIPPED_PARTS.intersection(rel_path.parts) or not path.is_file():
-            continue
+    for path in iter_nix_files(root):
+        rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        errors.extend(check_cargo_target_layout(path, rel_path.as_posix(), text))
+        errors.extend(check_cargo_target_layout(path, rel, text))
 
     nix_dir = root / "nix"
     if nix_dir.is_dir():
