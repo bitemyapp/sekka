@@ -185,16 +185,11 @@ impl Headless {
         Ok(())
     }
 
-    /// Imports a surface tree when the renderer copies wl_shm pixels (GLES),
-    /// and says whether `fresh` were copied.
-    pub fn import_shm_copies(
-        &mut self,
-        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-        fresh: &[smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer],
-    ) -> bool {
-        match &mut self.renderer {
-            HeadlessRenderer::Gles(r) => super::import_fresh(r.as_mut(), surface, fresh),
-            HeadlessRenderer::Pixman(_) => false,
+    /// Uploads a surface tree's `wl_shm` pixels into GLES textures ahead of
+    /// redraw.
+    pub fn import_shm(&mut self, surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) {
+        if let HeadlessRenderer::Gles(r) = &mut self.renderer {
+            super::import_surface_tree_now(r.as_mut(), surface);
         }
     }
 

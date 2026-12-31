@@ -30,12 +30,14 @@ To force one:
 
 ## What each mode does
 
-Under GLES, client buffers are uploaded to textures when they are committed
-and released straight away (so Sidestep draws the next frame into the same
-buffer), damage tracking repaints only what changed, and window moves are
-pure composition. Under pixman, the compositor composites client memory
-directly, damage-tracked the same way; a buffer is released when the next one
-replaces it.
+Under GLES, client `wl_shm` buffers are uploaded to textures when they are
+committed (so redraws don't pay the copy cost), damage tracking repaints
+only what changed, and window moves are pure composition. Under pixman,
+the compositor composites client memory directly, damage-tracked the same
+way. On both renderers, Smithay releases each buffer once when the next
+commit replaces it, detaches it, or destroys the surface (so clients
+double-buffer while animating rather than receiving a second release from
+an early copy).
 
 Both scan out through KMS on real displays (udev backend, with libseat), and
 both render offscreen for the headless backend that tests and screenshots

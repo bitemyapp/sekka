@@ -190,23 +190,17 @@ Notes for client authors:
   surfaces and lock surfaces). `tests/scales.rs` checks an open window
   follows its output from 1× to 2×, 1.5× and back.
 - wl_shm takes every format the renderer reads (ABGR8888 and XBGR8888
-  besides ARGB and XRGB). Under GLES a window's shm buffer is released
-  as soon as its commit has been uploaded into a texture, so
-  a client can draw into one buffer again at once (smithay adds a second
-  release when the next commit replaces it); under pixman, which draws
-  from the client's memory, it is kept until then. A sync subsurface's
-  buffer goes back once, with the parent commit that applies it: GTK
-  takes a release as the buffer to draw into next and frees it on another,
-  so a second release there crashed GTK apps (Firefox's panels and
-  tooltips are such subsurfaces). A buffer its commit didn't copy (with
-  several GPUs, or a subsurface's under a toplevel that has no buffer
-  yet) is kept as under pixman: a client may draw into a released buffer
-  at once, so on every backend the copy comes first.
-- Cursor images get only Smithay's release, when replaced or when the
-  surface goes away. This includes images committed before `set_cursor`
-  gives the surface its role. GTK 3 drops a Cairo reference on each
-  release, so a second one freed an image Remmina still held when the
-  remote pointer changed during an RDP connection (#599).
+  besides ARGB and XRGB). Under single-GPU GLES a committed shm buffer is
+  uploaded into a texture on commit so redraws don't pay the copy cost;
+  under pixman (and multi-GPU udev) pixels are read when drawn. Across
+  every renderer and every surface role — windows, sync subsurfaces,
+  popups, layer surfaces, cursors, drag icons, and commits before a role
+  is assigned — Smithay alone owns `wl_buffer.release` and sends it once
+  when the buffer is replaced, detached (`attach(None)`), or its surface
+  is destroyed. Sending an extra early release on top of Smithay emitted
+  two releases per commit, which crashed GTK 3 apps that drop a Cairo
+  reference on each release (Firefox tooltips/panels in #355, Remmina
+  custom RDP cursors in #599) and raced with double-buffered clients.
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
@@ -641,10 +635,11 @@ nix develop .#aizome --command cargo test -p aizome-comp
 - `tests/input_method.rs`: an input method counting its serial as IBus
   does types into a text input that checks serials as foot does, across a
   display turned off and on.
-- `tests/protocols.rs`: wl_shm formats, shm buffers released once after
-  upload (GLES) or kept (pixman), a sync subsurface's too, one nothing
-  has read yet kept, one release per cursor image through replacement
-  and destruction, drag and drop with an icon and actions.
+- `tests/protocols.rs`: wl_shm formats, one release per shm buffer
+  through replacement and unmap/destruction across windows, sync
+  subsurfaces (including unread ones under a bufferless toplevel),
+  cursors, and drag icons under GLES and pixman, and drag and drop with
+  an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron
   open theirs (an xdg-toplevel-icon set and destroyed before its buffer,
   either decoration mode, activation with their own token), and the icon

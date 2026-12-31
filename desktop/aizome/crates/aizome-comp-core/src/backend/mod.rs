@@ -20,7 +20,6 @@ use smithay::desktop::utils::{
 use smithay::input::pointer::CursorImageStatus;
 use smithay::output::Output;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
-use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Buffer as BufferCoords, Rectangle, Size, Transform};
 
@@ -103,30 +102,23 @@ impl Backend {
         }
     }
 
-    /// Under GLES a wl_shm buffer's pixels are copied into a texture when
-    /// it's imported, so the buffer can go back to the client then, not at
-    /// its next commit: import the tree now and release the buffers it just
-    /// attached (`fresh`). Pixman draws from the client's memory, and
-    /// several GPUs may each read it, so there they are kept.
+    /// Under GLES (on a single GPU), uploads a commit's `wl_shm` pixels
+    /// into textures ahead of the next frame so redraws don't pay the copy
+    /// cost. Pixman draws directly from client memory, and multi-GPU udev
+    /// leaves `wl_shm` for the draw renderer.
     ///
-    /// Smithay also sends `release` when the buffer is replaced or the
-    /// surface destroyed. [`fresh_shm_buffers`] keeps cursors out of this
-    /// path so their clients receive only Smithay's release.
-    ///
-    /// A buffer that wasn't copied ([`import_fresh`]) is kept, as under
-    /// pixman, for smithay's release alone: a client may draw into a
-    /// released buffer at once, and that would show in place of the frame
-    /// it committed.
-    pub fn release_shm_after_import(&mut self, surface: &WlSurface, fresh: &[WlBuffer]) {
-        let imported = match self {
-            Backend::Headless(h) => h.import_shm_copies(surface, fresh),
-            Backend::Winit(w) => w.import_shm_copies(surface, fresh),
-            Backend::Udev(u) => u.import_shm_copies(surface, fresh),
-        };
-        if imported {
-            for b in fresh {
-                b.release();
-            }
+    /// Never calls `wl_buffer.release()` here: Smithay's
+    /// `RendererSurfaceState` owns the attached buffer and sends `release`
+    /// once when the buffer is replaced, detached (`attach(None)`), or the
+    /// surface is destroyed. Sending an extra release here violates the
+    /// Wayland protocol by emitting two releases for one commit, breaking
+    /// refcounted clients (GTK 3 custom cursors in #599, subsurfaces in
+    /// #355) and racing with double-buffered clients.
+    pub fn import_shm(&mut self, surface: &WlSurface) {
+        match self {
+            Backend::Headless(h) => h.import_shm(surface),
+            Backend::Winit(w) => w.import_shm(surface),
+            Backend::Udev(u) => u.import_shm(surface),
         }
     }
 
@@ -490,81 +482,47 @@ where
     Ok(Capture { width: size.w as u32, height: size.h as u32, rgba })
 }
 
-/// The new wl_shm buffers eligible for early release in this surface tree
-/// (call before `on_commit_buffer_handler`, which takes them).
-pub fn fresh_shm_buffers(surface: &WlSurface) -> Vec<WlBuffer> {
+/// Whether a commit of this surface tree is about to make a new `wl_shm`
+/// buffer current (call before `on_commit_buffer_handler`, which takes it).
+pub fn has_fresh_shm_buffer(surface: &WlSurface) -> bool {
+    use std::cell::Cell;
+
     use smithay::backend::renderer::{BufferType, buffer_type};
     use smithay::wayland::compositor::{
         BufferAssignment, SurfaceAttributes, TraversalAction, with_surface_tree_upward,
     };
-    use smithay::wayland::seat::CURSOR_IMAGE_ROLE;
-    let mut out = Vec::new();
+    let found = Cell::new(false);
     with_surface_tree_upward(
         surface,
         (),
-        |_, _, _| TraversalAction::DoChildren(()),
         |_, states, _| {
-            // GTK 3 drops a Cairo reference on each custom cursor release.
-            // A second one frees the image while GTK still owns it (#599).
-            // A client can commit the image before set_cursor assigns the role.
-            if matches!(states.role, None | Some(CURSOR_IMAGE_ROLE)) {
-                return;
+            if found.get() {
+                return TraversalAction::Break;
             }
             if let Some(BufferAssignment::NewBuffer(b)) =
                 states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref()
                 && matches!(buffer_type(b), Some(BufferType::Shm))
             {
-                out.push(b.clone());
+                found.set(true);
+                return TraversalAction::Break;
             }
+            TraversalAction::DoChildren(())
         },
-        |_, _, _| true,
+        |_, _, _| {},
+        |_, _, _| !found.get(),
     );
-    out
+    found.get()
 }
 
-/// Imports a surface tree with the renderer that draws it, and says whether
-/// the buffers its commit attached (`fresh`) are in that renderer's
-/// textures now: under GLES, whether their wl_shm pixels were copied.
-///
-/// The import's `Ok` doesn't say so. smithay leaves out what is under a
-/// surface it has no texture for (one with no buffer yet), and its
-/// multi-GPU early import leaves wl_shm for the draw, so the answer is read
-/// from the surfaces.
-pub fn import_fresh<R>(renderer: &mut R, surface: &WlSurface, fresh: &[WlBuffer]) -> bool
+/// Uploads a surface tree's textures into `renderer` ahead of redraw.
+pub fn import_surface_tree_now<R>(renderer: &mut R, surface: &WlSurface)
 where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
 {
     if let Err(e) = smithay::backend::renderer::utils::import_surface_tree(renderer, surface) {
         tracing::debug!("importing a commit: {e:?}");
-        return false;
     }
-    textured(surface, &renderer.context_id(), fresh)
-}
-
-/// Whether every surface of a tree that holds one of `buffers` has a
-/// texture of it for a renderer's context.
-fn textured<T>(surface: &WlSurface, context: &smithay::backend::renderer::ContextId<T>, buffers: &[WlBuffer]) -> bool
-where
-    T: smithay::backend::renderer::Texture + 'static,
-{
-    use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
-    use smithay::wayland::compositor::{TraversalAction, with_surface_tree_upward};
-    let mut all = true;
-    with_surface_tree_upward(
-        surface,
-        (),
-        |_, _, _| TraversalAction::DoChildren(()),
-        |_, states, _| {
-            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
-            let data = data.lock().unwrap();
-            if data.buffer().is_some_and(|held| buffers.iter().any(|b| held == b)) {
-                all &= data.texture(context.clone()).is_some();
-            }
-        },
-        |_, _, _| true,
-    );
-    all
 }
 
 /// What an output shows and the colour behind it: its scene, or for a

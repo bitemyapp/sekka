@@ -114,19 +114,17 @@ impl CompositorHandler for State {
     fn commit(&mut self, surface: &WlSurface) {
         // A sync subsurface's state is applied with its parent's commit,
         // which calls this for the child first and then for the parent.
-        // smithay takes the child's buffer only in the parent's call (its
-        // handler skips sync subsurfaces), and the parent's tree holds it
-        // then, so releasing it here too would release one commit twice:
-        // GTK frees a buffer it is about to draw into on the second.
-        let fresh_shm =
-            if is_sync_subsurface(surface) { Vec::new() } else { crate::backend::fresh_shm_buffers(surface) };
+        // Smithay takes the child's buffer only in the parent's call, so
+        // pre-upload wl_shm textures then, and leave wl_buffer.release to
+        // Smithay alone across every surface role.
+        let has_fresh_shm = !is_sync_subsurface(surface) && crate::backend::has_fresh_shm_buffer(surface);
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
-        if !fresh_shm.is_empty() {
-            self.backend.release_shm_after_import(surface, &fresh_shm);
+        if has_fresh_shm {
+            self.backend.import_shm(surface);
         }
 
         let mut root = surface.clone();
