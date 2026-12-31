@@ -56,7 +56,12 @@ use crate::view::WinView;
 
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
-        self.az.released_shm.remove(&buffer.id());
+        if let Some(held) = self.az.released_shm.remove(&buffer.id()) {
+            // Defer drop until `dispatch_clients` finishes sending `delete_id`
+            // and removes the object ID (`wayland-backend`'s Rust server calls
+            // `destroyed` first), so `InnerBuffer::drop` won't emit a release.
+            self.az.retired_shm.push(held);
+        }
     }
 }
 
@@ -144,8 +149,11 @@ impl CompositorHandler for State {
         // which calls this for the child first and then for the parent.
         // Smithay takes the child's buffer only in the parent's call, so
         // upload wl_shm pixels and release their buffers then.
-        let fresh_shm =
-            if is_sync_subsurface(surface) { Vec::new() } else { crate::backend::fresh_shm_surfaces(surface) };
+        let fresh_shm = if self.backend.software() || is_sync_subsurface(surface) {
+            Vec::new()
+        } else {
+            crate::backend::fresh_shm_surfaces(surface)
+        };
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);

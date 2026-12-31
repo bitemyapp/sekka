@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 
 use wl_data_device_manager::DndAction;
 
@@ -53,6 +54,11 @@ struct Probe {
     // Bound outputs with their geometry x-origin, so tests identify outputs unambiguously.
     output_x: Vec<(wl_output::WlOutput, i32)>,
     layer_configures: Vec<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    // For wlr-screencopy cursor pixel checks.
+    copy_shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    copy_buffer_done: bool,
+    copy_ready: bool,
+    copy_failed: bool,
 }
 
 struct Client {
@@ -162,24 +168,72 @@ impl Client {
         pool.destroy();
         b
     }
+
+    /// Captures a small output region with the cursor composited and returns
+    /// the RGB pixel at `(x, y)`.
+    fn capture_pixel_with_cursor(&mut self, x: i32, y: i32) -> [u8; 3] {
+        let output: wl_output::WlOutput = self.globals.bind(&self.qh, 1..=4, ()).unwrap();
+        let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
+            self.globals.bind(&self.qh, 3..=3, ()).expect("wlr-screencopy 3");
+        self.state.copy_shm = None;
+        self.state.copy_buffer_done = false;
+        self.state.copy_ready = false;
+        self.state.copy_failed = false;
+
+        let (rx, ry, rw, rh) = ((x - 2).max(0), (y - 2).max(0), 4, 4);
+        let frame = manager.capture_output_region(1, &output, rx, ry, rw, rh, &self.qh, ());
+        self.wait("screencopy buffer_done", |s| s.copy_buffer_done || s.copy_failed);
+        assert!(!self.state.copy_failed, "screencopy with cursor failed before copy");
+        let (format, w, h, stride) = self.state.copy_shm.expect("a wl_shm offer");
+        assert_eq!(format, wl_shm::Format::Xrgb8888);
+
+        let len = (stride * h) as usize;
+        // Safety: memfd_create with a static name.
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-cursor-copy".as_ptr(), 0)) };
+        let mut file = std::fs::File::from(fd);
+        file.write_all(&vec![0u8; len]).unwrap();
+        let pool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
+        let buf = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &self.qh, Arc::default());
+        frame.copy(&buf);
+        self.wait("screencopy ready", |s| s.copy_ready || s.copy_failed);
+        assert!(!self.state.copy_failed, "screencopy with cursor failed");
+        frame.destroy();
+        pool.destroy();
+        buf.destroy();
+        self.roundtrip();
+
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes).unwrap();
+        let (px, py) = ((x - rx) as usize, (y - ry) as usize);
+        let i = py * stride as usize + px * 4;
+        [bytes[i + 2], bytes[i + 1], bytes[i]]
+    }
 }
 
 fn synth(c: &Compositor, events: Vec<Synthetic>) {
     c.ok(Request::Synthesize { events });
 }
 
-/// The releases a commit's buffer has had while it is still current: GLES
-/// has copied its pixels and gives it back at once, and pixman draws from it.
-fn releases_while_current(c: &Compositor) -> usize {
-    match c.request(Request::Stats { reset: false }) {
-        Response::Stats { stats } => usize::from(stats.renderer == "gles"),
-        r => panic!("{r:?}"),
+/// Starts a headless compositor with `renderer_name` and returns it along
+/// with the releases a commit's buffer gets while current (1 on GLES, 0 on
+/// pixman), logging to stderr if the requested renderer fell back.
+fn start_with_renderer_env(renderer_name: &str, env: &[(&str, &str)]) -> (Compositor, usize) {
+    let c = Compositor::start(Options { renderer: Some(renderer_name), env, ..Default::default() });
+    let Response::Stats { stats } = c.request(Request::Stats { reset: false }) else { panic!() };
+    if stats.renderer != renderer_name {
+        eprintln!("protocols: requested renderer {renderer_name} unavailable; fell back to {}", stats.renderer);
     }
+    let current = usize::from(stats.renderer == "gles");
+    (c, current)
+}
+
+fn start_with_renderer(renderer_name: &str) -> (Compositor, usize) {
+    start_with_renderer_env(renderer_name, &[])
 }
 
 fn shm_formats_and_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let current = releases_while_current(&c);
+    let (c, current) = start_with_renderer_env(renderer_name, &[("WAYLAND_DEBUG", "server")]);
     let mut a = Client::new(&c, "org.example.probe");
     assert!(a.state.formats.contains(&wl_shm::Format::Abgr8888), "ABGR8888 offered: {:?}", a.state.formats);
     assert!(a.state.formats.contains(&wl_shm::Format::Xbgr8888), "XBGR8888 offered: {:?}", a.state.formats);
@@ -212,6 +266,21 @@ fn shm_formats_and_release(renderer_name: &str) {
     a.roundtrip();
     assert_eq!(first.load(Ordering::SeqCst), 1, "no second release on unmap");
     assert_eq!(second.load(Ordering::SeqCst), 1, "one release when detached");
+
+    // Destroying already-released buffers must not emit a second wire-level
+    // `wl_buffer.release` before `wl_display.delete_id`.
+    let (b1_id, b2_id) = (b1.id().protocol_id(), b2.id().protocol_id());
+    b1.destroy();
+    b2.destroy();
+    a.roundtrip();
+    let wire = std::fs::read_to_string(&c.log).unwrap();
+    let wire_releases = |id: u32| {
+        let rs = format!("-> wl_buffer@{id}.release()");
+        let sys = format!("-> wl_buffer#{id}.release()");
+        wire.lines().filter(|l| l.contains(&rs) || l.contains(&sys)).count()
+    };
+    assert_eq!(wire_releases(b1_id), 1, "no spurious wire release on destroying first buffer");
+    assert_eq!(wire_releases(b2_id), 1, "no spurious wire release on destroying second buffer");
 }
 
 /// Popups receive exact `wl_surface.enter` / `leave` transitions across:
@@ -399,11 +468,11 @@ fn shm_buffers_in_abgr_and_released_once_pixman() {
 /// drops one on every release. Count through replacement and destruction,
 /// while the client still owns the cursors (Remmina RDP, #599).
 fn cursor_buffer_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let current = releases_while_current(&c);
+    let (c, current) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.probe");
     let g = c.window("org.example.probe").unwrap().geometry;
-    synth(&c, vec![Synthetic::PointerMotion { x: f64::from(g.x + 50), y: f64::from(g.y + 50) }]);
+    let (px, py) = (g.x + 50, g.y + 50);
+    synth(&c, vec![Synthetic::PointerMotion { x: f64::from(px), y: f64::from(py) }]);
     a.wait("pointer enter", |s| s.pointer_enter.is_some());
     let (pointer, serial) = a.state.pointer_enter.clone().unwrap();
 
@@ -418,21 +487,33 @@ fn cursor_buffer_release(renderer_name: &str) {
 
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
-    let images = [(0x2266cc, &first), (0x22aa44, &second)].map(|(c, r)| a.buffer(32, 32, c, Some(r.clone())));
-    for b in &images {
-        pointer.set_cursor(serial, Some(&cursor), 0, 0);
-        cursor.attach(Some(b), 0, 0);
-        cursor.damage_buffer(0, 0, 32, 32);
-        cursor.commit();
-        a.roundtrip();
-    }
+    let images = [(0xee1111, &first), (0x22aa44, &second)].map(|(color, r)| a.buffer(32, 32, color, Some(r.clone())));
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    cursor.attach(Some(&images[0]), 0, 0);
+    cursor.damage_buffer(0, 0, 32, 32);
+    cursor.commit();
     c.settle();
     a.roundtrip();
     let Response::InputState { state } = c.request(Request::InputState) else { panic!() };
-    assert!(!state.cursor_hidden && state.cursor_name.is_none(), "the client cursor is active");
+    assert!(!state.cursor_hidden && state.cursor_name.is_none(), "the first client cursor is active");
     assert_eq!(initial.load(Ordering::SeqCst), 1, "one release for the image committed before set_cursor");
+    assert_eq!(first.load(Ordering::SeqCst), current, "first cursor buffer goes back once it is copied");
+    let got = a.capture_pixel_with_cursor(px + 16, py + 16);
+    assert!(near(got, rgb(0xee1111)), "the first cursor's pixels shown: got {got:?}, want {:?}", rgb(0xee1111));
+
+    pointer.set_cursor(serial, Some(&cursor), 0, 0);
+    cursor.attach(Some(&images[1]), 0, 0);
+    cursor.damage_buffer(0, 0, 32, 32);
+    cursor.commit();
+    c.settle();
+    a.roundtrip();
+    let Response::InputState { state } = c.request(Request::InputState) else { panic!() };
+    assert!(!state.cursor_hidden && state.cursor_name.is_none(), "the replacement client cursor is active");
+    assert_eq!(initial.load(Ordering::SeqCst), 1, "no second release for initial cursor buffer");
     assert_eq!(first.load(Ordering::SeqCst), 1, "one release on cursor replacement");
     assert_eq!(second.load(Ordering::SeqCst), current, "active cursor buffer goes back once it is copied");
+    let got = a.capture_pixel_with_cursor(px + 16, py + 16);
+    assert!(near(got, rgb(0x22aa44)), "the replacement cursor's pixels shown: got {got:?}, want {:?}", rgb(0x22aa44));
 
     // GTK 3 attaches the same cursor again as the pointer enters, leaves,
     // grabs and ungrabs. Each copied commit is answered; pixman still draws
@@ -477,8 +558,7 @@ fn cursor_buffer_released_once_pixman() {
 /// `start_drag` (no role yet) or after (`DND_ICON_ROLE`), through
 /// mid-drag replacement and destruction.
 fn dnd_icon_buffer_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let current = releases_while_current(&c);
+    let (c, current) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.probe");
     let g = c.window("org.example.probe").unwrap().geometry;
     let ddm: wl_data_device_manager::WlDataDeviceManager = a.globals.bind(&a.qh, 3..=3, ()).unwrap();
@@ -559,8 +639,7 @@ fn dnd_icon_buffer_released_once_pixman() {
 /// buffer is released once: under GLES with that commit, under pixman on
 /// replacement or destruction. GTK frees a buffer on a second release (#355).
 fn sync_subsurface_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let current = releases_while_current(&c);
+    let (c, current) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.probe");
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let child = a.compositor.create_surface(&a.qh, ());
@@ -615,8 +694,7 @@ fn sync_subsurface_buffer_released_once_pixman() {
 /// client would draw its next frame into it, and that would show when the
 /// toplevel maps instead of the frame it committed.
 fn unread_subsurface_buffer_kept(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let current = releases_while_current(&c);
+    let (c, current) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.probe");
     let wm: xdg_wm_base::XdgWmBase = a.globals.bind(&a.qh, 1..=6, ()).unwrap();
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
@@ -936,6 +1014,7 @@ ignore!(
     xdg_popup::XdgPopup,
     xdg_positioner::XdgPositioner,
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     wl_data_device_manager::WlDataDeviceManager,
     wayland_client::protocol::wl_callback::WlCallback
 );
@@ -968,6 +1047,27 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Probe {
         if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
             layer.ack_configure(serial);
             p.layer_configures.push(layer.clone());
+        }
+    }
+}
+
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer { format: WEnum::Value(f), width, height, stride } => {
+                p.copy_shm = Some((f, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => p.copy_buffer_done = true,
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => p.copy_ready = true,
+            zwlr_screencopy_frame_v1::Event::Failed => p.copy_failed = true,
+            _ => {}
         }
     }
 }
@@ -1216,7 +1316,7 @@ fn gamma_control_is_offered_and_refused_where_there_is_no_gamma() {
 /// one damages only a patch; the screenshot must show each in its colours.
 fn frames_keep_their_colours(renderer_name: &str) {
     use wl_shm::Format::{Abgr8888, Argb8888, Xbgr8888, Xrgb8888};
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let (c, _) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.formats");
     let w = c.window("org.example.formats").unwrap();
     let (x0, y0) = (w.geometry.x, w.geometry.y);

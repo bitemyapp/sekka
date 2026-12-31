@@ -344,6 +344,10 @@ pub struct Aizome {
     /// By `wl_buffer`, the `Buffer` of its last commit released early
     /// ([`Aizome::release_copied`]), until the client destroys it.
     pub released_shm: HashMap<ObjectId, Buffer>,
+    /// `Buffer` clones removed in `buffer_destroyed`, dropped once
+    /// `dispatch_clients` has sent `wl_display.delete_id` and removed their
+    /// IDs so `InnerBuffer::drop` does not write a spurious `wl_buffer.release`.
+    pub retired_shm: Vec<Buffer>,
     /// Outputs came, went or changed: the logic hears it before the next
     /// frame.
     pub outputs_dirty: bool,
@@ -451,6 +455,7 @@ impl State {
             unsafe {
                 display.get_mut().dispatch_clients(state).unwrap();
             }
+            state.az.retired_shm.clear();
             Ok(PostAction::Continue)
         })
         .expect("dispatch Wayland clients");
@@ -610,6 +615,7 @@ impl State {
             dirty_output_windows: HashSet::new(),
             popup_surfaces: HashMap::new(),
             released_shm: HashMap::new(),
+            retired_shm: Vec::new(),
             outputs_dirty: false,
             recovery: Default::default(),
             labels: {
