@@ -201,13 +201,14 @@ Notes for client authors:
   surface is destroyed; attached several times in a row, it gets one
   release for them all. Smithay's own release on replacement would be a
   second one for an uploaded commit, so `Aizome::release_copied` holds it
-  back. Reattaching a still-current buffer clears its previous hold while
-  Smithay still owns it, so a commit that cannot upload it, such as a child
-  under an unmapped parent, gets Smithay's release when its use ends. If the
-  next reattachment is uploaded, the upload sends that owed release with its
-  own, since the new hold would swallow Smithay's. A buffer
-  destroyed before a synchronized parent applies its commit can still be
-  uploaded, but is never retained in the release bookkeeping. Two releases
+  back per surface attachment (allowing one `wl_buffer` to be shared across
+  multiple surfaces at once). Reattaching a still-current buffer clears its
+  previous hold while Smithay still owns it, so a commit that cannot upload
+  it, such as a child under an unmapped parent, gets Smithay's release when
+  its use ends. If the next reattachment is uploaded, the upload sends that
+  owed release with its own, since the new hold would swallow Smithay's. A
+  buffer destroyed before a synchronized parent applies its commit can still
+  be uploaded, but is never retained in the release bookkeeping. Two releases
   crashed GTK 3 apps that drop a Cairo reference on each (Firefox
   tooltips/panels in #355, Remmina custom RDP cursors in #599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
@@ -646,8 +647,9 @@ nix develop .#aizome --command cargo test -p aizome-comp
   display turned off and on.
 - `tests/protocols.rs`: wl_shm formats, one release per shm commit
   through replacement and unmap/destruction across windows, sync
-  subsurfaces (including unread ones under a bufferless toplevel, and
-  reuses uploaded again after one under a bufferless parent subsurface),
+  subsurfaces (including unread ones under a bufferless toplevel, reuses
+  uploaded again after one under a bufferless parent subsurface, and a
+  single buffer shared across multiple surfaces),
   cursors (including one image attached repeatedly), and drag icons under
   GLES and pixman, and drag and drop with an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron

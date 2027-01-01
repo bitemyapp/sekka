@@ -25,7 +25,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource, Weak};
 use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Size};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
@@ -341,11 +341,12 @@ pub struct Aizome {
     /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
     /// still gets `wl_surface.leave`.
     pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
-    /// By `wl_buffer`, the `Buffer` whose last early release suppresses
-    /// Smithay's ([`Aizome::release_copied`]). A fresh attachment reusing
-    /// that `Buffer` drops the hold before upload, so Smithay can release
-    /// an uncopied use again.
-    pub released_shm: HashMap<ObjectId, Buffer>,
+    /// By `wl_buffer`, each `(surface, Buffer)` pair whose early release
+    /// suppresses Smithay's ([`Aizome::release_copied`]). Multiple entries
+    /// coexist when a `wl_buffer` is attached to more than one surface at
+    /// once; an entry whose surface no longer holds that `Buffer` is orphaned
+    /// and can be dropped to emit the release of a later copied commit.
+    pub released_shm: HashMap<ObjectId, Vec<(Weak<WlSurface>, Buffer)>>,
     /// `Buffer` clones removed in `buffer_destroyed`, dropped once
     /// `dispatch_clients` has sent `wl_display.delete_id` and removed their
     /// IDs so `InnerBuffer::drop` does not write a spurious `wl_buffer.release`.

@@ -24,7 +24,7 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::{Client, Resource, Weak};
 use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
@@ -60,9 +60,20 @@ impl BufferHandler for State {
             // Defer drop until `dispatch_clients` finishes sending `delete_id`
             // and removes the object ID (`wayland-backend`'s Rust server calls
             // `destroyed` first), so `InnerBuffer::drop` won't emit a release.
-            self.az.retired_shm.push(held);
+            self.az.retired_shm.extend(held.into_iter().map(|(_, b)| b));
         }
     }
+}
+
+/// Whether `surface` still owns the exact Smithay `Buffer` clone `held`.
+fn still_on_surface(surface: &Weak<WlSurface>, held: &Buffer) -> bool {
+    let Ok(surface) = surface.upgrade() else {
+        return false;
+    };
+    with_renderer_surface_state(&surface, |state| {
+        state.buffer().is_some_and(|cur| std::ptr::eq::<WlBuffer>(&**cur, &**held))
+    })
+    .unwrap_or(false)
 }
 
 impl Aizome {
@@ -72,29 +83,29 @@ impl Aizome {
     /// Smithay sends another when it drops the last clone of its `Buffer`,
     /// and two for one commit break clients that count them (GTK 3's
     /// cursors in #599, its subsurfaces in #355). So a clone suppresses the
-    /// release of an already-copied use. Reattaching the buffer hands
-    /// release ownership back to Smithay, and a copied commit holds it
-    /// again once `commit` has sent any release Smithay still owed for an
-    /// uncopied use. One clone per `wl_buffer` is enough.
-    fn release_copied(&mut self, buffer: Buffer) {
+    /// release of each already-copied use. Reattaching the buffer on the
+    /// same surface hands release ownership back to Smithay before upload,
+    /// and a copied commit holds it again once `commit` has sent any release
+    /// Smithay still owed for an uncopied use.
+    fn release_copied(&mut self, surface: &WlSurface, buffer: Buffer) {
         // A sync subsurface may have committed and destroyed this buffer
         // before its parent applies the commit. Its destroy callback has
         // already run, so retaining it now would keep its SHM pool forever.
         if !buffer.is_alive() {
             return;
         }
-        match self.released_shm.entry(buffer.id()) {
-            // Attached again after another: dropping the old clone sends it.
-            Entry::Occupied(mut held) if !std::ptr::eq::<WlBuffer>(&**held.get(), &*buffer) => {
-                held.insert(buffer);
-            }
-            // Attached again while current: Smithay kept the `Buffer` it has.
-            Entry::Occupied(_) => buffer.release(),
-            Entry::Vacant(none) => {
-                buffer.release();
-                none.insert(buffer);
-            }
+        let held = self.released_shm.entry(buffer.id()).or_default();
+        // If an earlier use is no longer owned by its surface, dropping our
+        // sole clone emits this commit's release and reclaims the slot. Any
+        // entry still owned by another surface stays held so its own drop
+        // remains suppressed; in that case emit the release directly.
+        if let Some(i) = held.iter().position(|(surf, old)| !still_on_surface(surf, old)) {
+            let (_, orphan) = held.swap_remove(i);
+            drop(orphan);
+        } else {
+            buffer.release();
         }
+        held.push((surface.downgrade(), buffer));
     }
 }
 
@@ -184,22 +195,33 @@ impl CompositorHandler for State {
                 let Some(shown) = state.buffer().filter(|shown| Some(shown.id()) == attached) else {
                     return;
                 };
-                match self.az.released_shm.entry(shown.id()) {
-                    Entry::Occupied(held) if std::ptr::eq::<WlBuffer>(&**held.get(), &**shown) => {
-                        held.remove();
+                let released = if let Entry::Occupied(mut entry) = self.az.released_shm.entry(shown.id())
+                    && let Some(i) = entry.get().iter().position(|(_, b)| std::ptr::eq::<WlBuffer>(&**b, &**shown))
+                {
+                    entry.get_mut().swap_remove(i);
+                    if entry.get().is_empty() {
+                        entry.remove();
                     }
-                    _ => owed.push(shown.id()),
+                    true
+                } else {
+                    false
+                };
+                if !released {
+                    owed.push(surface.id());
                 }
             });
         }
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
         if !fresh_shm.is_empty() {
-            for buffer in self.backend.import_shm(surface, &fresh_shm) {
-                if owed.contains(&buffer.id()) {
+            for (copied_surface, buffer) in self.backend.import_shm(surface, &fresh_shm) {
+                if !buffer.is_alive() {
+                    continue;
+                }
+                if owed.contains(&copied_surface.id()) {
                     buffer.release();
                 }
-                self.az.release_copied(buffer);
+                self.az.release_copied(&copied_surface, buffer);
             }
         }
 

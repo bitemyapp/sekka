@@ -809,6 +809,182 @@ fn reused_subsurface_buffer_released_when_copied_again_pixman() {
     reused_subsurface_buffer_copied_again("pixman", true);
 }
 
+/// One `wl_shm` buffer attached to more than one surface concurrently
+/// (e.g. a shared icon or solid tile across subsurfaces) gets one release
+/// for every copied commit under GLES, without dropping releases when
+/// surfaces alternate or cross-firing an uncopied surface's owed release
+/// onto another surface's copy.
+fn shared_buffer_across_surfaces_release(renderer_name: &str) {
+    let (c, current) = start_with_renderer_env(renderer_name, &[("WAYLAND_DEBUG", "server")]);
+    let mut a = Client::new(&c, "org.example.probe");
+    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+
+    // Part A: two independent desync subsurfaces sharing one buffer.
+    let s1 = a.compositor.create_surface(&a.qh, ());
+    let sub1 = subcompositor.get_subsurface(&s1, &a.surface, &a.qh, ());
+    sub1.set_desync();
+    let s2 = a.compositor.create_surface(&a.qh, ());
+    let sub2 = subcompositor.get_subsurface(&s2, &a.surface, &a.qh, ());
+    sub2.set_desync();
+
+    let releases = Arc::new(AtomicUsize::new(0));
+    let b = a.buffer(40, 40, 0x22aa44, Some(releases.clone()));
+    let other = a.buffer(40, 40, 0xaa2244, None);
+
+    s1.attach(Some(&b), 0, 0);
+    s1.damage_buffer(0, 0, 40, 40);
+    s1.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), current, "first surface copy release");
+
+    s2.attach(Some(&b), 0, 0);
+    s2.damage_buffer(0, 0, 40, 40);
+    s2.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 2 * current, "second surface sharing buffer also gets a release");
+
+    for n in 1..=3 {
+        s1.attach(Some(&b), 0, 0);
+        s1.commit();
+        a.roundtrip();
+        assert_eq!(
+            releases.load(Ordering::SeqCst),
+            (2 + 2 * n - 1) * current,
+            "re-committing shared buffer on first surface gets a release"
+        );
+        s2.attach(Some(&b), 0, 0);
+        s2.commit();
+        a.roundtrip();
+        assert_eq!(
+            releases.load(Ordering::SeqCst),
+            (2 + 2 * n) * current,
+            "re-committing shared buffer on second surface gets a release"
+        );
+    }
+
+    s2.attach(None, 0, 0);
+    s2.commit();
+    a.roundtrip();
+    let after_s2_detach = if current == 1 { 8 } else { 1 };
+    assert_eq!(releases.load(Ordering::SeqCst), after_s2_detach, "detaching second surface while first stays mapped");
+
+    s2.attach(Some(&b), 0, 0);
+    s2.commit();
+    a.roundtrip();
+    let after_s2_reattach = after_s2_detach + current;
+    assert_eq!(releases.load(Ordering::SeqCst), after_s2_reattach, "reattaching shared buffer on second surface");
+
+    s1.attach(Some(&other), 0, 0);
+    s1.commit();
+    a.roundtrip();
+    let after_s1_replace = if current == 1 { after_s2_reattach } else { after_s2_reattach + 1 };
+    assert_eq!(releases.load(Ordering::SeqCst), after_s1_replace, "replacing shared buffer on first surface");
+
+    s2.destroy();
+    a.roundtrip();
+    let final_shared = if current == 1 { after_s1_replace } else { after_s1_replace + 1 };
+    assert_eq!(releases.load(Ordering::SeqCst), final_shared, "destroying second surface");
+    sub2.destroy();
+    sub1.destroy();
+    s1.destroy();
+    a.roundtrip();
+
+    // Part B: two sync subsurfaces sharing a buffer in the same parent commit,
+    // plus one skipped under a bufferless parent while the other is copied.
+    let mid1 = a.compositor.create_surface(&a.qh, ());
+    let _mid1_sub = subcompositor.get_subsurface(&mid1, &a.surface, &a.qh, ());
+    let c1 = a.compositor.create_surface(&a.qh, ());
+    let _c1_sub = subcompositor.get_subsurface(&c1, &mid1, &a.qh, ());
+
+    let mid2 = a.compositor.create_surface(&a.qh, ());
+    let _mid2_sub = subcompositor.get_subsurface(&mid2, &a.surface, &a.qh, ());
+    let c2 = a.compositor.create_surface(&a.qh, ());
+    let _c2_sub = subcompositor.get_subsurface(&c2, &mid2, &a.qh, ());
+
+    let backing1 = a.buffer(80, 80, 0x333333, None);
+    let backing2 = a.buffer(80, 80, 0x444444, None);
+    mid1.attach(Some(&backing1), 0, 0);
+    mid1.commit();
+    mid2.attach(Some(&backing2), 0, 0);
+    mid2.commit();
+
+    let sync_releases = Arc::new(AtomicUsize::new(0));
+    let b_sync = a.buffer(40, 40, 0x2266cc, Some(sync_releases.clone()));
+    c1.attach(Some(&b_sync), 0, 0);
+    c1.damage_buffer(0, 0, 40, 40);
+    c1.commit();
+    c2.attach(Some(&b_sync), 0, 0);
+    c2.damage_buffer(0, 0, 40, 40);
+    c2.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(sync_releases.load(Ordering::SeqCst), 2 * current, "both sync children copied in one parent commit");
+
+    // Unmap mid1 so c1's reuse is skipped (Smithay owes c1 a release), while c2 replaces b_sync.
+    mid1.attach(None, 0, 0);
+    mid1.commit();
+    c1.attach(Some(&b_sync), 0, 0);
+    c1.commit();
+    c2.attach(Some(&other), 0, 0);
+    c2.commit();
+    a.surface.commit();
+    a.roundtrip();
+    let after_skip = if current == 1 { 2 } else { 1 };
+    assert_eq!(sync_releases.load(Ordering::SeqCst), after_skip, "skipped c1 stays in use; c2 replaced");
+
+    // c1 reattaches while still skipped (entering owed); c2 attaches and IS copied.
+    // c1's owed release must not fire on c2's copy.
+    c1.attach(Some(&b_sync), 0, 0);
+    c1.commit();
+    c2.attach(Some(&b_sync), 0, 0);
+    c2.damage_buffer(0, 0, 40, 40);
+    c2.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(
+        sync_releases.load(Ordering::SeqCst),
+        after_skip + current,
+        "only c2's copy is released; c1's owed release stays with Smithay"
+    );
+
+    c1.destroy();
+    a.roundtrip();
+    assert_eq!(
+        sync_releases.load(Ordering::SeqCst),
+        after_skip + current + 1,
+        "destroying skipped c1 sends its single owed release"
+    );
+
+    c2.destroy();
+    a.roundtrip();
+    let final_sync = after_skip + 2;
+    assert_eq!(sync_releases.load(Ordering::SeqCst), final_sync, "destroying c2 completes release count");
+
+    // Destroying both shared buffers must emit no extra wire-level release.
+    let (b_id, b_sync_id) = (b.id().protocol_id(), b_sync.id().protocol_id());
+    b.destroy();
+    b_sync.destroy();
+    a.roundtrip();
+    let wire = std::fs::read_to_string(&c.log).unwrap();
+    let wire_releases = |id: u32| {
+        let rs = format!("-> wl_buffer@{id}.release()");
+        let sys = format!("-> wl_buffer#{id}.release()");
+        wire.lines().filter(|l| l.contains(&rs) || l.contains(&sys)).count()
+    };
+    assert_eq!(wire_releases(b_id), final_shared, "no spurious wire release on destroying shared buffer");
+    assert_eq!(wire_releases(b_sync_id), final_sync, "no spurious wire release on destroying shared sync buffer");
+}
+
+#[test]
+fn shared_buffer_across_surfaces_released_once_per_commit_gles() {
+    shared_buffer_across_surfaces_release("gles");
+}
+
+#[test]
+fn shared_buffer_across_surfaces_released_once_per_commit_pixman() {
+    shared_buffer_across_surfaces_release("pixman");
+}
+
 /// Only the test client's pools have this name. Count both open pool FDs
 /// and mappings so cleanup after destroying the surface and disconnecting
 /// its client is observable outside the compositor's own bookkeeping.
@@ -825,6 +1001,21 @@ fn client_shm_pools(c: &Compositor) -> (usize, usize) {
         .filter(|line| line.contains("memfd:aizome-probe"))
         .count();
     (fds, maps)
+}
+
+/// Smithay drops `wl_shm_pool` mappings and FDs asynchronously on its
+/// `"Shm dropping thread"`. Poll until `/proc/{pid}` reflects cleanup
+/// rather than relying on a single fixed sleep.
+fn wait_shm_pools(c: &Compositor, want: (usize, usize), what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = client_shm_pools(c);
+        if got == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{what}: got {got:?}, want {want:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// A committed buffer may be destroyed before its synchronized parent
@@ -855,18 +1046,13 @@ fn destroyed_subsurface_buffer_pools_freed(renderer_name: &str, destroy_before_p
     sub.destroy();
     child.destroy();
     a.roundtrip();
-    c.settle();
-    a.roundtrip();
-    let after_destroy = client_shm_pools(&c);
+    wait_shm_pools(&c, baseline, "all child buffer pool FDs and mappings freed");
     drop(sub);
     drop(child);
     drop(subcompositor);
     drop(a);
     c.wait_windows("the client disconnected", |windows| windows.is_empty());
-    c.settle();
-    let after_disconnect = client_shm_pools(&c);
-    assert_eq!(after_destroy, baseline, "all child buffer pool FDs and mappings freed");
-    assert_eq!(after_disconnect, (0, 0), "all client pool FDs and mappings freed on disconnect");
+    wait_shm_pools(&c, (0, 0), "all client pool FDs and mappings freed on disconnect");
 }
 
 #[test]

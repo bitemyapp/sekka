@@ -105,11 +105,11 @@ impl Backend {
 
     /// Under GLES (on a single GPU), uploads a commit's `wl_shm` pixels
     /// into textures ahead of the next frame so redraws don't pay the copy
-    /// cost, and returns the buffers of the `fresh` surfaces it copied, for
-    /// [`Aizome::release_copied`]. Pixman draws directly from client memory,
-    /// and multi-GPU udev leaves `wl_shm` for the draw renderer, so there it
-    /// returns none and Smithay releases them when they are replaced.
-    pub fn import_shm(&mut self, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<Buffer> {
+    /// cost, and returns the `(surface, Buffer)` pairs of `fresh` it copied,
+    /// for [`Aizome::release_copied`]. Pixman draws directly from client
+    /// memory, and multi-GPU udev leaves `wl_shm` for the draw renderer, so
+    /// there it returns none and Smithay releases them when they are replaced.
+    pub fn import_shm(&mut self, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<(WlSurface, Buffer)> {
         match self {
             Backend::Headless(h) => h.import_shm(surface, fresh),
             Backend::Winit(w) => w.import_shm(surface, fresh),
@@ -503,10 +503,14 @@ pub fn fresh_shm_surfaces(surface: &WlSurface) -> Vec<WlSurface> {
 }
 
 /// Uploads a surface tree's textures into `renderer` ahead of redraw, and
-/// returns the buffers of the `fresh` surfaces that are in them now. The
-/// import's `Ok` doesn't say: Smithay leaves out what is under a surface
-/// with no buffer yet.
-pub fn import_surface_tree_now<R>(renderer: &mut R, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<Buffer>
+/// returns the `(surface, Buffer)` pairs of the `fresh` surfaces that are in
+/// them now. The import's `Ok` doesn't say: Smithay leaves out what is under
+/// a surface with no buffer yet.
+pub fn import_surface_tree_now<R>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    fresh: &[WlSurface],
+) -> Vec<(WlSurface, Buffer)>
 where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
@@ -516,11 +520,12 @@ where
     }
     let context = renderer.context_id();
     let copied = |s: &WlSurface| {
-        with_renderer_surface_state(s, |state| {
+        let buffer = with_renderer_surface_state(s, |state| {
             state.texture(context.clone())?;
             state.buffer().cloned()
         })
-        .flatten()
+        .flatten()?;
+        Some((s.clone(), buffer))
     };
     fresh.iter().filter_map(copied).collect()
 }
