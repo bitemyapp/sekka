@@ -6,6 +6,7 @@ fn legacy() -> Contract {
     serde_json::from_value(json!({
         "mode":"legacy", "devices":["/dev/vdb"], "rootUuid":"11111111-2222-4333-8444-555555555555",
         "bootPath": "/boot", "configurationLimit":100, "efiMountPoint":"/boot", "grub":"/nix/store/grub",
+        "extraConfig":"", "extraPerEntryConfig":"",
         "grubName":"grub","grubVersion":"2.12", "target":"i386-pc","args":[], "forceInstall":true,
         "renderer":"/nix/store/renderer", "program":"/nix/store/program", "utilLinux":"/nix/store/util/bin"
     })).unwrap()
@@ -67,6 +68,38 @@ fn one_embedded_loader_has_one_state_directory() {
                 .contains("calamares.grubOnBootDisk = false")
         );
     }
+}
+
+#[test]
+fn managed_menu_allows_serial_setup_but_no_selection_or_entry_scripts() {
+    let mut c = legacy();
+    c.extra_config = "\n  # Serial console\nserial --unit=0 --speed=115200\n\
+                      terminal_input --append serial\nterminal_output serial console\n"
+        .into();
+    c.validate().unwrap();
+    for line in [
+        "set default=1",
+        "terminal_output serial; set default=1",
+        "serial --unit=0\\",
+        "# console\rset default=1",
+        "# continuation\\",
+        "terminal_input ${terminal}",
+        "source /boot/custom.cfg",
+        "menuentry 'earlier' {}",
+    ] {
+        let mut invalid = legacy();
+        invalid.extra_config = format!("{}{line}", c.extra_config);
+        assert!(
+            invalid
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("calamares.grubOnBootDisk = false"),
+            "{line}"
+        );
+    }
+    c.extra_per_entry_config = "set root=(hd1)".into();
+    assert!(c.validate().is_err());
 }
 
 #[test]

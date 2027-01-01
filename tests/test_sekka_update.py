@@ -74,9 +74,15 @@ if name == 'nix':
 elif name == 'nix-env':
     if p('/state/fail-profile').exists(): sys.exit(1)
     profile = p('/nix/var/nix/profiles/system')
+    if '--delete-generations' in a:
+        assert a[-1] == '3', a
+        profile.with_name('system-3-link').unlink()
+        sys.exit(0)
     gen = a[-1] if '--switch-generation' in a else '2'
     profile.unlink()
     profile.symlink_to('system-' + gen + '-link')
+elif name == 'nix-store':
+    if '--gc' in a: p('/state/gc').touch()
 elif name == 'systemd-run':
     assert '--pipe' not in a, a
     unit = a[a.index('--unit') + 1]
@@ -103,6 +109,12 @@ elif name == 'loginctl':
     assert a == ['list-users', '--no-legend'], a
     if p('/state/users').exists(): print(p('/state/users').read_text(), end='')
 elif name == 'sekka-grub':
+    if a == ['refresh-menu', '/nix/store/system-old']:
+        assert os.environ['SEKKA_GRUB_EXPECTATION'] == 'a' * 64
+        os.kill(os.getppid(), signal.SIGINT)
+        time.sleep(.25)  # Let the helper observe Stop while the refresh is still running.
+        p('/state/refreshed').touch()
+        sys.exit(0)
     if a[-1] == '/nix/store/system-old':
         assert a == ['plan', '/nix/store/system-old'], a
     else:
@@ -113,6 +125,8 @@ elif name == 'switch-to-configuration':
     if p('/state/check-expectation').exists():
         assert os.environ.get('SEKKA_GRUB_EXPECTATION') == 'a' * 64
     p('/state/activating').touch()
+    if p('/state/edit-during-switch').exists():
+        p('/etc/nixos/configuration.nix').write_text('# manual edit')
     if p('/state/slow-activation').exists():
         for _ in range(20):
             print('activation progress', file=sys.stderr, flush=True)
@@ -142,7 +156,7 @@ class Update(unittest.TestCase):
         (self.root / 'state/caches.json').write_text(json.dumps(CACHES))
         (self.config / 'configuration.nix').write_text('{ imports = [ ./hardware-configuration.nix ]; }')
         (self.config / 'hardware-configuration.nix').write_text('# hardware untouched')
-        for name in ['nix', 'nix-env', 'systemd-run', 'systemctl', 'loginctl']:
+        for name in ['nix', 'nix-env', 'nix-store', 'systemd-run', 'systemctl', 'loginctl']:
             path = self.root / 'nix/store/system-old/sw/bin' / name
             path.write_text(f'#!{PYTHON}\n' + FAKE)
             path.chmod(0o755)
@@ -219,6 +233,7 @@ class Update(unittest.TestCase):
         (self.root / 'state/fail-activation').touch()
         self.run_cmd('/bin/sekka-update', ok=False)
         self.assertTrue((self.root / 'state/activating').exists())
+        self.assertFalse((self.root / 'var/lib/yukimi/configurations/generation-2').exists())
         archive = self.root / 'nix/var/nix/gcroots/yukimi-recovery'
         self.assertEqual((archive / 'previous').readlink(), Path('/nix/store/system-old'))
         self.assertEqual((archive / 'proposed').readlink(), Path('/nix/store/system-new'))
@@ -263,6 +278,44 @@ class Update(unittest.TestCase):
         self.assertEqual((self.config / 'flake.lock').read_text(), UPDATED)
         self.assertFalse((self.root / 'state/activation').exists())
         self.assert_recovery()
+
+    def test_native_rollback_failure_keeps_recovery(self):
+        self.run_cmd('/bin/sekka-update')
+        lock = self.root / 'var/lib/yukimi/configurations/generation-1/flake.lock'
+        lock.unlink()
+        lock.mkdir()
+        result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1', ok=False)
+        self.assertIn('generation-1/flake.lock', result.stderr)
+        self.assert_recovery()
+
+    def test_rollback_preserves_edits_made_during_switch(self):
+        self.compatible_live_system()
+        edit = self.root / 'state/edit-during-switch'
+        edit.touch()
+        self.prepare_rollback()
+        edit.unlink()
+        result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1')
+        self.assertIn('/etc/nixos/configuration.nix', json.loads(result.stdout)['left'])
+        self.assertEqual((self.config / 'configuration.nix').read_text(), '# manual edit')
+
+    def test_stop_during_refresh_finishes_cleanup_but_skips_gc(self):
+        self.managed('system-old')
+        profiles = self.root / 'nix/var/nix/profiles'
+        for number in (3, 4):
+            name = str(number) * 32 + '-system'
+            (self.root / 'nix/store' / name).mkdir()
+            link = profiles / f'system-{number}-link'
+            link.symlink_to('/nix/store/' + name)
+            os.utime(link, (1, 1), follow_symlinks=False)
+        saved = self.root / 'var/lib/yukimi/configurations/generation-3'
+        saved.mkdir(parents=True)
+        result = self.run_cmd('/bin/yukimi-helper', 'clean', '--older-than-days', '7', '--confirmed', '3', ok=False)
+        self.assertTrue((self.root / 'state/refreshed').exists())
+        self.assertFalse((profiles / 'system-3-link').is_symlink())
+        self.assertFalse(saved.exists())
+        self.assertFalse((self.root / 'nix/var/nix/gcroots/yukimi-recovery').exists())
+        self.assertFalse((self.root / 'state/gc').exists())
+        self.assertIn('Stopped', result.stderr)
 
     def test_rollback_keeps_recovery_if_restoring_a_file_fails(self):
         self.prepare_rollback()
@@ -590,8 +643,7 @@ class Update(unittest.TestCase):
     def test_activation_failure_leaves_an_unverified_receipt(self):
         (self.root / 'state/fail-activation').touch()
         self.run_cmd('/bin/sekka-update', ok=False)
-        receipt = json.loads((self.root / 'var/lib/yukimi/update.json').read_text())
-        self.assertEqual(receipt['state'], 'activating')
+        self.assert_recovery()
 
     def test_failure_before_profile_change_is_not_reported_as_applied(self):
         (self.root / 'state/fail-profile').touch()

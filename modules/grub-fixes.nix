@@ -24,28 +24,21 @@ let
       parts = components fs.mountPoint;
     in
     parts != [ ] && lib.take (builtins.length parts) path == parts;
-  supported =
+  biosRoot =
     grub.enable
     && !grub.efiSupport
     && !grub.enableCryptodisk
     && (root.fsType or null) == "xfs"
     && builtins.isString (root.device or null)
-    && lib.hasPrefix uuidPrefix root.device
-    && builtins.length grub.mirroredBoots == 1
-    && !(builtins.any containsBoot mounts);
+    && lib.hasPrefix uuidPrefix root.device;
+  legacy = intent == null && (options.calamares.installUser.isDefined or false);
+  supported =
+    biosRoot && builtins.length grub.mirroredBoots == 1 && !(builtins.any containsBoot mounts);
   # Preserve the literal device list. Rust checks all constraints, including
   # aliases. Several devices on one boot path require explicit native intent
   # if they really are distinct disks.
   managed =
-    supported
-    && (
-      intent == true
-      || (
-        intent == null
-        && (options.calamares.installUser.isDefined or false)
-        && builtins.any (dev: dev != "nodev") mirror.devices
-      )
-    );
+    supported && (intent == true || (legacy && builtins.any (dev: dev != "nodev") mirror.devices));
   package = config.system.build.grub;
   rootUuid = lib.removePrefix uuidPrefix root.device;
   installer =
@@ -113,6 +106,14 @@ in
     ];
     assertions = [
       {
+        # A device adds its own /boot entry even when mirroredBoots is set.
+        # Two writers sharing the same state are not independent mirrors.
+        assertion =
+          !(legacy && biosRoot && builtins.length grub.mirroredBoots > 1)
+          || lib.allUnique (map (m: components m.path) grub.mirroredBoots);
+        message = "calamares.grubOnBootDisk requires distinct mirror paths. Replace the old GRUB device instead of adding another target for the same path.";
+      }
+      {
         assertion =
           intent != true
           || (supported && grub.devices == [ ] && mirror.devices == [ "nodev" ] && mirror.path == "/boot");
@@ -157,7 +158,12 @@ in
           grubVersion = lib.getVersion package;
           target = package.grubTarget;
           args = grub.extraGrubInstallArgs;
-          inherit (grub) forceInstall configurationLimit;
+          inherit (grub)
+            forceInstall
+            configurationLimit
+            extraConfig
+            extraPerEntryConfig
+            ;
           efiMountPoint = if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint;
           renderer = toString config.system.build.installBootLoader.renderer;
           utilLinux = "${lib.getBin pkgs.util-linux}/bin";

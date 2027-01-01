@@ -39,6 +39,8 @@ struct Contract {
     root_uuid: String,
     boot_path: PathBuf,
     configuration_limit: usize,
+    extra_config: String,
+    extra_per_entry_config: String,
     devices: Vec<String>,
     grub: PathBuf,
     grub_name: String,
@@ -56,6 +58,25 @@ fn absolute(path: &Path) -> bool {
     path.is_absolute()
         && path != Path::new("/")
         && !path.components().any(|c| c == Component::ParentDir)
+}
+
+// NixOS appends extraConfig after its default and one-shot selection.
+// Accept literal console commands only, so these lines cannot change the
+// selected entry or introduce a second command after a valid one.
+fn console_line(line: &str) -> bool {
+    let line = line.trim_matches([' ', '\t']);
+    if line.contains(['\0', '\r', '\\']) {
+        return false;
+    }
+    if line.is_empty() || line.starts_with('#') {
+        return true;
+    }
+    matches!(
+        line.split_ascii_whitespace().next(),
+        Some("serial" | "terminal_input" | "terminal_output")
+    ) && line
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" \t-_=.".contains(&b))
 }
 
 impl Contract {
@@ -78,6 +99,10 @@ impl Contract {
         ensure!(
             self.boot_path == Path::new("/boot"),
             "managed GRUB requires /boot. For a custom boot path, review the disk layout and set calamares.grubOnBootDisk = false to explicitly use native NixOS GRUB"
+        );
+        ensure!(
+            self.extra_config.lines().all(console_line) && self.extra_per_entry_config.is_empty(),
+            "managed GRUB accepts only serial, terminal_input and terminal_output commands in extraConfig and requires empty extraPerEntryConfig. For custom scripts, review the disk layout and set calamares.grubOnBootDisk = false to use native NixOS GRUB"
         );
         for path in [&self.grub, &self.renderer, &self.program, &self.util_linux] {
             ensure!(

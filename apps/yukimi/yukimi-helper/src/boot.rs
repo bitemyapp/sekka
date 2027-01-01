@@ -182,7 +182,6 @@ impl Systems {
         let operation = Operation {
             target: target.to_owned(),
             generation: if victims.is_empty() { rollback } else { Some(self.selected) },
-            protected: plan.is_some() || !victims.is_empty(),
             plan,
         };
         let ready = || {
@@ -199,12 +198,10 @@ impl Systems {
             }
             commit()
         };
-        if operation.protected {
-            let receipt = Path::new(yukimi_system::completion::RECEIPT);
-            operation.protect(Path::new(RECOVERY), self, victims, receipt, ready)?;
-        } else {
-            ready()?;
-        }
+        // Even on native systems, staging or restoring saved choices can fail
+        // after the profile moves. Keep the same recovery boundary for both.
+        let receipt = Path::new(yukimi_system::completion::RECEIPT);
+        operation.protect(Path::new(RECOVERY), self, victims, receipt, ready)?;
         Ok(operation)
     }
 }
@@ -225,7 +222,6 @@ fn check_pending(dir: &Path) -> Result<()> {
 pub struct Operation {
     target: PathBuf,
     generation: Option<u32>,
-    protected: bool,
     plan: Option<(String, String)>,
 }
 
@@ -280,22 +276,27 @@ impl Operation {
         Ok(selected.selected)
     }
 
-    pub fn switch(&self, mode: &str) -> Result<u32> {
+    /// Bind the generation number assigned by nix-env --set before staging its snapshot.
+    pub fn bind_selection(&mut self) -> Result<u32> {
         let generation = self.verify_selection()?;
+        self.generation = Some(generation);
+        Ok(generation)
+    }
+
+    pub fn switch(&self, mode: &str) -> Result<()> {
+        self.verify_selection()?;
         let mut c = command(self.target.join("bin/switch-to-configuration"));
         c.arg(mode);
         if let Some((_, token)) = &self.plan {
             c.env(EXPECTATION, token);
         }
         run(c, "Switching to the new system")?;
-        if self.verify_selection()? != generation {
-            return Err(Failure("The selected generation changed during activation".into()));
-        }
-        Ok(generation)
+        self.verify_selection()?;
+        Ok(())
     }
 
     pub fn refresh(&self) -> Result<()> {
-        let Some((program, token)) = &self.plan else { return self.switch("boot").map(|_| ()) };
+        let Some((program, token)) = &self.plan else { return self.switch("boot") };
         self.verify_selection()?;
         let mut c = command(program);
         c.env(EXPECTATION, token).arg("refresh-menu").arg(&self.target);
@@ -305,10 +306,8 @@ impl Operation {
     }
 
     pub fn finish(self) -> Result<()> {
-        if self.protected {
-            fs::remove_dir_all(RECOVERY)?;
-            File::open(Path::new(RECOVERY).parent().unwrap())?.sync_all()?;
-        }
+        fs::remove_dir_all(RECOVERY)?;
+        File::open(Path::new(RECOVERY).parent().unwrap())?.sync_all()?;
         Ok(())
     }
 }
@@ -331,7 +330,6 @@ mod tests {
         let operation = Operation {
             target: systems.profile.clone(),
             generation: Some(5),
-            protected: true,
             plan: Some(("sekka-grub".into(), "a".repeat(64))),
         };
         let receipt = dir.with_extension("json");

@@ -17,20 +17,14 @@ let
     let
       boundary = "# Atomically switch to the new config";
       parts = lib.splitString boundary (builtins.readFile src);
-      # Leave new archives under their unique names, so even a successful
-      # appender cannot overwrite an archive used by the live menu. Discard
-      # partial output from failed appenders before the file-size check.
+      # Rust supplies a unique batch ID so a candidate cannot overwrite
+      # the live archives. Discard partial output on appender failure.
       candidate =
         lib.replaceStrings
-          [
-            "if ($current) {"
-            ''rename $initrdSecretsPathTemp, $initrdSecretsPath or die "failed to move initrd secrets into place: $!\n";''
-            ''. "/kernels/$systemName-secrets";''
-          ]
+          [ "if ($current) {" "$systemName-secrets" ]
           [
             "unlink $initrdSecretsPathTemp; if ($current) {"
-            "$initrdSecretsPath = $initrdSecretsPathTemp;"
-            ''. "/kernels/" . basename($initrdSecretsPath);''
+            "$systemName-secrets.$ENV{SEKKA_GRUB_ARCHIVE_ID}"
           ]
           (builtins.head parts);
     in

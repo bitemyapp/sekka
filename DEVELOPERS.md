@@ -1888,7 +1888,9 @@ targets for one boot path, or custom installation hooks need a reviewed
 native configuration
 (`calamares.grubOnBootDisk = false;`). Yukimi blocks switching a managed
 machine to an unguarded installer. Changing that policy is an administrator
-migration. If an external writer changes the embedded loader without
+migration. Repeated mirror paths cannot share one state directory. To keep
+the verified default, managed `extraConfig` supports plain serial and
+terminal input/output commands only. Leave `extraPerEntryConfig` empty. If an external writer changes the embedded loader without
 updating `/boot/grub/state`, force a verified reinstall with
 `NIXOS_INSTALL_BOOTLOADER=1` when returning to the managed provider.
 
@@ -1959,7 +1961,8 @@ An older userspace still includes its original updater. Running its
    the saved choices in `/var/lib/yukimi/configurations`, archive the
    incomplete receipt, correct the disk setting and retry from the
    working system. Never activate the old installer as compensation.
-2. For a **new helper** interruption, first inspect
+2. The **new helper** protects profile transactions for native and
+   managed systems alike. After an interruption first inspect
    `/nix/var/nix/gcroots/yukimi-recovery/operation.json` and its pinned
    closures. Check the profile and generation links against the recorded
    paths. Preserve the roots while restoring missing links or repairing

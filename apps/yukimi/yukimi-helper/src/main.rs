@@ -107,6 +107,8 @@ extern "C" fn interrupt(_: libc::c_int) {
 fn stop() {
     let mut state = state();
     if state.0 == Phase::Committed {
+        // Finish the critical section, but remember to skip any subsequent GC.
+        INTERRUPTED.store(true, Ordering::Relaxed);
         return;
     }
     state.0 = Phase::Stopping;
@@ -132,8 +134,9 @@ fn watch_for_stop() {
     }
     std::thread::spawn(|| {
         loop {
-            if INTERRUPTED.swap(false, Ordering::Relaxed) {
+            if INTERRUPTED.load(Ordering::Relaxed) {
                 stop();
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -173,7 +176,7 @@ fn commit() -> Result<()> {
 fn settle() {
     let mut state = state();
     if state.0 == Phase::Committed {
-        state.0 = Phase::Working;
+        state.0 = if INTERRUPTED.load(Ordering::Relaxed) { Phase::Stopping } else { Phase::Working };
     }
 }
 
@@ -695,15 +698,18 @@ fn build(setup: &Setup) -> Result<String> {
 /// Make a built system the current generation and start it (`switch`) or
 /// make it the one the next start uses (`boot`), as nixos-rebuild does:
 /// inside the independent system operation, with persistent output files.
-fn activate(setup: Option<&Setup>, system: &str, mode: &str, operation: &boot::Operation) -> Result<()> {
+fn activate(setup: Option<&Setup>, system: &str, mode: &str, operation: &mut boot::Operation) -> Result<()> {
     let mut set = command("nix-env");
     set.args(["-p", PROFILE, "--set", system]);
     run(set, "Setting the system profile")?;
-    let generation = operation.switch(mode)?;
-    if let Some(setup) = setup {
-        Snapshot::prepare(setup, generation)
-            .and_then(Snapshot::publish)
-            .map_err(|e| Failure(format!("Could not save the configuration for generation {generation} ({})", e.0)))?;
+    // Edits during activation must not become the baseline for a later rollback.
+    let generation = operation.bind_selection()?;
+    let failed =
+        |e: Failure| Failure(format!("Could not save the configuration for generation {generation} ({})", e.0));
+    let snapshot = setup.map(|s| Snapshot::prepare(s, generation)).transpose().map_err(failed)?;
+    operation.switch(mode)?;
+    if let Some(snapshot) = snapshot {
+        snapshot.publish().map_err(failed)?;
     }
     Ok(())
 }
@@ -1129,7 +1135,7 @@ fn change(args: &[String]) -> Result<String> {
         stage_done(3);
         Ok(system)
     };
-    let (system, reasons, mode, operation) = match attempt().and_then(|system| {
+    let (system, reasons, mode, mut operation) = match attempt().and_then(|system| {
         let target = Path::new(&system);
         let reasons = completion::plan(
             systems.booted.as_deref().unwrap_or(Path::new("/run/booted-system")),
@@ -1155,7 +1161,7 @@ fn change(args: &[String]) -> Result<String> {
     stage(4, if mode == "switch" { "Switching to the new system" } else { "Setting it up for the next start" });
     // Only for refreshing the launcher afterwards, which never fails an update.
     let before = std::fs::canonicalize("/run/current-system").ok();
-    activate(local, &system, mode, &operation)?;
+    activate(local, &system, mode, &mut operation)?;
     if mode == "switch" && std::fs::canonicalize("/run/current-system").ok().as_deref() != Some(Path::new(&system)) {
         return Err(Failure("Activation returned without making the built system current".into()));
     }

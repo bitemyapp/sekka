@@ -43,13 +43,7 @@ let
   rejected =
     extra:
     let
-      system = eval [
-        {
-          calamares.installUser = "installer";
-          calamares.grubOnBootDisk = true;
-        }
-        extra
-      ];
+      system = genkan extra;
     in
     builtins.any (
       a: !a.assertion && pkgs.lib.hasPrefix "calamares.grubOnBootDisk" a.message
@@ -161,8 +155,19 @@ assert (contract fresh).rootUuid == "fixture";
 assert (contract fresh).target == "i386-pc";
 assert (contract fresh).renderer == toString fresh.config.system.build.installBootLoader.renderer;
 assert (contract fresh).program == pkgs.lib.getExe (import ./sekka-grub.nix { inherit pkgs; });
-assert rejected { };
+assert rejected { calamares.grubOnBootDisk = true; };
+# NixOS merges a device into mirroredBoots. Repeating its /boot
+# path is a conflicting target, not an independent boot filesystem.
 assert rejected {
+  boot.loader.grub.mirroredBoots = [
+    {
+      path = "/./boot//";
+      devices = [ "/dev/vdb" ];
+    }
+  ];
+};
+assert rejected {
+  calamares.grubOnBootDisk = true;
   boot.loader.grub.device = pkgs.lib.mkForce "";
   boot.loader.grub.efiSupport = true;
 };

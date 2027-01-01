@@ -162,6 +162,30 @@ fn grub_path(word: &str) -> Result<&Path> {
 pub(super) struct Candidate {
     dir: PathBuf,
     keep: HashSet<PathBuf>,
+    archive_id: String,
+    published: bool,
+}
+
+// The renderer can fail after rebuilding just some of the archives. Never
+// discard an older batch, or a batch referenced by an already renamed menu.
+impl Drop for Candidate {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        if let Ok(files) = fs::read_dir(self.dir.with_file_name("kernels")) {
+            let suffix = format!("-secrets.{}", self.archive_id);
+            for file in files.flatten() {
+                if file
+                    .file_name()
+                    .as_encoded_bytes()
+                    .ends_with(suffix.as_bytes())
+                {
+                    let _ = fs::remove_file(file.path());
+                }
+            }
+        }
+    }
 }
 
 impl Candidate {
@@ -179,25 +203,37 @@ impl Candidate {
                 _ => {}
             }
         }
+        let archive_id = fs::read_to_string("/proc/sys/kernel/random/uuid")?
+            .trim()
+            .to_owned();
+        ensure!(super::disk::is_uuid(&archive_id), "invalid archive ID");
+        let mut candidate = Self {
+            dir,
+            keep: HashSet::new(),
+            archive_id,
+            published: false,
+        };
         ensure!(
             std::process::Command::new(&contract.renderer)
+                .env("SEKKA_GRUB_ARCHIVE_ID", &candidate.archive_id)
                 .arg(top)
                 .status()?
                 .success(),
             "GRUB renderer failed"
         );
-        let keep = serde_json::from_slice(&fs::read(&manifest)?)?;
+        candidate.keep = serde_json::from_slice(&fs::read(&manifest)?)?;
         fs::remove_file(manifest)?;
         let cfg = fs::read_to_string(tmp)?;
-        verify(&cfg, top, &contract.boot_path, recovery)?;
-        Ok(Self { dir, keep })
+        verify(&cfg, top, &contract.boot_path, recovery, &candidate)?;
+        Ok(candidate)
     }
 
-    pub(super) fn publish(self) -> Result<()> {
+    pub(super) fn publish(mut self) -> Result<()> {
         // Make new payloads durable before selecting them, and the menu
         // durable before deleting anything that the old menu referenced.
         super::sync_boot(&self.dir)?;
         fs::rename(self.dir.join("grub.cfg.tmp"), self.dir.join("grub.cfg"))?;
+        self.published = true;
         fs::File::open(&self.dir)?.sync_all()?;
         let kernels = self.dir.with_file_name("kernels");
         let files = match fs::read_dir(kernels) {
@@ -218,13 +254,22 @@ impl Candidate {
     }
 }
 
-fn verify(cfg: &str, top: &Path, boot: &Path, recovery: Option<&Path>) -> Result<()> {
+fn verify(
+    cfg: &str,
+    top: &Path,
+    boot: &Path,
+    recovery: Option<&Path>,
+    candidate: &Candidate,
+) -> Result<()> {
     let mut entries = cfg.split("\nmenuentry ");
     let header = entries.next().context("missing GRUB header")?;
     ensure!(
         header.lines().any(|l| l.trim() == "set default=0"),
         "expected default GRUB entry 0"
     );
+    let verify_entry = |top: &Path, boot: &Path, entry: &str| {
+        verify_entry_in_store(top, boot, entry, Path::new("/nix/store"), candidate)
+    };
     verify_entry(
         top,
         boot,
@@ -239,10 +284,6 @@ fn verify(cfg: &str, top: &Path, boot: &Path, recovery: Option<&Path>) -> Result
         verify_entry(active, boot, entry).context("verifying recovery GRUB entry")?;
     }
     Ok(())
-}
-
-fn verify_entry(top: &Path, boot: &Path, entry: &str) -> Result<()> {
-    verify_entry_in_store(top, boot, entry, Path::new("/nix/store"))
 }
 
 // These paths are interpreted by GRUB on the root filesystem. A symlink or
@@ -291,7 +332,13 @@ fn verify_copy(boot: &Path, source: &Path, copied: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_entry_in_store(top: &Path, boot: &Path, entry: &str, store: &Path) -> Result<()> {
+fn verify_entry_in_store(
+    top: &Path,
+    boot: &Path,
+    entry: &str,
+    store: &Path,
+    candidate: &Candidate,
+) -> Result<()> {
     let mut lines = entry.lines().map(str::trim);
     let mut linux = lines
         .find(|line| line.starts_with("linux "))
@@ -324,6 +371,7 @@ fn verify_entry_in_store(top: &Path, boot: &Path, entry: &str, store: &Path) -> 
             copied.display()
         );
         if actual == copied {
+            ensure!(candidate.keep.contains(actual), "unretained copied {key}");
             verify_copy(boot, &source, &copied)
                 .with_context(|| format!("invalid copied {key} at {}", copied.display()))?;
         }
@@ -340,17 +388,11 @@ fn verify_entry_in_store(top: &Path, boot: &Path, entry: &str, store: &Path) -> 
             .context("invalid generation name")?;
         let word = initrds.next().context("missing initrd secrets archive")?;
         let archive = grub_path(word)?;
-        let prefix = format!("{generation}-secrets.");
+        let expected = boot
+            .join("kernels")
+            .join(format!("{generation}-secrets.{}", candidate.archive_id));
         ensure!(
-            archive.parent() == Some(boot.join("kernels").as_path())
-                && archive
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(|name| name.strip_prefix(&prefix))
-                    .is_some_and(|suffix| suffix.len() == 8
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+            archive == expected && candidate.keep.contains(archive),
             "wrong initrd secrets archive"
         );
         boot_payload(boot, archive)
@@ -394,7 +436,13 @@ mod entry_tests {
                 top.display(),
                 initrd.display()
             );
-            let valid = || verify_entry_in_store(top, boot, &entry, store).is_ok();
+            let candidate = Candidate {
+                dir: boot.join("grub"),
+                keep: HashSet::from([kernel.clone(), initrd.clone()]),
+                archive_id: "batch".into(),
+                published: false,
+            };
+            let valid = || verify_entry_in_store(top, boot, &entry, store, &candidate).is_ok();
             fs::copy(top.join("kernel"), &kernel).unwrap();
             fs::copy(top.join("initrd"), &initrd).unwrap();
             assert!(valid());
@@ -421,8 +469,16 @@ mod entry_tests {
                 "linux {0}/kernel init={0}/init\ninitrd {0}/initrd",
                 top.display()
             );
+            let archive = boot.join("kernels/generation-secrets.batch");
+            let candidate = Candidate {
+                dir: boot.join("grub"),
+                keep: HashSet::from([archive.clone()]),
+                archive_id: "batch".into(),
+                published: false,
+            };
             let valid = |tail: &str| {
-                verify_entry_in_store(top, boot, &format!("{entry}{tail}"), store).is_ok()
+                verify_entry_in_store(top, boot, &format!("{entry}{tail}"), store, &candidate)
+                    .is_ok()
             };
             assert!(valid(""));
             let appender = top.join("append-initrd-secrets");
@@ -431,7 +487,6 @@ mod entry_tests {
             fs::remove_file(&appender).unwrap();
             fs::write(&appender, "appender").unwrap();
             assert!(!valid(""));
-            let archive = boot.join("kernels/generation-secrets.AbC012_3");
             let extra = format!(" ($drive1){}", archive.display());
             assert!(!valid(&extra));
             fs::write(&archive, []).unwrap();

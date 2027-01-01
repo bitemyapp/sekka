@@ -214,6 +214,7 @@ let
             echo truncated > "$copied"
             refused "invalid copied initrd" "$next/bin/switch-to-configuration" boot
             test "$(sha256sum "$archive")" = "$saved_archive"
+            test "$(echo /boot/kernels/*-secrets*)" = "$archive"
             rm "$copied"
             mv /run/recovery-test /var/lib/recovery-test
             "$next/bin/switch-to-configuration" boot
@@ -254,7 +255,7 @@ let
               renderer=$(jq -er '."computer.sekka.boot.v1".renderer' "$current/boot.json")
               mv /boot/grub/state /run/grub-state
               rm /boot/grub/grub.cfg
-              NIXOS_INSTALL_BOOTLOADER=1 "$renderer" "$current"
+              SEKKA_GRUB_ARCHIVE_ID=$(cat /proc/sys/kernel/random/uuid) NIXOS_INSTALL_BOOTLOADER=1 "$renderer" "$current"
               grep -Fq 'sekka-recovery' /boot/grub/grub.cfg.tmp
               test ! -e /boot/grub/grub.cfg
               test ! -e /boot/grub/state

@@ -35,7 +35,7 @@ Part of the [implicit state machine catalog](../implicit-state-machines.md), whi
 ### YUK-08 — Helper cancellation phase (Working / Stopping / Committed)
 - **Where:** `apps/yukimi/yukimi-helper/src/main.rs:83` (`STATE: (Phase, Option<u32>)`), `:74` (`enum Phase`), `:84` (`INTERRUPTED`)
 - **Encoding:** process-global mutex of phase and current child pid (partially explicit); an async-signal flag polled every 50 ms; a stdin-EOF thread; the low-space watcher's `done`/`low` flags
-- **States:** `Working` → `Stopping` | `Committed`; Committed absorbs stops; pid is Some only while `wait()` runs a child
+- **States:** `Working` → `Stopping` | `Committed`; Committed defers stops until the critical section finishes; pid is Some only while `wait()` runs a child
 - **Transitions:** `stop()` Working→Stopping and SIGTERM to the child (`apps/yukimi/yukimi-helper/src/main.rs:90-100`), called from the signal poll (`:116-123`), stdin EOF (`:132-136`) and low space (`:454-457`); `commit()` Working→Committed or Err when Stopping (`:145-152`), called at `:969`, `:1030`, `:1106`; `wait()` refuses when Stopping, records the pid, checks again after (`:155-169`); the client process reuses the same static to remember a cancel (`apps/yukimi/yukimi-helper/src/transaction.rs:91`)
 - **Hazards:** a stop is only observed at `wait()` boundaries, so in-process steps (file writes, `copy_configuration`) carry on after it; the pid is cleared after `wait_with_output` (`apps/yukimi/yukimi-helper/src/main.rs:165-166`), leaving a recycled-pid window; one static means "phase" in the worker and "cancel requested" in the client; the low-space stop is reported as "Nothing was changed" although `Backup::restore` ignores write errors
 - **Reify:** High — privileged process, three threads and a signal handler mutate it, and it decides whether the configuration is restored
@@ -53,8 +53,10 @@ refusal restores staged edits and leaves the profile, snapshots and receipt
 intact. Backup and restoration errors are reported.
 
 After commit the helper publishes the previous snapshot and writes an
-activating receipt. A managed operation retains a recovery journal and GC
-roots across profile selection, activation and verification. It releases
+activating receipt. Native and managed operations retain a recovery journal
+and GC roots across profile selection, activation and verification. The
+worker stages the selected snapshot before switching so later edits stay
+distinguishable, publishes it after success, and releases
 them after writing the final receipt. Pre-commit file changes still live
 outside that journal. Power loss during staging can leave edits behind.
 The [root channel update hazard](reproductions.md#yuk-09) remains open.
@@ -90,7 +92,8 @@ provider for an installation plan before committing.
 - Explicit deletion and age-based cleanup protect the victims before
   removing their links. The selected provider refreshes the menu before
   saved choices are pruned and roots released. GC is cancellable again
-  after those steps. Pure GC leaves the bootloader alone.
+  after those steps. Stopping during a refresh skips the subsequent GC.
+  Pure GC leaves the bootloader alone.
 - An interrupted commit may leave a partially changed profile, configuration
   or menu. A recovery directory blocks another mutation pending [administrator
   review](../../DEVELOPERS.md#rollback-and-recovery). Running a pre-contract
