@@ -1,0 +1,15 @@
+[package]
+name = "sekka-grub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+publish = false
+description = "Plan and install Genkan's BIOS boot loader"
+
+[dependencies]
+anyhow = "=1.0.100"
+libc = "=0.2.177"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+sha2 = "=0.10.9"
