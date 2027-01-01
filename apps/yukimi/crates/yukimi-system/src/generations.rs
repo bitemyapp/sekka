@@ -10,6 +10,26 @@ use std::path::{Path, PathBuf};
 
 use yukimi_store::StorePath;
 
+/// NixOS gives each specialisation its own toplevel, but the parent
+/// generation owns its menu entry and keeps it reachable by the collector.
+pub fn includes(target: &Path, system: Option<&Path>) -> std::io::Result<bool> {
+    let Some(system) = system else { return Ok(false) };
+    if target == system {
+        return Ok(true);
+    }
+    let children = match std::fs::read_dir(target.join("specialisation")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for child in children {
+        if std::fs::read_link(child?.path())? == system {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The system profile.
 pub const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
 
@@ -74,7 +94,7 @@ pub fn list(profile: &Path, booted: Option<&str>) -> Vec<Generation> {
             Some(Generation {
                 current: current.as_deref() == Some(file.as_str()),
                 active: false,
-                booted: booted == Some(target.as_str()),
+                booted: includes(Path::new(target.as_str()), booted.map(Path::new)).unwrap_or(false),
                 number,
                 link,
                 target,
@@ -97,7 +117,7 @@ pub fn system() -> Vec<Generation> {
     let active = std::fs::canonicalize("/run/current-system").ok();
     let mut generations = list(Path::new(SYSTEM_PROFILE), booted.as_deref());
     for g in &mut generations {
-        g.active = active.as_deref() == Some(Path::new(g.target.as_str()));
+        g.active = includes(Path::new(g.target.as_str()), active.as_deref()).unwrap_or(false);
     }
     generations
 }
