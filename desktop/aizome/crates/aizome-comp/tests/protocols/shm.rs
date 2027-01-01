@@ -11,7 +11,7 @@ fn releases(buffer: &wl_buffer::WlBuffer) -> usize {
 
 /// The client no longer sees events after destroy. Check the server trace
 /// for a stray release before wl_display.delete_id (Rust and libwayland backends).
-fn destroy_released(c: &Compositor, a: &mut Client, buffer: wl_buffer::WlBuffer) {
+fn destroy_traced(c: &Compositor, a: &mut Client, buffer: wl_buffer::WlBuffer) {
     let id = buffer.id().protocol_id();
     let rust = format!("-> wl_buffer@{id}.release()");
     let sys = format!("-> wl_buffer#{id}.release()");
@@ -36,6 +36,12 @@ fn failed_upload_keeps_the_buffer_until_replacement_gles() {
     a.surface.commit();
     a.roundtrip();
     assert_eq!(releases(&wide), 0, "failed upload still owns its read");
+
+    // A lazy draw retries the upload. The same GL limit still applies.
+    c.settle();
+    let _ = c.screenshot();
+    a.roundtrip();
+    assert_eq!(releases(&wide), 0, "failed retry still owns its read");
 
     let replacement = a.buffer(300, 200, 0xcc6622);
     a.surface.attach(Some(&replacement), 0, 0);
@@ -104,8 +110,8 @@ fn shm_formats_and_release(renderer_name: &str) {
     assert_eq!(releases(&b1), 2, "one release per use");
     assert_eq!(releases(&b2), 1, "no second release on unmap");
 
-    destroy_released(&c, &mut a, b1);
-    destroy_released(&c, &mut a, b2);
+    destroy_traced(&c, &mut a, b1);
+    destroy_traced(&c, &mut a, b2);
 }
 
 #[test]
@@ -1277,6 +1283,7 @@ fn reused_subsurface_buffer_released_after_unmap_pixman() {
 fn reused_subsurface_buffer_copied_again(renderer_name: &str, between: bool) {
     let (c, current) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let mid = a.compositor.create_surface(&a.qh, ());
     let _mid_sub = subcompositor.get_subsurface(&mid, &a.surface, &a.qh, ());
@@ -1316,6 +1323,8 @@ fn reused_subsurface_buffer_copied_again(renderer_name: &str, between: bool) {
     assert_eq!(step(&b, false), before, "the skipped reuse stays in use");
     let copied = before + current;
     assert_eq!(step(&b, true), copied, "one release when the copy ends both uses");
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "remapped child image");
     let replaced = before + 1;
     assert_eq!(step(&other, true), replaced, "replacement: nothing owed under GLES, one for the run under pixman");
 
@@ -1382,7 +1391,7 @@ fn independent_children(c: &Compositor, current: usize) {
     left.destroy();
     a.roundtrip();
     assert_eq!(releases(&other), 1);
-    destroy_released(c, &mut a, shared);
+    destroy_traced(c, &mut a, shared);
 }
 
 /// Both children commit the same buffer before one parent commit. Even
@@ -1440,7 +1449,7 @@ fn synchronized_children(c: &Compositor, current: usize) {
     right.destroy();
     a.roundtrip();
     assert_eq!(releases(&shared), current + 1, "both children destroyed");
-    destroy_released(c, &mut a, shared);
+    destroy_traced(c, &mut a, shared);
 }
 
 /// Wayland leaves release delivery unspecified for a buffer shared across
@@ -1593,25 +1602,39 @@ fn wait_shm_pools(c: &Compositor, want: (usize, usize), what: &str) {
 /// the cached buffer must not retain its pool after its destroy callback
 /// has already run. Destroying after the parent's commit is the control.
 fn destroyed_subsurface_buffer_pools_freed(renderer_name: &str, destroy_before_parent: bool) {
-    let (c, _) = start_with_renderer(renderer_name);
+    let (c, current) = start_with_renderer_env(renderer_name, &[("WAYLAND_DEBUG", "server")]);
     let mut a = Client::new(&c, "org.example.probe");
     let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let child = a.compositor.create_surface(&a.qh, ());
     let sub = subcompositor.get_subsurface(&child, &a.surface, &a.qh, ());
+    let w = c.window("org.example.probe").unwrap();
     let baseline = client_shm_pools(&c);
-    for _ in 0..8 {
-        let b = a.buffer(60, 40, 0x22aa44);
+    for i in 0..8 {
+        let color = if i % 2 == 0 { 0x22aa44 } else { 0xaa2244 };
+        let b = a.buffer(60, 40, color);
         child.attach(Some(&b), 0, 0);
         child.damage_buffer(0, 0, 60, 40);
         child.commit();
-        if destroy_before_parent {
-            b.destroy();
-        }
-        a.surface.commit();
         if !destroy_before_parent {
-            b.destroy();
+            a.surface.commit();
         }
         a.roundtrip();
+        let check = || {
+            c.settle();
+            let img = c.screenshot();
+            assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(color), "committed child pixels");
+        };
+        if !destroy_before_parent {
+            // Force Pixman to create the alias before wl_buffer.destroy.
+            check();
+        }
+        assert_eq!(releases(&b), if destroy_before_parent { 0 } else { current });
+        destroy_traced(&c, &mut a, b);
+        if destroy_before_parent {
+            a.surface.commit();
+            a.roundtrip();
+        }
+        check();
     }
     sub.destroy();
     child.destroy();
