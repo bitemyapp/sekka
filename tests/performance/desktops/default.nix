@@ -20,6 +20,7 @@ let
       superluminal
       tracy
       uta
+      sekka-edu
       ;
   };
   inputs = flake.inputs // components;

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The application catalog, searchable. Selection rules mirror the helper's
-//! parser: Rustup requires the build tools, and proprietary choices need the
-//! unfree-software permission from the Desktop page.
+//! parser: apps that declare `requires` select and lock their required
+//! companions, and proprietary choices need the unfree-software permission
+//! from the Desktop page.
 use super::sections;
 use crate::app::{Genkan, Msg};
 use aizome_kit::column;
@@ -9,14 +10,24 @@ use aizome_kit::prelude::*;
 use aizome_kit::widgets::layout::{column as column_of, row as row_of};
 use calamares_nixos::applications;
 
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [head @ .., last] => format!("{}, and {last}", head.join(", ")),
+    }
+}
+
 pub fn page(app: &Genkan) -> Element<Msg> {
+    let catalog = applications::catalog();
     let query = app.app_query.trim().to_lowercase();
     let required = app.required_apps();
     let selected = app.apps.iter().filter(|on| **on).count();
     let count = match selected {
-        0 => "No applications selected · Rustup also selects Development build tools".into(),
-        1 => "1 application selected · Rustup also selects Development build tools".into(),
-        n => format!("{n} applications selected · Rustup also selects Development build tools"),
+        0 => "No applications selected".into(),
+        1 => "1 application selected".into(),
+        n => format!("{n} applications selected"),
     };
     let intro = column![
         text("Choose applications to have ready after installation. The installer reuses software on the media and downloads anything missing. Applications marked “Internet required” are not included on the media.")
@@ -32,7 +43,7 @@ pub fn page(app: &Genkan) -> Element<Msg> {
     .width(Fill);
 
     let mut groups: Vec<(String, Vec<Element<Msg>>)> = Vec::new();
-    for (index, item) in applications::catalog().iter().enumerate() {
+    for (index, item) in catalog.iter().enumerate() {
         let haystack =
             format!("{} {} {}", item.name, item.description, item.category).to_lowercase();
         if !haystack.contains(&query) {
@@ -57,7 +68,21 @@ pub fn page(app: &Genkan) -> Element<Msg> {
             control.push(badge("Proprietary").role(Role::Warning).into());
         }
         if !item.requires.is_empty() {
-            control.push(badge("Adds build tools").role(Role::Violet).into());
+            let names: Vec<&str> = item
+                .requires
+                .iter()
+                .map(|id| {
+                    catalog
+                        .iter()
+                        .find(|other| other.id == *id)
+                        .map_or(id.as_str(), |other| other.name.as_str())
+                })
+                .collect();
+            control.push(
+                badge(format!("Adds {}", join_names(&names)))
+                    .role(Role::Violet)
+                    .into(),
+            );
         }
         let mut check = checkbox("", app.apps[index])
             .on_toggle(move |on| Msg::ToggleApp(index, on))
@@ -65,7 +90,10 @@ pub fn page(app: &Genkan) -> Element<Msg> {
             .label(item.name.clone())
             .id(format!("app-{}", item.id));
         if needed {
-            check = check.tooltip("Required by Rustup. Deselect Rustup to make this optional.");
+            let by = join_names(&app.requiring_apps(&item.id));
+            check = check.tooltip(format!(
+                "Required by {by}. Deselect {by} to make this optional."
+            ));
         } else if blocked {
             check = check
                 .tooltip("Allow unfree software on the Desktop page to select this application.");

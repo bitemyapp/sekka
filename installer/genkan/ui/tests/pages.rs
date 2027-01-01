@@ -200,6 +200,55 @@ fn rustup_brings_the_build_tools() {
 }
 
 #[test]
+fn edutainment_apps_bring_and_lock_sekka_kids() {
+    let (mut h, w) = open("applications");
+    let catalog = applications::catalog();
+    let kids = catalog
+        .iter()
+        .position(|app| app.id == "sekka-kids")
+        .unwrap();
+    let anzan = catalog.iter().position(|app| app.id == "anzan").unwrap();
+    let ondoku = catalog.iter().position(|app| app.id == "ondoku").unwrap();
+
+    h.send(Msg::AppSearch("Edutainment".into()));
+    assert!(says(&h, w, "Edutainment"));
+    assert!(h.find_id(w, "app-sekka-kids").is_some());
+    assert!(h.find_id(w, "app-anzan").is_some());
+    assert!(h.find_id(w, "app-ondoku").is_some());
+    assert!(h.texts(w).iter().any(|text| text == "Adds Sekka Kids"));
+
+    h.send(Msg::ToggleApp(anzan, true));
+    assert!(h.program().apps[kids]);
+    assert_eq!(h.program().requiring_apps("sekka-kids"), ["Anzan"]);
+    h.send(Msg::ToggleApp(kids, false));
+    assert!(
+        h.program().apps[kids],
+        "Sekka Kids stays selected while Anzan is selected"
+    );
+
+    h.send(Msg::ToggleApp(ondoku, true));
+    assert_eq!(
+        h.program().requiring_apps("sekka-kids"),
+        ["Anzan", "Ondoku"]
+    );
+    h.send(Msg::ToggleApp(anzan, false));
+    assert!(
+        h.program().apps[kids],
+        "Sekka Kids stays selected while Ondoku is selected"
+    );
+    h.send(Msg::ToggleApp(kids, false));
+    assert!(h.program().apps[kids]);
+
+    h.send(Msg::ToggleApp(ondoku, false));
+    assert!(h.program().requiring_apps("sekka-kids").is_empty());
+    h.send(Msg::ToggleApp(kids, false));
+    assert!(
+        !h.program().apps[kids],
+        "Sekka Kids can be deselected once no edutainment app needs it"
+    );
+}
+
+#[test]
 fn searching_narrows_the_catalog() {
     let (mut h, w) = open("applications");
     h.send(Msg::AppSearch("no application is called this".into()));

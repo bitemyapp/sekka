@@ -1,0 +1,458 @@
+--- a/crates/sekka-voice/src/kokoro.rs
++++ b/crates/sekka-voice/src/kokoro.rs
+@@ -2,13 +2,18 @@
+ //! when the voice starts rather than linked: a build needs neither, and
+ //! without them the voice falls back to espeak-ng.
+ //!
+-//! The structures are sherpa-onnx 1.13's (`sherpa-onnx/c-api/c-api.h`).
+-//! sherpa-onnx adds new models' settings at the ends of them, so each is
+-//! handed over with zeroed room after it, which a later version reads as
+-//! "not used"; a version other than 1.13 isn't used at all.
+-
+-use std::ffi::{CStr, CString, c_char, c_void};
+-use std::path::Path;
++//! Supports both sherpa-onnx 1.13's and 2.0's C ABI (`sherpa-onnx/c-api/c-api.h`).
++//! sherpa-onnx 2.0 added `lexicon` to `SherpaOnnxOfflineTtsKittenModelConfig`
++//! (shifting later fields of `ModelConfig` and `Config` by 8 bytes) and
++//! deprecated `data_dir` (internal espeak-ng) in favor of pre-phonemized
++//! Unicode codepoints in `SherpaOnnxGenerationConfig`. Under 2.0, text is
++//! phonemized into IPA codepoints with `espeak-ng`, keeping OOV words and
++//! punctuation intonation working without depending on 1.13.
++
++use std::ffi::{CStr, CString, OsString, c_char, c_void};
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::process::{Command, Stdio};
+ 
+ type Str = *const c_char;
+ 
+@@ -49,12 +54,22 @@
+ }
+ 
+ #[repr(C)]
+-struct Kitten {
++struct KittenV1 {
++    model: Str,
++    voices: Str,
++    tokens: Str,
++    data_dir: Str,
++    length_scale: f32,
++}
++
++#[repr(C)]
++struct KittenV2 {
+     model: Str,
+     voices: Str,
+     tokens: Str,
+     data_dir: Str,
+     length_scale: f32,
++    lexicon: Str,
+ }
+ 
+ #[repr(C)]
+@@ -95,22 +110,45 @@
+ }
+ 
+ #[repr(C)]
+-struct ModelConfig {
++struct ModelConfigV1 {
++    vits: Vits,
++    num_threads: i32,
++    debug: i32,
++    provider: Str,
++    matcha: Matcha,
++    kokoro: KokoroConfig,
++    kitten: KittenV1,
++    zipvoice: Zipvoice,
++    pocket: Pocket,
++    supertonic: Supertonic,
++}
++
++#[repr(C)]
++struct ModelConfigV2 {
+     vits: Vits,
+     num_threads: i32,
+     debug: i32,
+     provider: Str,
+     matcha: Matcha,
+     kokoro: KokoroConfig,
+-    kitten: Kitten,
++    kitten: KittenV2,
+     zipvoice: Zipvoice,
+     pocket: Pocket,
+     supertonic: Supertonic,
+ }
+ 
+ #[repr(C)]
+-struct Config {
+-    model: ModelConfig,
++struct ConfigV1 {
++    model: ModelConfigV1,
++    rule_fsts: Str,
++    max_num_sentences: i32,
++    rule_fars: Str,
++    silence_scale: f32,
++}
++
++#[repr(C)]
++struct ConfigV2 {
++    model: ModelConfigV2,
+     rule_fsts: Str,
+     max_num_sentences: i32,
+     rule_fars: Str,
+@@ -128,6 +166,13 @@
+     reference_text: Str,
+     num_steps: i32,
+     extra: Str,
++    // Added in sherpa-onnx 2.0 (left zero/null under 1.13).
++    phoneme_codepoints: *const i32,
++    phoneme_codepoints_lens: *const i32,
++    phoneme_codepoints_num_sentences: i32,
++    tokens: *const Str,
++    tokens_lens: *const i32,
++    tokens_num_sentences: i32,
+ }
+ 
+ #[repr(C)]
+@@ -154,10 +199,16 @@
+     }
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Abi {
++    V1_13,
++    V2_0,
++}
++
+ type Progress = Option<unsafe extern "C" fn(*const f32, i32, f32, *mut c_void) -> i32>;
+ 
+ struct Api {
+-    create: unsafe extern "C" fn(*const Config) -> *const c_void,
++    create: unsafe extern "C" fn(*const c_void) -> *const c_void,
+     destroy: unsafe extern "C" fn(*const c_void),
+     generate:
+         unsafe extern "C" fn(*const c_void, Str, *const GenerationConfig, Progress, *mut c_void) -> *const Generated,
+@@ -179,6 +230,122 @@
+     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
+ }
+ 
++/// Split text into sentences of `(clause, trailing_punctuation)` pairs so
++/// `espeak-ng --ipa` can phonemize each clause while keeping punctuation
++/// tokens (`.`, `!`, `?`, `,`, `;`, `:`, `—`, `…`) for Kokoro's prosody.
++fn split_sentences(text: &str) -> Vec<Vec<(String, Option<char>)>> {
++    let chars: Vec<char> = text.chars().collect();
++    let mut sentences: Vec<Vec<(String, Option<char>)>> = Vec::new();
++    let mut sentence: Vec<(String, Option<char>)> = Vec::new();
++    let mut buf = String::new();
++    let mut i = 0;
++    let push_clause = |sentence: &mut Vec<(String, Option<char>)>, buf: &mut String, punct: Option<char>| {
++        let clause = buf.trim();
++        if clause.chars().any(char::is_alphanumeric) {
++            sentence.push((clause.to_owned(), punct));
++        }
++        buf.clear();
++    };
++    while i < chars.len() {
++        let ch = chars[i];
++        let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
++        let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
++        match ch {
++            '.' if !(prev_digit && next_digit) => {
++                let mut dots = 1;
++                while i + dots < chars.len() && chars[i + dots] == '.' {
++                    dots += 1;
++                }
++                let punct = if dots >= 2 { '…' } else { '.' };
++                push_clause(&mut sentence, &mut buf, Some(punct));
++                if !sentence.is_empty() {
++                    sentences.push(std::mem::take(&mut sentence));
++                }
++                i += dots;
++            }
++            '!' | '?' | '…' => {
++                push_clause(&mut sentence, &mut buf, Some(ch));
++                if !sentence.is_empty() {
++                    sentences.push(std::mem::take(&mut sentence));
++                }
++                i += 1;
++            }
++            '\n' | '\r' => {
++                push_clause(&mut sentence, &mut buf, None);
++                if !sentence.is_empty() {
++                    sentences.push(std::mem::take(&mut sentence));
++                }
++                i += 1;
++            }
++            ',' if !(prev_digit && next_digit) => {
++                push_clause(&mut sentence, &mut buf, Some(','));
++                i += 1;
++            }
++            ';' | ':' | '—' => {
++                push_clause(&mut sentence, &mut buf, Some(ch));
++                i += 1;
++            }
++            _ => {
++                buf.push(ch);
++                i += 1;
++            }
++        }
++    }
++    push_clause(&mut sentence, &mut buf, None);
++    if !sentence.is_empty() {
++        sentences.push(sentence);
++    }
++    sentences
++}
++
++fn run_espeak(espeak: &Path, data_dir: Option<&Path>, input: &str) -> Option<Vec<String>> {
++    let mut cmd = Command::new(espeak);
++    cmd.args(["-q", "--ipa", "-v", "en-us"]);
++    if let Some(dir) = data_dir {
++        let mut flag = OsString::from("--path=");
++        flag.push(dir.as_os_str());
++        cmd.arg(flag);
++    }
++    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
++    let mut child = cmd.spawn().ok()?;
++    if let Some(mut stdin) = child.stdin.take() {
++        stdin.write_all(input.as_bytes()).ok()?;
++        if !input.ends_with('\n') {
++            stdin.write_all(b"\n").ok()?;
++        }
++    }
++    let out = child.wait_with_output().ok()?;
++    if !out.status.success() {
++        return None;
++    }
++    let text = String::from_utf8(out.stdout).ok()?;
++    Some(text.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect())
++}
++
++fn espeak_ipa(espeak: &Path, data_dir: &Path, input: &str) -> Option<Vec<String>> {
++    if data_dir.join("espeak-ng-data").is_dir()
++        && let Some(lines) = run_espeak(espeak, Some(data_dir), input)
++    {
++        return Some(lines);
++    }
++    run_espeak(espeak, None, input)
++}
++
++fn phonemize_clauses(espeak: &Path, data_dir: &Path, clauses: &[&str]) -> Option<Vec<String>> {
++    let joined = clauses.join("\n");
++    if let Some(lines) = espeak_ipa(espeak, data_dir, &joined)
++        && lines.len() == clauses.len()
++    {
++        return Some(lines);
++    }
++    let mut out = Vec::with_capacity(clauses.len());
++    for clause in clauses {
++        let lines = espeak_ipa(espeak, data_dir, clause)?;
++        out.push(lines.join(" "));
++    }
++    Some(out)
++}
++
+ /// Where Kokoro's files are: `model.onnx`, `voices.bin`, `tokens.txt`,
+ /// `lexicon-us-en.txt` and `espeak-ng-data`.
+ pub fn model_ready(dir: &Path) -> bool {
+@@ -191,9 +358,12 @@
+ /// it (sherpa-onnx's handle isn't shared).
+ pub struct Kokoro {
+     api: Api,
++    abi: Abi,
+     tts: *const c_void,
+     speaker: i32,
+     speed: f32,
++    data_dir: PathBuf,
++    espeak: Option<PathBuf>,
+ }
+ 
+ impl Kokoro {
+@@ -230,47 +400,111 @@
+         };
+         // SAFETY: the version is a static NUL-terminated string.
+         let v = unsafe { CStr::from_ptr(version()) }.to_string_lossy().into_owned();
+-        if !v.starts_with("1.13.") {
+-            return Err(format!("sherpa-onnx {v}, and the voice knows 1.13's interface"));
+-        }
++        let abi = if v.starts_with("1.13.") {
++            Abi::V1_13
++        } else if v.starts_with("2.0.") {
++            Abi::V2_0
++        } else {
++            return Err(format!("sherpa-onnx {v}, and the voice knows 1.13 and 2.0's interfaces"));
++        };
+         let files = ["model.onnx", "voices.bin", "tokens.txt", "espeak-ng-data", "lexicon-us-en.txt"]
+             .map(|f| c(&dir.join(f)))
+             .into_iter()
+             .collect::<Result<Vec<_>, _>>()?;
+         let provider = c"cpu";
+         let lang = c"en-us";
+-        let mut config = Roomy::<Config>::zeroed();
+-        let m = &mut config.inner.model;
+-        m.num_threads = threads;
+-        m.provider = provider.as_ptr();
+-        m.kokoro.model = files[0].as_ptr();
+-        m.kokoro.voices = files[1].as_ptr();
+-        m.kokoro.tokens = files[2].as_ptr();
+-        m.kokoro.data_dir = files[3].as_ptr();
+-        m.kokoro.lexicon = files[4].as_ptr();
+-        m.kokoro.lang = lang.as_ptr();
+-        m.kokoro.length_scale = 1.0;
+-        config.inner.max_num_sentences = 1;
+-        config.inner.silence_scale = 0.2;
+         // SAFETY: config and the strings it points to live until create
+         // returns; sherpa-onnx copies what it keeps.
+-        let tts = unsafe { (api.create)(&config.inner) };
++        let tts = match abi {
++            Abi::V1_13 => {
++                let mut config = Roomy::<ConfigV1>::zeroed();
++                let m = &mut config.inner.model;
++                m.num_threads = threads;
++                m.provider = provider.as_ptr();
++                m.kokoro.model = files[0].as_ptr();
++                m.kokoro.voices = files[1].as_ptr();
++                m.kokoro.tokens = files[2].as_ptr();
++                m.kokoro.data_dir = files[3].as_ptr();
++                m.kokoro.lexicon = files[4].as_ptr();
++                m.kokoro.lang = lang.as_ptr();
++                m.kokoro.length_scale = 1.0;
++                config.inner.max_num_sentences = 1;
++                config.inner.silence_scale = 0.2;
++                unsafe { (api.create)((&raw const config.inner).cast()) }
++            }
++            Abi::V2_0 => {
++                let mut config = Roomy::<ConfigV2>::zeroed();
++                let m = &mut config.inner.model;
++                m.num_threads = threads;
++                m.provider = provider.as_ptr();
++                m.kokoro.model = files[0].as_ptr();
++                m.kokoro.voices = files[1].as_ptr();
++                m.kokoro.tokens = files[2].as_ptr();
++                m.kokoro.lexicon = files[4].as_ptr();
++                m.kokoro.length_scale = 1.0;
++                config.inner.max_num_sentences = 1;
++                config.inner.silence_scale = 0.2;
++                unsafe { (api.create)((&raw const config.inner).cast()) }
++            }
++        };
+         if tts.is_null() {
+             return Err(format!("sherpa-onnx couldn't load Kokoro from {}", dir.display()));
+         }
+-        Ok(Kokoro { api, tts, speaker, speed })
++        let espeak = crate::which("espeak-ng").or_else(|| crate::which("espeak"));
++        Ok(Kokoro { api, abi, tts, speaker, speed, data_dir: dir.to_path_buf(), espeak })
++    }
++
++    fn phonemize(&self, text: &str) -> Option<(Vec<i32>, Vec<i32>)> {
++        let espeak = self.espeak.as_deref()?;
++        let sentences = split_sentences(text);
++        let clauses: Vec<&str> = sentences.iter().flat_map(|s| s.iter().map(|(clause, _)| clause.as_str())).collect();
++        if clauses.is_empty() {
++            return None;
++        }
++        let ipas = phonemize_clauses(espeak, &self.data_dir, &clauses)?;
++        let mut ipa_iter = ipas.into_iter();
++        let mut codepoints = Vec::new();
++        let mut lens = Vec::new();
++        for sentence in sentences {
++            let mut combined = String::new();
++            for (_, punct) in &sentence {
++                let ipa = ipa_iter.next().unwrap_or_default();
++                if ipa.is_empty() {
++                    continue;
++                }
++                if !combined.is_empty() {
++                    combined.push(' ');
++                }
++                combined.push_str(&ipa);
++                if let Some(p) = punct {
++                    combined.push(*p);
++                }
++            }
++            let count = combined.chars().count();
++            if count > 0 {
++                codepoints.extend(combined.chars().map(|ch| ch as i32));
++                lens.push(i32::try_from(count).ok()?);
++            }
++        }
++        (!lens.is_empty()).then_some((codepoints, lens))
+     }
+ 
+     /// `text` spoken: mono samples from -1 to 1, and their rate.
+     pub fn speak(&self, text: &str) -> Option<(Vec<f32>, u32)> {
+-        let text = CString::new(text.replace('\0', " ")).ok()?;
++        let c_text = CString::new(text.replace('\0', " ")).ok()?;
++        let phonemes = (self.abi == Abi::V2_0).then(|| self.phonemize(text)).flatten();
+         let mut g = Roomy::<GenerationConfig>::zeroed();
+         g.inner.silence_scale = 0.2;
+         g.inner.speed = self.speed;
+         g.inner.sid = self.speaker;
+-        // SAFETY: tts is live (dropped only with self), text and g outlive
+-        // the call, and no progress callback is given.
+-        let audio = unsafe { (self.api.generate)(self.tts, text.as_ptr(), &g.inner, None, std::ptr::null_mut()) };
++        if let Some((ref codepoints, ref lens)) = phonemes {
++            g.inner.phoneme_codepoints = codepoints.as_ptr();
++            g.inner.phoneme_codepoints_lens = lens.as_ptr();
++            g.inner.phoneme_codepoints_num_sentences = i32::try_from(lens.len()).ok()?;
++        }
++        // SAFETY: tts is live (dropped only with self), c_text, g, and any
++        // phoneme buffers outlive the call, and no progress callback is given.
++        let audio = unsafe { (self.api.generate)(self.tts, c_text.as_ptr(), &g.inner, None, std::ptr::null_mut()) };
+         if audio.is_null() {
+             return None;
+         }
+@@ -308,13 +542,50 @@
+     fn structures_are_the_headers() {
+         assert_eq!(std::mem::size_of::<Vits>(), 56);
+         assert_eq!(std::mem::size_of::<KokoroConfig>(), 64);
+-        assert_eq!(std::mem::size_of::<Kitten>(), 40);
++        assert_eq!(std::mem::size_of::<KittenV1>(), 40);
++        assert_eq!(std::mem::size_of::<KittenV2>(), 48);
+         assert_eq!(std::mem::size_of::<Zipvoice>(), 64);
+         assert_eq!(std::mem::size_of::<Pocket>(), 64);
+         assert_eq!(std::mem::size_of::<Supertonic>(), 56);
+-        assert_eq!(std::mem::offset_of!(ModelConfig, matcha), 72);
+-        assert_eq!(std::mem::offset_of!(ModelConfig, kokoro), 72 + 56);
++        assert_eq!(std::mem::offset_of!(ModelConfigV1, matcha), 72);
++        assert_eq!(std::mem::offset_of!(ModelConfigV1, kokoro), 72 + 56);
++        assert_eq!(std::mem::offset_of!(ModelConfigV2, matcha), 72);
++        assert_eq!(std::mem::offset_of!(ModelConfigV2, kokoro), 72 + 56);
++        assert_eq!(std::mem::offset_of!(ModelConfigV2, zipvoice), std::mem::offset_of!(ModelConfigV1, zipvoice) + 8);
++        assert_eq!(std::mem::offset_of!(ConfigV2, max_num_sentences), std::mem::offset_of!(ConfigV1, max_num_sentences) + 8);
+         assert_eq!(std::mem::offset_of!(GenerationConfig, reference_audio), 16);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, phoneme_codepoints), 56);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, phoneme_codepoints_lens), 64);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, phoneme_codepoints_num_sentences), 72);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, tokens), 80);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, tokens_lens), 88);
++        assert_eq!(std::mem::offset_of!(GenerationConfig, tokens_num_sentences), 96);
++        assert_eq!(std::mem::size_of::<GenerationConfig>(), 104);
+         assert_eq!(std::mem::size_of::<Generated>(), 16);
+     }
++
++    #[test]
++    fn splits_sentences_preserving_punctuation_and_numbers() {
++        assert_eq!(split_sentences("Show me seven."), vec![vec![("Show me seven".into(), Some('.'))]]);
++        assert_eq!(
++            split_sentences("Hooray! Three stars! You lit lantern four!"),
++            vec![
++                vec![("Hooray".into(), Some('!'))],
++                vec![("Three stars".into(), Some('!'))],
++                vec![("You lit lantern four".into(), Some('!'))],
++            ]
++        );
++        assert_eq!(
++            split_sentences("You red it, Foomee!"),
++            vec![vec![("You red it".into(), Some(',')), ("Foomee".into(), Some('!'))]]
++        );
++        assert_eq!(
++            split_sentences("Wait... really? Yes, 3.5 and 1,000!"),
++            vec![
++                vec![("Wait".into(), Some('…'))],
++                vec![("really".into(), Some('?'))],
++                vec![("Yes".into(), Some(',')), ("3.5 and 1,000".into(), Some('!'))],
++            ]
++        );
++    }
+ }

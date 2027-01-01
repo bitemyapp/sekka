@@ -1083,11 +1083,42 @@ impl Yukimi {
             return;
         }
         let change = app_change(&self.model, app);
-        self.confirm(
-            format!("Install {}?", app.name),
+        let also: Vec<String> = app
+            .setting
+            .as_deref()
+            .map(|setting| {
+                let system = self.model.system_names();
+                let before = self.model.configured.settings.get(setting).cloned().unwrap_or_default();
+                let after = yukimi_system::catalog::with_requires(&self.model.catalog, setting, &before, &app.id);
+                after
+                    .into_iter()
+                    .filter(|id| *id != app.id && !before.contains(id))
+                    .filter_map(|id| {
+                        self.model
+                            .catalog
+                            .iter()
+                            .find(|other| other.id == id && other.setting.as_deref() == Some(setting))
+                            .filter(|other| !self.model.app_installed(other, &system))
+                            .map(|other| other.name.clone())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = if also.is_empty() {
             "It is installed for everyone on this computer. Yukimi changes the system configuration and builds the \
              new system, which asks for an administrator password. The current version stays in History."
-                .to_owned(),
+                .to_owned()
+        } else {
+            format!(
+                "Also installs {}. It is installed for everyone on this computer. Yukimi changes the system \
+                 configuration and builds the new system, which asks for an administrator password. The current \
+                 version stays in History.",
+                words(&also)
+            )
+        };
+        self.confirm(
+            format!("Install {}?", app.name),
+            body,
             "Install".to_owned(),
             Operation::ChangeSystem { change, what: app.name.clone(), adding: true },
             cx,
@@ -1123,6 +1154,13 @@ impl Yukimi {
             }
             Removal::App { setting, id, name } => {
                 let ids = model.configured.settings.get(&setting).cloned().unwrap_or_default();
+                let needed_by = yukimi_system::catalog::dependents(&model.catalog, &setting, &ids, &id);
+                if !needed_by.is_empty() {
+                    let names: Vec<String> = needed_by.into_iter().map(|a| a.name.clone()).collect();
+                    let by = words(&names);
+                    self.note(format!("{name} is required by {by}. Remove {by} first."), cx);
+                    return;
+                }
                 let ids = ids.into_iter().filter(|i| *i != id).collect();
                 (name, SystemChange { applications: Some((setting, ids)), ..SystemChange::default() })
             }
@@ -1516,12 +1554,8 @@ impl Default for Yukimi {
 /// a system catalog, otherwise `yukimi.nix`.
 pub fn app_change(model: &Model, app: &Application) -> SystemChange {
     if let Some(setting) = &app.setting {
-        let mut ids = model.configured.settings.get(setting).cloned().unwrap_or_default();
-        for id in std::iter::once(&app.id).chain(&app.requires) {
-            if !ids.contains(id) {
-                ids.push(id.clone());
-            }
-        }
+        let existing = model.configured.settings.get(setting).cloned().unwrap_or_default();
+        let ids = yukimi_system::catalog::with_requires(&model.catalog, setting, &existing, &app.id);
         return SystemChange { applications: Some((setting.clone(), ids)), ..SystemChange::default() };
     }
     let mine = &model.configured.yukimi;

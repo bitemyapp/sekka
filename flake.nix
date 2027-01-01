@@ -29,6 +29,14 @@
     url = "github:bitemyapp/uta/6281c579fa213294327afc8be5fdb6711b528925";
     flake = false;
   };
+  # Sekka Edu (Sekka Kids, Anzan and Ondoku), as source: Sekka builds it once
+  # against Aizome's kit, Sukumo and Koe from this checkout (nix/sekka-edu.nix),
+  # then wraps each app into its own package. Pinned by revision so the
+  # nightly's input update doesn't move it out from under desktop/aizome.
+  inputs.sekka-edu = {
+    url = "github:bitemyapp/sekka-edu/be963436ad9a640678d4e8e5b5daff7c3fe0d005";
+    flake = false;
+  };
 
   # Sekka's own packages, and numtide's for the AI applications, also
   # configured on Sekka systems by installer/genkan/rust/system/binary-cache.nix
@@ -60,6 +68,7 @@
           superluminal
           tracy
           uta
+          sekka-edu
           ;
       };
       inputs = externalInputs // components;
@@ -263,7 +272,13 @@
         genkan = calamares;
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
-        inherit (inputs.catalog.packages.${system}) kakehashi uta;
+        inherit (inputs.catalog.packages.${system})
+          kakehashi
+          uta
+          sekka-kids
+          sekka-anzan
+          sekka-ondoku
+          ;
         # The release workflow's sandboxed runner (nix/runner.nix).
         runner = import ./nix/runner.nix {
           inherit pkgs;
@@ -538,6 +553,10 @@
         uta-installation = import ./nix/uta-installation-test.nix {
           inherit pkgs applicationCatalog installer;
           uta = self.packages.${system}.uta;
+        };
+        sekka-edu-installation = import ./nix/sekka-edu-installation-test.nix {
+          inherit pkgs applicationCatalog installer;
+          inherit (self.packages.${system}) sekka-kids sekka-anzan sekka-ondoku;
         };
         # Uta is third-party code: it runs here, in the build sandbox, not in
         # the workflows' jobs, which go on to hold the cache's secrets.

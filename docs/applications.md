@@ -1,6 +1,6 @@
 # Optional applications
 
-The installer presents 38 choices with checkboxes, categories, search and short
+The installer presents 41 choices with checkboxes, categories, search and short
 descriptions. fish is no longer one of them: it comes with Aizome
 (`calamares.fish`; see DEVELOPERS.md), and systems that chose it keep it.
 Firefox starts selected. Empty selection is supported. The review screen lists
@@ -27,6 +27,7 @@ pins were selected on 2026-10-04:
 | [bitemyapp/superluminal-nix-linux](https://github.com/bitemyapp/superluminal-nix-linux) | `eacbc06314c5c590e2cc74d95d082911759b59f0` (1.0.7705.679-alpha), added 2026-10-16 | Superluminal |
 | [bitemyapp/tracy-flake](https://github.com/bitemyapp/tracy-flake), forked from [Quince-Pie/tracy-flake](https://github.com/Quince-Pie/tracy-flake) | `1f0bf6eaee8e965848274caa7f4ab6d2ff877f97` (0.14.1), added 2026-10-16 | Tracy Profiler |
 | [bitemyapp/uta](https://github.com/bitemyapp/uta) | `6281c579fa213294327afc8be5fdb6711b528925`, updated 2026-11-05 | Uta for YouTube Music, with RustyPipe |
+| [bitemyapp/sekka-edu](https://github.com/bitemyapp/sekka-edu) | `be963436ad9a640678d4e8e5b5daff7c3fe0d005`, added 2026-12-29 | Sekka Kids, Anzan and Ondoku (Edutainment) |
 
 The AI definitions use upstream release artifacts or source and adapt them for
 NixOS. The ChatGPT and Claude entries package their official Linux applications;
@@ -144,6 +145,46 @@ Docker runs as the installed user's rootless service, with a persistent user
 manager and its socket selected in the user environment. The user is not added
 to the privileged `docker` group. Compose is installed with the engine.
 
+## Edutainment
+
+The **Edutainment** section in Genkan and Yukimi's Discover offers three
+first-party applications from [bitemyapp/sekka-edu](https://github.com/bitemyapp/sekka-edu):
+
+- **Sekka Kids** (`sekka-kids`): kids' profiles, daily time limits, and activity
+  reports across Sekka's edutainment apps, for grown-ups.
+- **Anzan** (`anzan`, package `sekka-anzan`): mental abacus (soroban) practice
+  for kindergarten and first grade.
+- **Ondoku** (`ondoku`, package `sekka-ondoku`): reading buddy — read aloud to
+  Fumi the owl, who listens with Whisper `base.en` and helps with tricky words.
+
+Installing any of the edutainment apps always installs **Sekka Kids**
+regardless. `anzan` and `ondoku` declare `"requires": ["sekka-kids"]`, which
+Genkan's UI and parser, Yukimi's Discover/Installed UI, and `yukimi-helper`'s
+selection validation all enforce (selecting Anzan or Ondoku selects and locks
+Sekka Kids; removing Sekka Kids is blocked while an edutainment app remains
+installed). In addition, `installer/genkan/rust/src/applications.nix`
+automatically includes `sekka-kids` whenever any Edutainment app is present in
+`calamares.applications`, even if `configuration.nix` was edited by hand.
+
+Like Uta, Sekka builds `sekka-edu` from a pinned revision against `desktop/aizome`
+(Aizome's kit, Sukumo, and Koe) with the applications' Nixpkgs (`nix/sekka-edu.nix`).
+The Rust workspace builds once into split outputs and wraps each app into its own
+package (`sekka-kids`, `sekka-anzan`, `sekka-ondoku`) so each installs only its
+own binary, desktop entry, icon, and runtime dependencies (only Ondoku pulls
+OpenBLAS, Whisper `base.en`, and Andika). Two packaging patches adapt the pinned
+revision to Sekka's current `aizome-kit` widget types
+(`nix/patches/sekka-edu-aizome-kit.patch`) and `sherpa-onnx` 2.0's C ABI and
+pre-phonemized Kokoro input via `espeak-ng`
+(`nix/patches/sekka-edu-sherpa-onnx-2.patch`); the build runs `sekka-voice`'s
+real Kokoro speech test in `postCheck` to verify neural voice synthesis against
+the packaged `sherpa-onnx`.
+
+All three entries are free (`MIT OR Apache-2.0`), Wayland-only (so they run in
+every Sekka desktop except Xfce), not selected by default, and marked
+`preload: false` so the live ISO does not carry the Kokoro/Whisper models.
+Because they are free, `push-cache` and `installed-systems` publish them to
+`cache.sekka.computer`.
+
 ## Sign-ins and the keyring
 
 Chromium and Electron seal cookies, saved passwords and Electron's
@@ -185,9 +226,11 @@ lock, keeps it rooted, and checks target capacity against that closure plus a
 failures stop before erasure.
 
 `nix flake check` evaluates all choices and none, builds the offline package
-cache, and checks that Uta is selectable while absent from that cache, the live
-session and ISO precache lists (`uta-installation`), and that its build has
-RustyPipe, its notices and its source note (`uta-rustypipe`). The rootless
+cache, and checks that Uta and Sekka Edu (`sekka-kids`, `anzan`, `ondoku`) are
+selectable while absent from that cache, the live session and ISO precache
+lists (`uta-installation`, `sekka-edu-installation`), that selecting Anzan or
+Ondoku installs Sekka Kids regardless, and that Uta's build has RustyPipe, its
+notices and its source note (`uta-rustypipe`). The rootless
 builder's additional configuration matrix evaluates
 actual Rust-generated configurations for every choice, all, none and free-only,
 including dependency normalization, rootless Docker, Firefox/Steam integration

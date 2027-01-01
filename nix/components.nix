@@ -7,6 +7,7 @@
   superluminal,
   tracy,
   uta,
+  sekka-edu,
 }:
 let
   system = "x86_64-linux";
@@ -43,22 +44,32 @@ rec {
   # those other repositories package, built with the applications' Nixpkgs.
   # checks.application-platforms resolves the same definition for ARM.
   catalog = {
-    packagesFor = target: {
-      kakehashi =
-        (import ./kakehashi.nix {
-          pkgs = nixpkgs.legacyPackages.${target};
-        }).package;
-      # Some upstream flakes have no output for a target (Superluminal on ARM).
-      # Let checks report that absence without evaluating a missing attribute.
-      superluminal = superluminal.packages.${target}.default or null;
-      tracy = tracy.packages.${target}.tracy or null;
-      # With the session's fonts, which it draws with too.
-      uta = import ./uta.nix {
-        pkgs = applications.legacyPackages.${target};
-        inherit uta;
-        inherit (aizome.packages.${target}) fonts;
+    packagesFor =
+      target:
+      let
+        sekkaEdu = import ./sekka-edu.nix {
+          pkgs = applications.legacyPackages.${target};
+          inherit sekka-edu;
+          inherit (aizome.packages.${target}) fonts;
+        };
+      in
+      {
+        kakehashi =
+          (import ./kakehashi.nix {
+            pkgs = nixpkgs.legacyPackages.${target};
+          }).package;
+        # Some upstream flakes have no output for a target (Superluminal on ARM).
+        # Let checks report that absence without evaluating a missing attribute.
+        superluminal = superluminal.packages.${target}.default or null;
+        tracy = tracy.packages.${target}.tracy or null;
+        # With the session's fonts, which it draws with too.
+        uta = import ./uta.nix {
+          pkgs = applications.legacyPackages.${target};
+          inherit uta;
+          inherit (aizome.packages.${target}) fonts;
+        };
+        inherit (sekkaEdu) sekka-kids sekka-anzan sekka-ondoku;
       };
-    };
     packages.${system} = catalog.packagesFor system;
   };
   calamares = {
