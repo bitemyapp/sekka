@@ -388,7 +388,7 @@ fn plan_keeps_settings_used_at_parse_and_wire_cannot_inject_them() {
     settings.kernel = Kernel::Lts;
     settings.test_diagnostics = false;
     let text = render(&plan);
-    assert!(text.contains("grub.device = \"/dev/vda\""));
+    assert!(text.contains("calamares.grubOnBootDisk = true;"));
     assert!(text.contains("linuxPackages_latest"));
     assert!(text.contains("qemuGuest.enable = true"));
 }
@@ -403,6 +403,25 @@ fn hashing_authenticates_only_correct_password() {
     assert!(sha_crypt::sha512_check("wrong", &a).is_err());
 }
 
+fn assert_bootloader(plan: &InstallPlan, text: &str) {
+    // The installation-time disk name can belong to another drive after reboot.
+    assert!(!text.contains(&plan.disk().path));
+    assert!(!text.contains("boot.loader.grub.device"));
+    match plan.firmware() {
+        Firmware::Bios => {
+            assert!(text.contains("calamares.grubOnBootDisk = true;"));
+            assert!(text.contains("boot.loader.grub.enable = true;"));
+            assert!(text.contains("boot.loader.grub.useOSProber = false;"));
+            assert!(!text.contains("boot.loader.systemd-boot"));
+        }
+        Firmware::Uefi => {
+            assert!(text.contains("boot.loader.systemd-boot.enable = true;"));
+            assert!(!text.contains("calamares.grubOnBootDisk"));
+            assert!(!text.contains("boot.loader.grub"));
+        }
+    }
+}
+
 #[test]
 fn configuration_requires_identities_for_the_reviewed_firmware_and_swap() {
     for filesystem in Filesystem::ALL {
@@ -415,6 +434,7 @@ fn configuration_requires_identities_for_the_reviewed_firmware_and_swap() {
                 let plan = raw.parse(&settings).unwrap();
                 let good = ids(&plan);
                 let text = config::configuration(&plan, &good).unwrap();
+                assert_bootloader(&plan, &text);
                 assert!(text.contains(&format!(
                     "device = lib.mkForce \"/dev/disk/by-uuid/{ROOT}\""
                 )));
@@ -593,6 +613,7 @@ fn encryption_is_opt_in_and_secrets_survive_only_the_private_request() {
                 let plan = raw.parse(&settings).unwrap();
                 let identities = Identities::generate_for(firmware, swap, true).unwrap();
                 let config = config::configuration(&plan, &identities).unwrap();
+                assert_bootloader(&plan, &config);
                 assert!(config.contains("boot.initrd.luks.devices.cryptroot"));
                 assert_eq!(config.contains("boot.initrd.luks.devices.cryptswap"), swap);
                 assert_eq!(

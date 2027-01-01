@@ -344,6 +344,27 @@ def builds_for(wanted, coverage, force=()):
     return built
 
 
+def roots(installables):
+    """Each installable's derivation and the outputs Nix builds for it.
+
+    Those are the outputs `push-cache` publishes and an update downloads. A
+    package can have more: GRUB keeps its debugging symbols in a `debug`
+    output that nothing installs. A derivation or an output named by its
+    store path wants every output.
+    """
+    wanted = {}
+    for item in json.loads(nix('build', '--dry-run', '--json', *installables)):
+        if isinstance(item, str):
+            for drv in nix('path-info', '--derivation', item).split():
+                wanted[drv] = None
+            continue
+        drv = item['drvPath']
+        drv = drv if drv.startswith(STORE) else STORE + drv
+        if wanted.setdefault(drv, set()) is not None:
+            wanted[drv].update(item['outputs'])
+    return wanted
+
+
 def fallback_derivations(paths, required_by):
     """Find valid exact recipes, even when their output paths are not present."""
     paths = sorted(paths)
@@ -384,8 +405,7 @@ def main(argv):
     args = parser.parse_args(argv)
     allowed = set(args.allow)
     coverage = CacheCoverage(args.cache if args.cache is not None else CACHES)
-    roots = nix('path-info', '--derivation', *args.installables).split()
-    built = builds_for(dict.fromkeys(roots), coverage)
+    built = builds_for(roots(args.installables), coverage)
     built.update(check_runtime(coverage))
     kinds = {'local': [], 'downloads': [], 'copies': [], 'compiles': []}
     for drv, info in built.items():

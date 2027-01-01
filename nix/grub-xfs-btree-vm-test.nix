@@ -1,0 +1,230 @@
+# Legacy BIOS GRUB upgrade on a disposable GPT disk with an XFS root.
+{
+  pkgs,
+  patchedGrub,
+}:
+let
+  device = "/dev/disk/by-id/virtio-SEKKA_GRUB_XFS_TEST";
+  other = "/dev/disk/by-id/virtio-SEKKA_OTHER_DRIVE";
+  rootUuid = "11111111-2222-4333-8444-555555555555";
+  installedSystem =
+    generation:
+    (pkgs.nixos {
+      imports = [
+        (pkgs.path + "/nixos/modules/profiles/minimal.nix")
+      ]
+      ++ pkgs.lib.optionals (generation == 2) [
+        ../modules/grub-fixes.nix
+        ../installer/genkan/rust/system/bios-grub.nix
+        # The full application catalog declares this Genkan option.
+        {
+          options.calamares.installUser = pkgs.lib.mkOption { type = pkgs.lib.types.str; };
+          config.calamares.installUser = "installer";
+        }
+      ];
+      system.stateVersion = "26.11";
+      system.switch.enable = true;
+      fileSystems."/" = {
+        device = "/dev/disk/by-uuid/${rootUuid}";
+        fsType = "xfs";
+      };
+      boot.initrd.availableKernelModules = [
+        "virtio_pci"
+        "virtio_blk"
+      ];
+      # The kernel's init= selects stage 2 independently of the loaded initrd.
+      # Record the running initrd's own generation in /run before switch-root.
+      boot.initrd.systemd.services.record-grub-generation = {
+        wantedBy = [ "initrd.target" ];
+        before = [ "initrd.target" ];
+        unitConfig.DefaultDependencies = false;
+        serviceConfig.Type = "oneshot";
+        script = ''
+          echo ${toString generation} > /run/sekka-grub-generation
+        '';
+      };
+      boot.kernelParams = [
+        "console=ttyS0,115200"
+        "panic=-1"
+      ];
+      networking.useDHCP = false;
+      # Reaching this service requires the real stage-2 system on XFS. The
+      # first boot upgrades itself just as an existing BIOS installation does.
+      systemd.services.verify-grub-upgrade = {
+        wantedBy = [ "multi-user.target" ];
+        after = [
+          "local-fs.target"
+          "nix-daemon.socket"
+        ];
+        onFailure = [ "poweroff.target" ];
+        serviceConfig = {
+          Type = "oneshot";
+          StandardOutput = "journal+console";
+          StandardError = "journal+console";
+        };
+        path = [
+          pkgs.coreutils
+          pkgs.util-linux
+        ];
+        script = ''
+          read -r initrd_generation < /run/sekka-grub-generation
+          echo "GRUB loaded initrd generation $initrd_generation for system generation ${toString generation}"
+          test "$initrd_generation" = "${toString generation}"
+          test "$(findmnt -nro FSTYPE /)" = xfs
+          test "$(findmnt -nro LABEL /)" = SEKKA_XFS
+          test "$(readlink -f /run/current-system)" = "$(readlink -f /nix/var/nix/profiles/system-${toString generation}-link)"
+          ${pkgs.lib.optionalString (generation == 1) ''
+            # Removing the install environment moved the OS disk to vda.
+            test "$(readlink -f ${device})" = /dev/vda
+            test "$(readlink -f ${other})" = /dev/vdb
+            # A nonrecursive bind exposes the backing XFS root beneath the
+            # read-only /nix/store mount. Keep NixOS's normal store mount.
+            (
+              root=/run/grub-xfs-root
+              mkdir -p "$root"
+              mount --bind / "$root"
+              trap 'umount "$root"' EXIT
+              printf -v payload '%0256d' 0
+              for ((i = 0; i < 18000; i++)); do
+                printf -v name '%032x-pkg-%05d' "$i" "$i"
+                printf %s "$payload" > "$root/nix/store/$name"
+              done
+              test "$(stat -c %s "/nix/store/$name")" = 256
+              sync -f "$root/nix/store"
+            )
+            read -r next < /var/lib/next-system
+            ${pkgs.nix}/bin/nix-env --profile /nix/var/nix/profiles/system --set "$next"
+            # A different filesystem mounted on /boot must stop activation
+            # before NixOS starts writing the menu or the bootloader.
+            mount -o ro,noload ${other}-part2 /boot
+            if output=$("$next/bin/switch-to-configuration" boot 2>&1); then
+              echo "Accepted the wrong boot filesystem" >&2
+              exit 1
+            fi
+            echo "$output"
+            [[ "$output" == *"Refusing to install BIOS GRUB: /boot is on"* ]]
+            umount /boot
+            "$next/bin/switch-to-configuration" boot
+          ''}
+          echo SEKKA_GRUB_XFS_BOOT_OK marker=gen${toString generation}
+          ${pkgs.systemd}/bin/systemctl --no-block poweroff
+        '';
+      };
+      boot.loader.timeout = 0;
+      boot.loader.grub = {
+        enable = true;
+        # Existing Genkan configuration, unchanged across the update.
+        device = "/dev/vdb";
+        splashImage = null;
+        extraConfig = ''
+          serial --unit=0 --speed=115200
+          terminal_output serial console
+        '';
+      };
+    }).config.system.build.toplevel;
+  stockSystem = installedSystem 1;
+  patchedSystem = installedSystem 2;
+in
+pkgs.testers.runNixOSTest {
+  name = "grub-xfs-btree-vm";
+  globalTimeout = 900;
+  nodes.machine = {
+    boot.supportedFilesystems = [ "xfs" ];
+    virtualisation = {
+      memorySize = 2048;
+      additionalPaths = [
+        stockSystem
+        patchedSystem
+      ];
+      cores = 2;
+      emptyDiskImages = [
+        {
+          size = 6144;
+          driveConfig.deviceExtraOpts.serial = "SEKKA_GRUB_XFS_TEST";
+        }
+        {
+          size = 128;
+          driveConfig.deviceExtraOpts.serial = "SEKKA_OTHER_DRIVE";
+        }
+      ];
+    };
+    nix.enable = true;
+    nix.settings.experimental-features = [ "nix-command" ];
+    environment.systemPackages = [
+      pkgs.nixos-install
+      pkgs.e2fsprogs
+      pkgs.parted
+      pkgs.xfsprogs
+      pkgs.util-linux
+    ];
+  };
+  testScript = ''
+    import json
+    ${builtins.readFile ../tests/grub_xfs_boot.py}
+
+    disk_by_id = "${device}"
+    other = "${other}"
+    qemu = "${pkgs.qemu_kvm}/bin/qemu-system-x86_64"
+
+    def installed_grub(expected: str) -> str:
+        state = machine.succeed("cat /mnt/boot/grub/state").splitlines()
+        assert json.loads(state[5])["grub"] == expected, state
+        machine.succeed(f"cmp /mnt/boot/grub/i386-pc/xfs.mod {expected}/lib/grub/i386-pc/xfs.mod")
+        return machine.succeed(f"sha256sum {disk_by_id}-part1").split()[0]
+
+    machine.start()
+    machine.wait_for_unit("multi-user.target")
+    assert machine.succeed(f"readlink -f {disk_by_id}").strip() == "/dev/vdb"
+    # Give the second disk a valid GRUB embedding area. An update that
+    # blindly uses the old name could otherwise fail without writing to it.
+    machine.succeed(
+        f"parted -s {other} -- mklabel gpt mkpart bios_grub 1MiB 3MiB set 1 bios_grub on "
+        "mkpart data ext4 3MiB 100%"
+    )
+    machine.succeed("udevadm settle", f"mkfs.ext4 -q {other}-part2")
+    other_before = machine.succeed(f"sha256sum {other}")
+    machine.succeed(
+        f"parted -s {disk_by_id} -- mklabel gpt "
+        "mkpart bios_grub 1MiB 3MiB set 1 bios_grub on "
+        "mkpart root xfs 3MiB 100%"
+    )
+    machine.succeed("udevadm settle")
+    root_part = f"{disk_by_id}-part2"
+    machine.succeed(f"mkfs.xfs -f -m uuid=${rootUuid} -L SEKKA_XFS {root_part}")
+    machine.succeed(
+        f"udevadm trigger --action=change --settle {root_part}",
+        f"test {root_part} -ef /dev/disk/by-uuid/${rootUuid}",
+        f"mkdir -p /mnt && mount -t xfs {root_part} /mnt",
+    )
+    machine.succeed(
+        "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
+        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem}",
+        "echo ${patchedSystem} > /mnt/var/lib/next-system",
+    )
+    initrd1 = machine.succeed("readlink -f ${stockSystem}/initrd").strip()
+    initrd2 = machine.succeed("readlink -f ${patchedSystem}/initrd").strip()
+    assert initrd1 != initrd2, (initrd1, initrd2)
+    old_core = installed_grub("${pkgs.grub2}")
+    machine.succeed("umount -R /mnt")
+    machine.shutdown()
+    qcow2 = str(machine.state_dir / "empty0.qcow2")
+    boot_grub_disk(
+        qemu, qcow2, "gen1", serial="SEKKA_GRUB_XFS_TEST",
+        other_image=str(machine.state_dir / "empty1.qcow2"),
+    )
+
+    machine.start()
+    machine.wait_for_unit("multi-user.target")
+    assert machine.succeed(f"sha256sum {other}") == other_before, "GRUB changed the wrong disk"
+    machine.succeed(f"mount {root_part} /mnt")
+    new_core = installed_grub("${patchedGrub}")
+    assert old_core != new_core, "The embedded BIOS GRUB image was not replaced on upgrade"
+    machine.succeed("umount /mnt")
+    info = machine.succeed(
+        f"xfs_db -r {root_part} -c 'path /nix/store' -c 'p core.format core.forkoff'"
+    )
+    assert "core.format = 3 (btree)" in info, info
+    machine.shutdown()
+    boot_grub_disk(qemu, qcow2, "gen2", serial="SEKKA_GRUB_XFS_TEST")
+  '';
+}
