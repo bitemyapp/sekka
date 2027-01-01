@@ -75,6 +75,7 @@ fn gl_generate() {
 
 #[cfg(all(feature = "backend_gbm", not(feature = "backend_gbm_has_fd_for_plane")))]
 fn test_gbm_bo_fd_for_plane() {
+    println!("cargo:rerun-if-changed=test_gbm_bo_get_fd_for_plane.c");
     let gbm = match pkg_config::probe_library("gbm") {
         Ok(lib) => lib,
         Err(_) => {
@@ -101,6 +102,7 @@ fn test_gbm_bo_fd_for_plane() {
     not(feature = "backend_gbm_has_create_with_modifiers2")
 ))]
 fn test_gbm_bo_create_with_modifiers2() {
+    println!("cargo:rerun-if-changed=test_gbm_bo_create_with_modifiers2.c");
     let gbm = match pkg_config::probe_library("gbm") {
         Ok(lib) => lib,
         Err(_) => {
