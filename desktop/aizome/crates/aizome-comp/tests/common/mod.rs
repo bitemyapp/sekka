@@ -150,6 +150,10 @@ impl Compositor {
         panic!("the compositor didn't come up:\n{}", c.log_text());
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn log_text(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
