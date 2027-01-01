@@ -32,7 +32,6 @@ let
       extra
     ];
   legacy = genkan { };
-  native = genkan { calamares.grubOnBootDisk = false; };
   package = extra: (genkan extra).pkgs.grub2.outPath;
   contract = system: system.config.boot.bootspec.extensions."computer.sekka.boot.v1";
   fresh = eval [
@@ -82,14 +81,14 @@ let
         };
       }
     ]).config.system.build;
-  devicesOnly = eval [
-    {
-      calamares.installUser = "installer";
-      boot.loader.grub.device = pkgs.lib.mkForce "";
-      boot.loader.grub.devices = [ "/dev/vdb" ];
-      specialisation.recovery.configuration.boot.kernelParams = [ "recovery" ];
-    }
-  ];
+  withChild = {
+    boot.loader.grub.device = pkgs.lib.mkForce "";
+    boot.loader.grub.devices = [ "/dev/vdb" ];
+    specialisation.recovery.configuration.boot.kernelParams = [ "recovery" ];
+  };
+  devicesOnly = genkan withChild;
+  native = genkan (withChild // { calamares.grubOnBootDisk = false; });
+  nativeChild = native.config.specialisation.recovery.configuration;
   mirrored =
     path: device:
     eval [
@@ -136,7 +135,7 @@ let
   ];
 in
 # NixOS adds nodev to the singular option on a child but inherited
-# plural devices survive. A child must never activate the native installer.
+# plural devices survive. A managed child must never reach the native installer.
 assert
   devicesOnly.config.specialisation.recovery.configuration.system.build.installBootLoader.name
   == "install-sekka-grub";
@@ -215,6 +214,8 @@ assert loader { boot.loader.grub.devices = [ "/dev/vdb" ]; } == "install-sekka-g
 assert (contract native).mode == "native";
 assert native.config.system.build.installBootLoader.name == "install-grub.sh";
 assert native.config.system.build.grub.outPath == grub.outPath;
+assert nativeChild.system.build.installBootLoader.name == "install-grub.sh";
+assert nativeChild.system.build.grub.outPath == grub.outPath;
 assert
   loader {
     boot.loader.grub.mirroredBoots = [

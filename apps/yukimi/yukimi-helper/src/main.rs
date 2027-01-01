@@ -462,14 +462,15 @@ impl Drop for Snapshot {
     }
 }
 
-/// Read both snapshots before committing. A missing file represents a
-/// deliberate absence, so a read failure must never become a deletion.
+/// Versions of one choice in the selected and requested generations.
 struct SavedChoice {
     path: PathBuf,
     previous: Option<Vec<u8>>,
     requested: Option<Vec<u8>>,
 }
 
+/// Read both snapshots before committing. A missing file represents a
+/// deliberate absence, so a read failure must never become a deletion.
 fn plan_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<SavedChoice>> {
     let mut files = vec![setup.dir.join("flake.nix"), setup.dir.join("flake.lock")];
     files.extend(setup.main.clone());
@@ -491,7 +492,7 @@ fn plan_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<SavedC
     Ok(choices)
 }
 
-/// Compare the live files after planning so manual edits made during
+/// Compare the live files after profile selection so manual edits made during
 /// planning are preserved too. Finish all reads before writing anything.
 fn restore_choices(choices: Vec<SavedChoice>) -> Result<Vec<PathBuf>> {
     let mut left = Vec::new();
@@ -1240,7 +1241,7 @@ fn rollback(args: &[String]) -> Result<String> {
     save_update(&receipt)?;
     // The configuration follows the system, so the next change builds on
     // what this generation was made from.
-    if local.is_some() && !configuration_present(&setup.dir)? {
+    if !choices.is_empty() && !configuration_present(&setup.dir)? {
         return Err(Failure("Local configuration disappeared during rollback".into()));
     }
     let left = restore_choices(choices)?;

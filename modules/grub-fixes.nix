@@ -39,7 +39,9 @@ let
   # aliases. Several devices on one boot path require explicit native intent
   # if they really are distinct disks.
   configured = genkan && builtins.any (dev: dev != "nodev") mirror.devices;
-  needsReader = supported && (intent == true || (!config.isSpecialisation && configured));
+  # A native specialisation can inherit a real disk in grub.devices.
+  # The reader follows the layout independently of permission to install.
+  needsReader = supported && (intent == true || configured);
   managed = needsReader && intent != false;
   package = config.system.build.grub;
   rootUuid = lib.removePrefix uuidPrefix root.device;

@@ -84,11 +84,12 @@ directory into place. `plan_choices` reads the saved and requested versions
 before committing. `restore_choices` compares the live choices with these
 versions after selection, preserving manual edits made during planning.
 Deletion and age-based cleanup prune saved choices after the menu refresh.
-Age cleanup with no eligible generations still prunes
-orphan snapshots. Pruning requires a confirmed missing profile link and
+Age cleanup with no eligible generations still prunes orphan snapshots.
+Pruning requires a confirmed missing profile link and
 propagates errors before releasing recovery roots. A snapshot still
-excludes hidden files and files over 1 MiB. Replacing a snapshot takes a remove and a rename, and an external
-cleanup can still lead to [reused generation numbers](reproductions.md#yuk-10).
+excludes hidden files and files over 1 MiB. Replacing a snapshot takes a remove
+and a rename, and an external cleanup can still lead to
+[reused generation numbers](reproductions.md#yuk-10).
 
 <a id="yuk-11"></a>
 
