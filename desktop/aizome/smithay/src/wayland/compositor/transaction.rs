@@ -181,7 +181,9 @@ impl TransactionQueue {
         let mut ready = Vec::new();
         for mut root in updates {
             root.schedule = Schedule::Independent;
-            if self.consider(surface.downgrade(), root, &mut ready) {
+            let key = (surface.downgrade(), root.id.0);
+            let candidate = self.is_candidate(&key);
+            if self.consider(key, root, candidate, &mut ready) {
                 self.retry(&mut ready);
             }
         }
@@ -191,14 +193,17 @@ impl TransactionQueue {
     // Collect exactly the prefix named by this edge. Each update moves
     // once, even for a diamond in the dependency graph. No surface lock
     // is held while following an edge to another surface.
-    fn collect(&mut self, child: &Weak<WlSurface>, through: Serial) {
+    fn collect(&mut self, child: &Weak<WlSurface>, through: Serial, candidate: bool) {
         let start = self.children.len();
         if let Some(surface) = live(child) {
             PrivateSurfaceData::take_synchronized(&surface, through, |update| {
                 self.children.push((child.clone(), update));
             });
         }
-        if self.pending.is_empty() {
+        // A root behind an earlier commit must claim new updates so
+        // that desync cannot take them. Leave the already indexed part
+        // alone until the root is eligible, or a burst costs O(n²).
+        if !candidate || self.pending.is_empty() {
             return;
         }
 
@@ -219,15 +224,15 @@ impl TransactionQueue {
         }
     }
 
-    fn collect_children(&mut self, root: &Update) {
+    fn collect_children(&mut self, root: &Update, candidate: bool) {
         for (child, through) in &root.children {
-            self.collect(child, *through);
+            self.collect(child, *through, candidate);
         }
         let mut i = 0;
         while i < self.children.len() {
             for j in 0..self.children[i].1.children.len() {
                 let (child, through) = self.children[i].1.children[j].clone();
-                self.collect(&child, through);
+                self.collect(&child, through, candidate);
             }
             i += 1;
         }
@@ -260,22 +265,26 @@ impl TransactionQueue {
     // An independent update can only start a transaction at the
     // front of its surface queue. Check before following child edges:
     // after role reversal one of them may lead back to the predecessor.
-    fn consider(&mut self, surface: Weak<WlSurface>, root: Update, ready: &mut Vec<Transaction>) -> bool {
+    fn is_candidate(&self, key: &Key) -> bool {
+        self.pending.is_empty() || !self.pending.contains_key(&(key.0.clone(), key.1.wrapping_sub(1)))
+    }
+
+    fn consider(&mut self, key: Key, root: Update, candidate: bool, ready: &mut Vec<Transaction>) -> bool {
         let before = self.pending.len();
-        let predecessor = before != 0
-            && self
-                .pending
-                .contains_key(&(surface.clone(), root.id.0.wrapping_sub(1)));
-        self.collect_children(&root);
-        match self.state(&surface, &root) {
+        self.collect_children(&root, candidate);
+        let state = if candidate {
+            self.state(&key.0, &root)
+        } else {
+            BlockerState::Pending
+        };
+        match state {
             BlockerState::Cancelled => self.children.clear(),
-            BlockerState::Released if !predecessor => {
-                ready.push(Transaction::ready((surface, root.id), &mut self.children));
+            BlockerState::Released => {
+                ready.push(Transaction::ready((key.0, root.id), &mut self.children));
             }
-            _ => {
+            BlockerState::Pending => {
                 self.pending
                     .extend(self.children.drain(..).map(|(s, u)| ((s, u.id.0), u)));
-                let key = (surface, root.id.0);
                 self.roots.push_back(key.clone());
                 self.pending.insert(key, root);
                 return false;
@@ -292,8 +301,12 @@ impl TransactionQueue {
                 let key = self.roots.pop_front().unwrap();
                 // Another candidate may already have applied this update
                 // through a same-surface predecessor edge.
-                if let Some(root) = self.pending.remove(&key) {
-                    shared |= self.consider(key.0, root, ready);
+                if self.is_candidate(&key) {
+                    if let Some(root) = self.pending.remove(&key) {
+                        shared |= self.consider(key, root, true, ready);
+                    }
+                } else if self.pending.contains_key(&key) {
+                    self.roots.push_back(key);
                 }
             }
             if !shared {
