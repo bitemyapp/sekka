@@ -72,9 +72,10 @@ impl Aizome {
     /// Smithay sends another when it drops the last clone of its `Buffer`,
     /// and two for one commit break clients that count them (GTK 3's
     /// cursors in #599, its subsurfaces in #355). So a clone suppresses the
-    /// release of an already-copied use. A fresh reattachment can hand
+    /// release of an already-copied use. Reattaching the buffer hands
     /// release ownership back to Smithay, and a copied commit holds it
-    /// again. One clone per `wl_buffer` is enough.
+    /// again once `commit` has sent any release Smithay still owed for an
+    /// uncopied use. One clone per `wl_buffer` is enough.
     fn release_copied(&mut self, buffer: Buffer) {
         // A sync subsurface may have committed and destroyed this buffer
         // before its parent applies the commit. Its destroy callback has
@@ -164,25 +165,40 @@ impl CompositorHandler for State {
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);
-        on_commit_buffer_handler::<Self>(surface);
-        // Reattaching the same wl_buffer keeps Smithay's existing Buffer.
-        // Clear its previous early-release hold so Smithay can release the
-        // new use if a bufferless parent prevents the upload.
-        // The renderer still owns a clone here, so removing ours sends no
-        // release. A successful upload below will hold it again.
+        // Reattaching the current wl_buffer keeps Smithay's `Buffer` for
+        // it. If we hold that `Buffer`, its last use was copied and
+        // released: drop the hold so Smithay releases this use if a
+        // bufferless parent keeps it from being copied. (The renderer owns
+        // a clone too, so dropping ours sends nothing; a copy below holds
+        // it again.) If we don't, its last use wasn't copied and Smithay
+        // still owes that release, which a hold taken below would swallow.
+        let mut owed = Vec::new();
         for surface in &fresh_shm {
+            let attached = with_states(surface, |states| {
+                match states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref() {
+                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.id()),
+                    _ => None,
+                }
+            });
             with_renderer_surface_state(surface, |state| {
-                if let Some(buffer) = state.buffer()
-                    && let Entry::Occupied(held) = self.az.released_shm.entry(buffer.id())
-                    && std::ptr::eq::<WlBuffer>(&**held.get(), &**buffer)
-                {
-                    held.remove();
+                let Some(shown) = state.buffer().filter(|shown| Some(shown.id()) == attached) else {
+                    return;
+                };
+                match self.az.released_shm.entry(shown.id()) {
+                    Entry::Occupied(held) if std::ptr::eq::<WlBuffer>(&**held.get(), &**shown) => {
+                        held.remove();
+                    }
+                    _ => owed.push(shown.id()),
                 }
             });
         }
+        on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
         if !fresh_shm.is_empty() {
             for buffer in self.backend.import_shm(surface, &fresh_shm) {
+                if owed.contains(&buffer.id()) {
+                    buffer.release();
+                }
                 self.az.release_copied(buffer);
             }
         }

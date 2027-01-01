@@ -740,6 +740,75 @@ fn reused_subsurface_buffer_released_after_unmap_pixman() {
     reused_subsurface_buffer_release("pixman", true);
 }
 
+/// A reuse the import skipped, then one it copies: the copy's hold must not
+/// swallow Smithay's release of the skipped use. `between` puts another
+/// buffer before the skipped reuse, so it starts a new Smithay `Buffer`
+/// while the first use's hold is still there. `mid` sits between the
+/// toplevel and `child`, so taking its buffer away skips `child` while the
+/// toplevel stays mapped.
+fn reused_subsurface_buffer_copied_again(renderer_name: &str, between: bool) {
+    let (c, current) = start_with_renderer(renderer_name);
+    let mut a = Client::new(&c, "org.example.probe");
+    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let mid = a.compositor.create_surface(&a.qh, ());
+    let _mid_sub = subcompositor.get_subsurface(&mid, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let _child_sub = subcompositor.get_subsurface(&child, &mid, &a.qh, ());
+    let releases = Arc::new(AtomicUsize::new(0));
+    let b = a.buffer(60, 40, 0x22aa44, Some(releases.clone()));
+    let other = a.buffer(60, 40, 0xaa2244, None);
+    // Commits `buffer` on `child`, copied or skipped by `mid`'s buffer,
+    // and returns `b`'s releases so far.
+    let mut step = |buffer: &wl_buffer::WlBuffer, copied: bool| {
+        child.attach(Some(buffer), 0, 0);
+        child.damage_buffer(0, 0, 60, 40);
+        child.commit();
+        if copied {
+            let backing = a.buffer(100, 80, 0x333333, None);
+            mid.attach(Some(&backing), 0, 0);
+            mid.damage_buffer(0, 0, 100, 80);
+        } else {
+            mid.attach(None, 0, 0);
+        }
+        mid.commit();
+        a.surface.commit();
+        a.roundtrip();
+        c.settle();
+        a.roundtrip();
+        releases.load(Ordering::SeqCst)
+    };
+
+    let mut before = step(&b, true);
+    assert_eq!(before, current, "the first use's release after upload");
+    if between {
+        before = step(&other, true);
+        assert_eq!(before, 1, "one release for the first use after another buffer replaces it");
+    }
+    assert_eq!(step(&b, false), before, "the skipped reuse stays in use");
+    let copied = before + 2 * current;
+    assert_eq!(step(&b, true), copied, "the skipped reuse's release and the copy's under GLES");
+    let replaced = if current == 1 { copied } else { before + 1 };
+    assert_eq!(step(&other, true), replaced, "replacement: nothing owed under GLES, one for the run under pixman");
+
+    child.destroy();
+    a.roundtrip();
+    c.settle();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), replaced, "no release on destruction after replacement");
+}
+
+#[test]
+fn reused_subsurface_buffer_released_when_copied_again_gles() {
+    reused_subsurface_buffer_copied_again("gles", false);
+    reused_subsurface_buffer_copied_again("gles", true);
+}
+
+#[test]
+fn reused_subsurface_buffer_released_when_copied_again_pixman() {
+    reused_subsurface_buffer_copied_again("pixman", false);
+    reused_subsurface_buffer_copied_again("pixman", true);
+}
+
 /// Only the test client's pools have this name. Count both open pool FDs
 /// and mappings so cleanup after destroying the surface and disconnecting
 /// its client is observable outside the compositor's own bookkeeping.
