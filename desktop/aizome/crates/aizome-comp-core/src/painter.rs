@@ -151,7 +151,6 @@ impl Painter {
 
     /// An app's icon, `size` points square, with its top left at (x, y).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn icon(
         &mut self,
         icons: &mut Icons,
