@@ -245,6 +245,8 @@ mod tests {
             r#"[{"id":"firefox","name":"Firefox","description":"Browse.","category":"Browsers","packages":["firefox"]},
                 {"id":"rustup","name":"Rustup","description":"Toolchains.","category":"Development tools","packages":["rustup"],"requires":["build-tools"]},
                 {"id":"uta","name":"Uta for YouTube Music","description":"Downloads when selected.","category":"Media & creativity","source":"sekka","packages":["uta"],"preload":false,"platforms":["x86_64-linux","aarch64-linux"]},
+                {"id":"discord","name":"Discord","description":"Chat.","category":"Communication","packages":["discord"],"unfree":true},
+                {"id":"discord-phoenix","name":"Discord Phoenix","description":"Native Rust client.","category":"Communication","source":"sekka","packages":["discord-phoenix"],"unfree":true,"preload":false,"platforms":["x86_64-linux"]},
                 {"id":"Bad Id","name":"Bad","description":"","category":"x"}]"#,
         );
         let firefoxes: Vec<&Application> = apps.iter().filter(|a| a.name == "Firefox").collect();
@@ -255,6 +257,14 @@ mod tests {
         assert_eq!(uta.setting.as_deref(), Some("calamares.applications"));
         assert!(uta.matches("uta") && uta.matches("youtube"));
         assert!(!uta.unfree);
+        let discord = apps.iter().find(|app| app.id == "discord").unwrap();
+        let phoenix = apps.iter().find(|app| app.id == "discord-phoenix").unwrap();
+        assert_eq!(discord.setting.as_deref(), Some("calamares.applications"));
+        assert_eq!(phoenix.setting.as_deref(), Some("calamares.applications"));
+        assert!(phoenix.unfree);
+        assert!(phoenix.matches("discord") && phoenix.matches("phoenix"));
+        assert_eq!(apps.iter().filter(|a| a.id == "discord").count(), 1);
+        assert_eq!(apps.iter().filter(|a| a.id == "discord-phoenix").count(), 1);
         assert!(!apps.iter().any(|a| a.id == "Bad Id"));
         assert!(apps.iter().any(|a| a.id == "steam" && a.program.as_deref() == Some("steam")));
         assert!(valid_setting("calamares.applications") && !valid_setting("x") && !valid_setting("a.${b}"));

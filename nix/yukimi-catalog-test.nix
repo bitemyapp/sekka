@@ -302,6 +302,7 @@ pkgs.runCommand "yukimi-catalog-platforms" { nativeBuildInputs = [ pkgs.python3 
               assert apps["oh-my-pi"]["unavailable"] is None, where
               assert apps["t3code"]["unavailable"] is None, where
               assert apps["antigravity"]["unavailable"] is None and apps["antigravity"]["preload"] is False, where
+              assert (apps["discord-phoenix"]["unavailable"] is None) == (system == "x86_64-linux") and apps["discord-phoenix"]["preload"] is False and apps["discord-phoenix"]["unfree"] is True, where
               assert apps["uta"]["unavailable"] is None and apps["uta"]["preload"] is False, where
               assert (apps["superluminal"]["unavailable"] is None) == (system == "x86_64-linux"), where
   # Where the Nixpkgs a catalog's packages come from installs unsupported

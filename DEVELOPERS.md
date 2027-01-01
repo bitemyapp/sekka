@@ -1898,6 +1898,19 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka also carries a temporary `nix/discord-phoenix/` recipe (adapted from
+`NixOS/nixpkgs#600743`, pinning Discord's `phoenix` stable Linux x64
+distribution in `nix/discord-phoenix/sources.json` with a manual refresh script
+in `nix/discord-phoenix/update.sh`) exposed through `nix/components.nix`
+(`source = "sekka"`) and `packages.x86_64-linux.discord-phoenix`. Its catalog
+entry is `unfree: true`, `preload: false`, and `platforms: ["x86_64-linux"]`,
+so it appears in Yukimi's Discover and Genkan alongside `discord`, stays off
+the ISO and out of `cache.sekka.computer`, and installs without compiling.
+`checks.x86_64-linux.discord-phoenix-installation` and
+`checks.x86_64-linux.application-platforms` guard its catalog policy and
+packaged output. Remove `nix/discord-phoenix/` and switch the catalog entry
+back to `nixpkgs` once `NixOS/nixpkgs#600743` lands in `nixos-unstable`.
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom

@@ -1,6 +1,6 @@
 # Optional applications
 
-The installer presents 38 choices with checkboxes, categories, search and short
+The installer presents 39 choices with checkboxes, categories, search and short
 descriptions. fish is no longer one of them: it comes with Aizome
 (`calamares.fish`; see DEVELOPERS.md), and systems that chose it keep it.
 Firefox starts selected. Empty selection is supported. The review screen lists
@@ -27,6 +27,7 @@ pins were selected on 2026-10-04:
 | [bitemyapp/superluminal-nix-linux](https://github.com/bitemyapp/superluminal-nix-linux) | `eacbc06314c5c590e2cc74d95d082911759b59f0` (1.0.7705.679-alpha), added 2026-10-16 | Superluminal |
 | [bitemyapp/tracy-flake](https://github.com/bitemyapp/tracy-flake), forked from [Quince-Pie/tracy-flake](https://github.com/Quince-Pie/tracy-flake) | `1f0bf6eaee8e965848274caa7f4ab6d2ff877f97` (0.14.1), added 2026-10-16 | Tracy Profiler |
 | [bitemyapp/uta](https://github.com/bitemyapp/uta) | `6281c579fa213294327afc8be5fdb6711b528925`, updated 2026-11-05 | Uta for YouTube Music, with RustyPipe |
+| Discord Phoenix (`nix/discord-phoenix/`) | `2.0.101321` (stable Linux x64), added 2026-12-11 | Discord Phoenix (Nitro Early Access) |
 
 The AI definitions use upstream release artifacts or source and adapt them for
 NixOS. The ChatGPT and Claude entries package their official Linux applications;
@@ -48,6 +49,21 @@ numtide's cache (about 0.9 GiB unpacked), or are repackaged on the machine from
 Google's downloads when that cache lacks the locked build. `agy` skips its own
 updater in the read-only store; new versions arrive with Sekka's updates. The
 desktop app opens natively on Wayland.
+
+Discord Phoenix (`discord-phoenix`) packages Discord's native Rust desktop
+client from Discord's `phoenix` stable Linux x64 distribution (`2.0.101321`),
+adapted from [NixOS/nixpkgs#600743](https://github.com/NixOS/nixpkgs/pull/600743)
+until it reaches `nixos-unstable`. It appears alongside the Electron `discord`
+entry in Genkan and Yukimi's Discover (`calamares.applications`), so both can
+be installed side by side or chosen independently. It requires proprietary-software
+consent and an eligible Nitro Early Access account. Its catalog entry has
+`preload: false` and `unfree: true`: it is not carried on the ISO and is
+excluded from `cache.sekka.computer`, so installing or updating it fetches
+Discord's ~305 MiB archive directly and wraps it locally without compiling.
+The standalone build automatically disables its built-in updater; updates arrive
+with Sekka. Once `applicationPkgs.discord-phoenix` lands in `nixos-unstable`,
+switch the catalog entry's source back to Nixpkgs and remove
+`nix/discord-phoenix/`.
 
 OrbStack is macOS-only. At the user's request its Linux replacement is Docker
 Engine + Compose. Thunderbird, KeePassXC and Gemini CLI are absent.
@@ -171,6 +187,9 @@ and logins, and what they sealed with the fixed key still opens.
 - **Bitwarden** reaches the keyring by itself.
 - **Antigravity** is left out: `agy` refuses a flag it doesn't know, and the
   desktop app makes no use of `safeStorage`.
+- **Discord Phoenix** is left out: the native Rust client talks to
+  `org.freedesktop.secrets` / the Secret portal directly (`oo7`) rather than
+  taking Chromium's `--password-store` flag.
 - **The ISO:** its per-application closures carry the same wrapped packages, so
   offline installations find them on the medium.
 
