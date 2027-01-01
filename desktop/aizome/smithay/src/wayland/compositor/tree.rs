@@ -126,7 +126,11 @@ impl PrivateSurfaceData {
     }
 
     /// Cleans the `as_ref().user_data` of that surface, must be called when it is destroyed
-    pub fn cleanup<D: 'static>(state: &mut D, surface_data: &SurfaceUserData, surface: &WlSurface) {
+    pub fn cleanup<D: CompositorHandler + 'static>(
+        state: &mut D,
+        surface_data: &SurfaceUserData,
+        surface: &WlSurface,
+    ) {
         // Don't hold the lock on `surface_data.inner`, while also locking the parent
         let old_parent = surface_data.inner.lock().unwrap().parent.take();
         if let Some(old_parent) = old_parent {
@@ -138,17 +142,18 @@ impl PrivateSurfaceData {
 
         let my_data_mutex = &surface_data.inner;
         let mut my_data = my_data_mutex.lock().unwrap();
-        // orphan all our children
-        for child in my_data.children.drain(..) {
+        // A directly desynchronized child may have inherited sync from
+        // this parent. Keep those children for submission outside the lock.
+        let mut orphans = std::mem::take(&mut my_data.children);
+        orphans.retain(|child| {
             let child_mutex = &child.data::<SurfaceUserData>().unwrap().inner;
             if std::ptr::eq(child_mutex, my_data_mutex) {
-                // This child is ourselves, don't do anything.
-                continue;
+                return false;
             }
-
             let mut child_guard = child_mutex.lock().unwrap();
             child_guard.parent = None;
-        }
+            !child_guard.directly_synchronized()
+        });
         let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
         if let Some(BufferAssignment::NewBuffer(buffer)) = guard.current().buffer.take() {
             buffer.release_untracked();
@@ -163,6 +168,18 @@ impl PrivateSurfaceData {
         drop(my_data);
         for hook in hooks {
             (hook.cb)(state, surface)
+        }
+        if orphans.is_empty() {
+            return;
+        }
+        let Some(handle) = surface.handle().upgrade() else {
+            return;
+        };
+        let dh = handle.into();
+        for child in orphans {
+            if child.is_alive() {
+                Self::desynchronize(&child, &dh, state);
+            }
         }
     }
 

@@ -795,6 +795,58 @@ fn reparent_reversed_roles_pixman() {
     reparent_reversed_roles("pixman");
 }
 
+/// C is desynchronized locally but synchronized through P. Destroying
+/// P makes C independent even if its subsurface object is still alive.
+fn orphaned_child_timer(renderer: &str, inherited: bool) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    if inherited {
+        sub.set_desync();
+    }
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&child, &a.qh, ());
+    let image = a.buffer(60, 40, 0xaa2244);
+    let delay = Duration::from_secs(1);
+    let sent = Instant::now();
+    delay_commit(&timer, delay);
+    child.attach(Some(&image), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    parent_sub.destroy();
+    parent.destroy();
+    child.attach(None, 0, 0);
+    child.commit();
+    a.roundtrip();
+    assert_eq!(releases(&image), 0, "orphaning cannot bypass the child's timer");
+    if !inherited {
+        sub.set_desync();
+    }
+    a.wait("the orphan's timed image and detach", |_| releases(&image) == 1);
+    assert!(sent.elapsed() >= delay - Duration::from_millis(20), "the detach bypassed the timestamp");
+    timer.destroy();
+    sub.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&image), 1);
+}
+
+#[test]
+fn orphaned_child_timer_gles() {
+    orphaned_child_timer("gles", true);
+    orphaned_child_timer("gles", false);
+}
+
+#[test]
+fn orphaned_child_timer_pixman() {
+    orphaned_child_timer("pixman", true);
+    orphaned_child_timer("pixman", false);
+}
+
 enum ChildProgress {
     ParentDestroyed,
     TimerExpires,
