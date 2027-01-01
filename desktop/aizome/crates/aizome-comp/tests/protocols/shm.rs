@@ -795,9 +795,15 @@ fn reparent_reversed_roles_pixman() {
     reparent_reversed_roles("pixman");
 }
 
-/// The parent's independent commit has already taken the child. Its
-/// timer must not strand a surviving child when the parent goes away.
-fn reparent_timed_parent(renderer: &str, destroy: bool) {
+enum ChildProgress {
+    ParentDestroyed,
+    TimerExpires,
+    NewParentCommits,
+}
+
+/// The first child commit is reachable from a timed parent. Its
+/// independent replacement must wait until the first commit can apply.
+fn reparent_timed_parent(renderer: &str, progress: ChildProgress) {
     let (c, current) = start_with_renderer(renderer);
     let mut a = Client::new(&c, "org.example.probe");
     let w = c.window("org.example.probe").unwrap();
@@ -814,7 +820,7 @@ fn reparent_timed_parent(renderer: &str, destroy: bool) {
     child.attach(Some(&first), 0, 0);
     child.damage_buffer(0, 0, 60, 40);
     child.commit();
-    let delay = Duration::from_secs(if destroy { 60 } else { 1 });
+    let delay = Duration::from_secs(if matches!(progress, ChildProgress::TimerExpires) { 1 } else { 60 });
     let sent = Instant::now();
     delay_commit(&timer, delay);
     parent.commit();
@@ -824,20 +830,32 @@ fn reparent_timed_parent(renderer: &str, destroy: bool) {
     sub.set_desync();
     timer.destroy();
     parent_sub.destroy();
-    // Submit the replacement before destruction. There will be no
-    // subsequent surface commit to wake the client's queue.
     child.attach(Some(&next), 0, 0);
     child.damage_buffer(0, 0, 60, 40);
     child.commit();
     a.roundtrip();
     assert_eq!(releases(&first), 0);
     assert_eq!(releases(&next), 0);
-    if destroy {
-        parent.destroy();
+    match progress {
+        // No subsequent surface commit wakes the queue in these cases.
+        ChildProgress::ParentDestroyed => parent.destroy(),
+        ChildProgress::TimerExpires => {}
+        ChildProgress::NewParentCommits => {
+            // The new parent reaches all three child updates through
+            // SCU -> DCU -> SCU. Only the old parent has a timestamp.
+            sub.set_sync();
+            child.commit();
+            a.surface.commit();
+            a.roundtrip();
+            assert_eq!(releases(&first), 1, "the new parent must reach through the independent commit");
+            assert_eq!(releases(&next), current);
+        }
     }
     a.wait("the surviving child", |_| releases(&first) == 1 && releases(&next) == current);
-    if !destroy {
+    if matches!(progress, ChildProgress::TimerExpires) {
         assert!(sent.elapsed() >= delay - Duration::from_millis(20), "a live parent's timer still applies");
+    }
+    if !matches!(progress, ChildProgress::ParentDestroyed) {
         parent.destroy();
     }
     let img = c.screenshot();
@@ -851,14 +869,24 @@ fn reparent_timed_parent(renderer: &str, destroy: bool) {
 
 #[test]
 fn reparent_timed_parent_gles() {
-    reparent_timed_parent("gles", true);
-    reparent_timed_parent("gles", false);
+    reparent_timed_parent("gles", ChildProgress::ParentDestroyed);
+    reparent_timed_parent("gles", ChildProgress::TimerExpires);
 }
 
 #[test]
 fn reparent_timed_parent_pixman() {
-    reparent_timed_parent("pixman", true);
-    reparent_timed_parent("pixman", false);
+    reparent_timed_parent("pixman", ChildProgress::ParentDestroyed);
+    reparent_timed_parent("pixman", ChildProgress::TimerExpires);
+}
+
+#[test]
+fn reparent_through_dcu_gles() {
+    reparent_timed_parent("gles", ChildProgress::NewParentCommits);
+}
+
+#[test]
+fn reparent_through_dcu_pixman() {
+    reparent_timed_parent("pixman", ChildProgress::NewParentCommits);
 }
 
 /// A synchronized parent took the child's commit but died before the

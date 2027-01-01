@@ -9,7 +9,7 @@ use crate::{
 use super::{
     cache::MultiCache,
     handlers::{is_effectively_sync, SurfaceUserData},
-    transaction::{Blocker, TransactionQueue, Update},
+    transaction::{Blocker, Schedule, TransactionQueue, Update},
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
 };
 use std::{
@@ -20,7 +20,7 @@ use std::{
 };
 use wayland_server::{
     protocol::{wl_output::Transform, wl_surface::WlSurface},
-    DisplayHandle, Resource, Weak,
+    DisplayHandle, Resource,
 };
 
 type CommitHook = dyn Fn(&mut dyn Any, &DisplayHandle, &WlSurface) + Send + Sync;
@@ -287,7 +287,7 @@ impl PrivateSurfaceData {
             id: current_txid,
             blockers: std::mem::take(&mut my_data.blockers),
             children: Vec::new(),
-            dependent: None,
+            schedule: Schedule::Synchronized,
         };
         for child in children {
             let mut data = Self::lock_user_data(&child);
@@ -296,11 +296,11 @@ impl PrivateSurfaceData {
             };
             // An earlier dependency still owns this edge until it submits,
             // dies, or the child independently drains its queue on desync.
-            if latest.dependent.as_ref().is_some_and(Weak::is_alive) {
+            if matches!(&latest.schedule, Schedule::Claimed(parent) if parent.is_alive()) {
                 continue;
             }
             if is_sync {
-                latest.dependent = Some(surface.downgrade());
+                latest.schedule = Schedule::Claimed(surface.downgrade());
             }
             update.children.push((child.downgrade(), latest.id));
         }
@@ -351,8 +351,7 @@ impl PrivateSurfaceData {
         let transactions = {
             let mut guard = state.client_compositor_state(&client).queue.lock().unwrap();
             let queue = guard.get_or_insert_with(TransactionQueue::default);
-            queue.submit(surface, updates);
-            queue.take_ready()
+            queue.submit(surface, updates)
         };
         // Applying a transaction may re-enter the queue via blocker_cleared.
         for transaction in transactions {
