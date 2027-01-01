@@ -1864,6 +1864,123 @@ flake to check actual module and dependency compatibility before deployment.
 
 Standalone users can import `sekka.nixosModules.tatami` with `programs.tatami.enable = true`, or `sekka.nixosModules.yukimi` with `programs.yukimi.enable = true`, without enabling the whole distro. Set `inputs.sekka.inputs.nixpkgs.follows = "nixpkgs"` in the consuming flake.
 
+## BIOS GRUB on Genkan's XFS root
+
+On a plain BIOS/XFS installation Genkan writes
+`calamares.grubOnBootDisk = true;` and the root UUID. The root must be
+partition 2 of a direct, 512-byte logical sector GPT disk with Genkan's
+1–3 MiB BIOS boot partition. Firmware using 4 KiB sectors is outside this
+layout. EFI, encrypted installs with a separate boot filesystem, other
+root filesystems, multiple boot mirrors and ordinary NixOS installations
+keep their native installers.
+
+An existing Genkan configuration with `/boot` on that XFS root keeps
+its device settings. V1 requires this path, including equivalent spellings,
+so switching generations cannot resurrect a stale record from a second
+boot directory. A required write must resolve to the actual
+parent disk of the mounted root. This includes whole-disk by-id settings.
+If a saved name is stale, verify the mount, UUID and partition table,
+then **replace** the old GRUB device setting in the installed configuration
+with `calamares.grubOnBootDisk = true;` or the verified whole-disk by-id
+path. Do not append another target. Rebuild with the corrected settings.
+A custom boot directory on XFS, a separate GRUB disk, several distinct
+targets for one boot path, or custom installation hooks need a reviewed native configuration
+(`calamares.grubOnBootDisk = false;`). Yukimi blocks switching a managed
+machine to an unguarded installer. Changing that policy is an administrator
+migration. If an external writer changes the embedded loader without
+updating `/boot/grub/state`, force a verified reinstall with
+`NIXOS_INSTALL_BOOTLOADER=1` when returning to the managed provider.
+
+### Installation and menu ownership
+
+`modules/grub-fixes.nix` selects the reader and activation program together.
+The `computer.sekka.boot.v1` extension in each generation's `boot.json`
+records its mode and, for managed and legacy layouts, the package variant,
+boot path, constraints, install inputs, renderer and program. The standalone
+Rust package in `boot/sekka-grub` uses only the target generation's
+contract. Its public operations are as follows.
+
+- `sekka-grub plan TOPLEVEL` inspects the mounted filesystem, live and
+  on-disk partition maps, UUID uniqueness and installation record. It
+  returns an action and an expectation bound to that observation.
+- NixOS calls `sekka-grub TOPLEVEL` under its activation lock. It repeats
+  those checks, rejects a changed Yukimi expectation and revalidates the
+  target before calling the generation's absolute `grub-install`. The
+  verifier checks the default payload and a retained running or booted
+  recovery entry, including its specialisation. A missing,
+  legacy or damaged record, changed installation inputs or forced install
+  requires disk verification. An unchanged record allows a menu refresh
+  even if the old kernel name has since moved to a different disk.
+- `sekka-grub refresh-menu TOPLEVEL` takes the activation lock, requires
+  the selected provider and a matching installation record, and can only
+  render a menu. It cannot repair or certify a disk.
+
+`modules/grub-renderer.nix` adapts the pinned NixOS module privately. It
+checks both upstream source hashes and cuts `install-grub.pl` before the
+entire reinstall and state section. NixOS still builds the menu, including
+specialisations and initrd secrets. On pin changes review both upstream
+files and run the VM check before accepting new hashes. Replace the
+adapter when upstream exposes a menu-only interface with the same guarantees.
+
+### Rollback and recovery
+
+Use Yukimi for persistent rollback between generations with compatible
+managed providers. Use GRUB's **All configurations** menu to boot an older
+pre-contract kernel, initrd and userspace once. The selected profile and
+saved configuration stay unchanged. If its entry is missing, check that
+the generation link still exists, raise `boot.loader.grub.configurationLimit`
+in the working managed configuration if needed, rebuild and verify the
+entry in `/boot/grub/grub.cfg` before rebooting. Keep the working generation.
+An older userspace still includes its original updater. Running its
+`switch-to-configuration` with `boot` or `switch`, including via an external
+`nixos-rebuild --rollback`, can reinstall the old loader.
+
+1. On a refused first update from an **older helper**, inspect
+   `/run/{booted,current}-system`, `/nix/var/nix/profiles/system` and the
+   `system-N-link` targets. The old helper can already have changed the
+   profile, configuration and `/var/lib/yukimi/update.json`. If the menu
+   and disk are unchanged, reselect the verified previous generation
+   with `sudo nix-env -p /nix/var/nix/profiles/system --switch-generation N`.
+   This only moves the profile. Reconcile the configuration and lock with
+   the saved choices in `/var/lib/yukimi/configurations`, archive the
+   incomplete receipt, correct the disk setting and retry from the
+   working system. Never activate the old installer as compensation.
+2. For a **new helper** interruption, first inspect
+   `/nix/var/nix/gcroots/yukimi-recovery/operation.json` and its pinned
+   closures. Check the profile and generation links against the recorded
+   paths. Preserve the roots while restoring missing links or repairing
+   the selected system. Reconcile saved choices, receipt and menu before
+   removing that recovery directory. The helper blocks further mutations
+   until reviewed.
+3. A **pending disk write** leaves `grub/state.sekka-pending` under
+   `/boot`. Keep the system running or use rescue media. The disk may
+   already have changed. Check disk identity and the failed stage, keep
+   copies of the pending and previous records, and fix the cause before
+   moving the marker aside for a deliberate verified reinstall from the
+   managed generation. Never promote the marker by hand. Only a successful
+   install followed by menu verification replaces `grub/state`. A native
+   rewrite drops the Sekka proof and requires verified initialization again.
+
+### Reader backport and checks
+
+GRUB 2.14 can bound an XFS B-tree against the wrong inode buffer (#520).
+`nix/overlays/grub.nix` carries `nix/patches/grub-xfs-btree-bounds.patch`.
+The live media preload both GRUB and the Rust program, and
+`installed-systems` includes them for cache publication.
+`checks.x86_64-linux.grub-xfs-btree` compares stock and patched readers
+on a large store, checks compatibility and deeper trees and rejects damaged
+metadata. `checks.x86_64-linux.grub-xfs-btree-vm` installs and boots
+disposable SeaBIOS disks and exercises migration, renumbering, rollback
+and cleanup. Pass a baseline `yukimi.helper` as `legacyYukimiHelper` to
+`nix/grub-xfs-btree-vm-test.nix` for the old-caller recovery case.
+
+Remove the reader overlay, patch and package assertion when stock GRUB
+passes both reader and boot regressions. Update the stock expectation,
+cache and media references together. Retain the target checks across the
+package change. Retire `modules/grub-fixes.nix` only once an equivalent
+upstream installer supports verified targets, compatible state and safe
+menu-only operation. These component tests do not qualify an ISO.
+
 ## Binary cache
 
 Sekka overrides `cargo-geiger` 0.13 (`nix/overlays/cargo-geiger.nix`, wired by `modules/cargo-geiger-fix.nix`) because its locked `libgit2-sys` needs
