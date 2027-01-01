@@ -63,15 +63,17 @@ in
     })
     (lib.mkIf cfg.tuning.enable {
       boot.kernel.sysctl = {
-        "vm.vfs_cache_pressure" = 50;
+        # Retain upstream reclaim and anti-fragmentation defaults. On smaller
+        # systems the retained inode/dentry slab and disabled compaction can
+        # exhaust high-order allocations even with free swap (#571).
+        "vm.vfs_cache_pressure" = lib.mkDefault 100;
         # Absolute dirty limits avoid multi-gigabyte writeback stalls on
         # machines with lots of RAM.
         "vm.dirty_bytes" = 268435456;
         "vm.dirty_background_bytes" = 67108864;
         "vm.dirty_writeback_centisecs" = 1500;
-        # CachyOS kernel defaults: no watermark boosting or proactive compaction.
-        "vm.watermark_boost_factor" = 0;
-        "vm.compaction_proactiveness" = 0;
+        "vm.watermark_boost_factor" = lib.mkDefault 15000;
+        "vm.compaction_proactiveness" = lib.mkDefault 20;
         "kernel.nmi_watchdog" = 0;
         "kernel.kptr_restrict" = 2;
         "net.core.netdev_max_backlog" = 4096;

@@ -17,7 +17,8 @@
 //!
 //! ```text
 //! systemd-run --user --scope --unit=… --description=<Name> --collect \
-//!     [--expand-environment=no] -- /bin/sh -c 'exec 2>&1; "$@" & wait "$!"' aizome-launch argv…
+//!     [--property=OOMPolicy=continue] [--expand-environment=no] \
+//!     -- /bin/sh -c 'exec 2>&1; "$@" & wait "$!"' aizome-launch argv…
 //! ```
 //!
 //! With `--scope`, systemd-run asks the manager for a scope holding its own
@@ -512,7 +513,13 @@ fn spawn_scope(
     command.args(prefix).args(["--user", "--scope", "--collect"]);
     command.arg(format!("--unit={unit}"));
     command.arg(format!("--description={}", entry.name));
-    if systemd_version(systemd_run).is_some_and(|version| version >= 254) {
+    let version = systemd_version(systemd_run).unwrap_or_default();
+    // Scopes gained OOMPolicy in systemd 253. Keep the browser's other
+    // processes running when the kernel kills one renderer.
+    if version >= 253 {
+        command.arg("--property=OOMPolicy=continue");
+    }
+    if version >= 254 {
         command.arg("--expand-environment=no");
     }
     command.args(["--", app_shell(), "-c", APP_WAIT, "aizome-launch"]).args(argv);
@@ -943,6 +950,41 @@ Exec=echo "\\$HOME" "a\\\\b" 100%% two\sspaces
         assert_eq!(session_of(field(&report, "stat")), pid);
         assert!(took < Duration::from_secs(2), "{took:?}");
         assert_reaped(pid);
+    }
+
+    #[test]
+    fn scope_requests_continue_oom_policy_when_supported() {
+        let probe = Probe::new("launch-oom-policy");
+        let shim = probe.tmp.write(
+            "systemd-run",
+            r#"version=$1
+expected=$2
+shift 2
+if [ "$1" = --version ]; then echo "systemd $version"; exit 0; fi
+policy=
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do
+    case "$1" in
+        --property=OOMPolicy=*) policy=${1#--property=OOMPolicy=} ;;
+        --unit=*) unit=${1#--unit=} ;;
+    esac
+    shift
+done
+[ "$policy" = "$expected" ] || exit 1
+echo "Running as unit: $unit" >&2
+shift
+exec "$@"
+"#,
+        );
+        for (version, expected) in [("252", ""), ("253", "continue"), ("256", "continue")] {
+            let backend = Backend::Systemd {
+                command: vec!["sh".into(), shim.to_string_lossy().into_owned(), version.into(), expected.into()],
+                timeout: SYSTEMD_TIMEOUT,
+            };
+            let launched = launch_with(&probe.entry(""), &LaunchOptions::default(), &backend).unwrap();
+            assert!(launched[0].unit.is_some(), "unexpected scope OOMPolicy on systemd {version}");
+            probe.report(launched[0].pid);
+            assert_reaped(launched[0].pid);
+        }
     }
 
     #[test]

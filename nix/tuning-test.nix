@@ -109,6 +109,15 @@ pkgs.testers.runNixOSTest {
     WAIT = 120
 
     machine.wait_for_unit("ananicy-cpp.service")
+    machine.wait_for_unit("systemd-sysctl.service")
+
+    with subtest("Memory reclaim and compaction retain upstream defaults"):
+        for key, value in {
+            "vfs_cache_pressure": 100,
+            "watermark_boost_factor": 15000,
+            "compaction_proactiveness": 20,
+        }.items():
+            assert machine.succeed(f"sysctl -n vm.{key}").strip() == str(value), key
 
     # Ubuntu's lowlatency-kernel boot options take effect.
     cmdline = machine.succeed("cat /proc/cmdline")
@@ -293,6 +302,7 @@ pkgs.testers.runNixOSTest {
         assert "/session.slice/" not in group, group
         scope = group.strip().split("/")[-1]
         assert scope.endswith(".scope"), group
+        assert machine.succeed(user(f"systemctl --user show -P OOMPolicy {scope}")).strip() == "continue"
         assert machine.succeed(user(f"systemctl --user show -P CPUWeight {scope}")).strip() in ("100", "[not set]")
   '';
 }

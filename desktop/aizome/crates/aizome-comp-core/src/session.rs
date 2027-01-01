@@ -157,7 +157,18 @@ pub fn spawn_then(
         std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).is_some_and(|dir| dir.join("systemd/private").exists());
     let mut cmd = if let Some(systemd_run) = which("systemd-run").filter(|_| manager) {
         let mut cmd = Command::new(systemd_run);
-        cmd.args(["--user", "--scope", "--collect", "--quiet", "--slice=app.slice", "--expand-environment=no", "--"]);
+        // Match desktop-entry scopes: an OOM-killed child must not take
+        // down every other process in the application.
+        cmd.args([
+            "--user",
+            "--scope",
+            "--collect",
+            "--quiet",
+            "--slice=app.slice",
+            "--property=OOMPolicy=continue",
+            "--expand-environment=no",
+            "--",
+        ]);
         cmd.arg(prog);
         cmd
     } else {

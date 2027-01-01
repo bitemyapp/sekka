@@ -53,7 +53,7 @@ their flake's Sekka input, so updates bring changes to it.
 
 | Area | Setting |
 |---|---|
-| Memory | `vm.vfs_cache_pressure=50`; `vm.dirty_bytes=256 MiB` and `vm.dirty_background_bytes=64 MiB`, absolute limits that avoid huge writeback stalls on large-RAM machines; `vm.dirty_writeback_centisecs=1500`; `vm.watermark_boost_factor=0` and `vm.compaction_proactiveness=0`, as in the CachyOS kernel |
+| Memory | Linux defaults for reclaim and compaction (`vm.vfs_cache_pressure=100`, `vm.watermark_boost_factor=15000`, `vm.compaction_proactiveness=20`). Absolute limits of `vm.dirty_bytes=256 MiB` and `vm.dirty_background_bytes=64 MiB` avoid huge writeback stalls on large-RAM machines. `vm.dirty_writeback_centisecs=1500`. |
 | Transparent huge pages | `defrag=defer+madvise`, `khugepaged/max_ptes_none=409` |
 | Kernel | `kernel.nmi_watchdog=0` plus the `nowatchdog` parameter; watchdog modules `iTCO_wdt`, `sp5100_tco` and `wdat_wdt` blacklisted; `kernel.kptr_restrict=2`; console log level 3; `ntsync` module loaded for Wine/Proton; `preempt=full rcu_nocbs=all` (below) |
 | I/O | mq-deadline for NVMe and SATA SSDs, BFQ for rotating disks (below) |
@@ -62,6 +62,25 @@ their flake's Sekka input, so updates bring changes to it.
 | Memory pressure | systemd-oomd enabled for system and user slices |
 | systemd | `DefaultTimeoutStopSec=10s` for system and user managers; `DefaultLimitNOFILE` 2048:2097152 (system) and 1024:1048576 (user); `Delegate=cpu cpuset io memory pids` for user managers; journal capped at 50 MiB; coredumps cleaned after 3 days; rtkit logging at info |
 | Services already default in NixOS | weekly fstrim, dbus-broker, systemd initrd |
+
+### Memory fragmentation
+
+A report on a 16 GiB Btrfs/NVIDIA laptop ([#571](https://github.com/bitemyapp/sekka/issues/571))
+showed repeated order-3 (32 KiB) allocations failing in `nvidia_drm`,
+with free swap but no contiguous blocks of the requested size in the relevant
+zones. Retaining more inode and dentry cache while disabling watermark
+boosting and proactive compaction can make fragmentation worse.
+
+Sekka uses the [Linux defaults](https://docs.kernel.org/admin-guide/sysctl/vm.html)
+for these three settings. Background compaction can add latency and cannot
+guarantee every large allocation will succeed. Administrators can override
+the settings through `boot.kernel.sysctl`. Sekka leaves `vm.min_free_kbytes`
+and `vm.watermark_scale_factor` unchanged.
+
+On systemd 253 and later, Aizome requests `OOMPolicy=continue` for application
+scopes. If the kernel kills one renderer, systemd leaves the other processes
+running so a browser such as Chromium can recover. The kernel OOM killer and
+systemd-oomd remain active, and explicit stops still apply to the whole scope.
 
 ### Preemption and RCU
 
