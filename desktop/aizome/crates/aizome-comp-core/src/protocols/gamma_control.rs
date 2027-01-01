@@ -61,7 +61,8 @@ impl Dispatch<Manager, ()> for State {
     ) {
         if let zwlr_gamma_control_manager_v1::Request::GetGammaControl { id, output } = request {
             let output = Output::from_resource(&output);
-            let size = output.as_ref().map(|o| state.backend.gamma_size(o)).unwrap_or(0);
+            let hdr_active = output.as_ref().is_some_and(|o| state.az.out.get(o).is_some_and(|s| s.color.hdr));
+            let size = if hdr_active { 0 } else { output.as_ref().map(|o| state.backend.gamma_size(o)).unwrap_or(0) };
             let taken = output.as_ref().is_some_and(|o| state.az.out.get(o).is_some_and(|s| s.gamma_client));
             if size == 0 || taken {
                 let c = init.init(id, ControlData { output: None });

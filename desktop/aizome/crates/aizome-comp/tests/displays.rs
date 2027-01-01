@@ -22,7 +22,16 @@ fn output(c: &Compositor, name: &str) -> OutputInfo {
 }
 
 fn config(name: &str, enabled: Option<bool>) -> Request {
-    Request::OutputConfig { name: name.into(), mode: None, scale: None, position: None, transform: None, enabled }
+    Request::OutputConfig {
+        name: name.into(),
+        mode: None,
+        scale: None,
+        position: None,
+        transform: None,
+        enabled,
+        hdr: None,
+        sdr_brightness: None,
+    }
 }
 
 fn two() -> Options<'static> {
@@ -503,6 +512,8 @@ fn opening_the_lid_restores_the_live_panel_configuration() {
         position: Some([-1280, 100]),
         transform: None,
         enabled: None,
+        hdr: None,
+        sdr_brightness: None,
     });
     let before = output(&c, "eDP-1");
     for _ in 0..3 {

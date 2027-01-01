@@ -77,6 +77,10 @@ pub fn sample_outputs() -> SampleOutputs {
         usable: aizome_ipc::Rect::new(1440, 24, 1920, 1056),
         physical_size_mm: (597, 336),
         powered: true,
+        hdr_supported: true,
+        sdr_brightness: aizome_config::compositor::DEFAULT_SDR_BRIGHTNESS,
+        max_luminance: Some(1015),
+        min_luminance: Some(0.0002),
         ..OutputInfo::default()
     };
     SampleOutputs { on: vec![laptop, monitor], off: Vec::new(), requests: Vec::new() }
@@ -100,7 +104,7 @@ impl SampleOutputs {
             }
             return Ok(());
         }
-        let Request::OutputConfig { name, mode, scale, position, transform, enabled } = req else {
+        let Request::OutputConfig { name, mode, scale, position, transform, enabled, hdr, sdr_brightness } = req else {
             return Err("the sample compositor takes only output-config and mirror-output".into());
         };
         if *enabled == Some(false) {
@@ -137,6 +141,15 @@ impl SampleOutputs {
         if let Some([x, y]) = position {
             o.logical.x = *x;
             o.logical.y = *y;
+        }
+        if let Some(want_hdr) = hdr {
+            if *want_hdr && !o.hdr_supported {
+                return Err(format!("{name} does not support HDR"));
+            }
+            o.hdr = *want_hdr;
+        }
+        if let Some(nits) = sdr_brightness {
+            o.sdr_brightness = *nits;
         }
         let m = o.current_mode.clone().unwrap_or_default();
         let (w, h) =

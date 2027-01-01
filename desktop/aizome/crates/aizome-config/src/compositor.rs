@@ -100,6 +100,13 @@ impl Settings {
     }
 }
 
+/// Default SDR reference white luminance on HDR displays (ITU-R BT.2408: 203 cd/m²).
+pub const DEFAULT_SDR_BRIGHTNESS: u32 = 203;
+/// Minimum configurable SDR reference white luminance on HDR displays (cd/m²).
+pub const MIN_SDR_BRIGHTNESS: u32 = 80;
+/// Maximum configurable SDR reference white luminance on HDR displays (cd/m²).
+pub const MAX_SDR_BRIGHTNESS: u32 = 500;
+
 impl OutputConfig {
     /// The connector this display mirrors (`mirror = "eDP-1"`).
     pub fn mirror(&self) -> Option<&str> {
@@ -110,6 +117,24 @@ impl OutputConfig {
     /// else decides (`primary = true`).
     pub fn primary(&self) -> bool {
         self.extra.get("primary").and_then(toml::Value::as_bool).unwrap_or(false)
+    }
+
+    /// High Dynamic Range on or off (`hdr = true`).
+    pub fn hdr(&self) -> Option<bool> {
+        self.extra.get("hdr").and_then(toml::Value::as_bool)
+    }
+
+    /// SDR content brightness (reference white) in cd/m² while HDR is on
+    /// (`sdr_brightness = 203`), clamped to [`MIN_SDR_BRIGHTNESS`]..=[`MAX_SDR_BRIGHTNESS`].
+    pub fn sdr_brightness(&self) -> Option<u32> {
+        let v = match self.extra.get("sdr_brightness") {
+            Some(toml::Value::Integer(i)) => (*i).clamp(MIN_SDR_BRIGHTNESS as i64, MAX_SDR_BRIGHTNESS as i64) as u32,
+            Some(toml::Value::Float(f)) if f.is_finite() => {
+                f.round().clamp(MIN_SDR_BRIGHTNESS as f64, MAX_SDR_BRIGHTNESS as f64) as u32
+            }
+            _ => return None,
+        };
+        Some(v)
     }
 }
 
@@ -281,7 +306,7 @@ mod tests {
     #[test]
     fn extra_keys_read_with_defaults() {
         let s = Settings::from_toml(
-            "[windows]\ntab_double_click = \"minimise\"\n[input.pointer]\nscroll_factor = 2.5\n[input.keyboard]\nsticky_keys = true\nslow_keys = true\nslow_keys_ms = 450\n[performance]\nrenderer = \"software\"\n[[outputs]]\nname = \"HDMI-A-1\"\nmirror = \"eDP-1\"\nprimary = true\n",
+            "[windows]\ntab_double_click = \"minimise\"\n[input.pointer]\nscroll_factor = 2.5\n[input.keyboard]\nsticky_keys = true\nslow_keys = true\nslow_keys_ms = 450\n[performance]\nrenderer = \"software\"\n[[outputs]]\nname = \"HDMI-A-1\"\nmirror = \"eDP-1\"\nprimary = true\nhdr = true\nsdr_brightness = 250\n",
         )
         .unwrap();
         assert_eq!(s.windows.tab_double_click(), TabDoubleClick::Minimise);
@@ -294,6 +319,13 @@ mod tests {
         assert_eq!(s.renderer_choice(), RendererChoice::Software);
         assert_eq!(s.outputs[0].mirror(), Some("eDP-1"));
         assert!(s.outputs[0].primary());
+        assert_eq!(s.outputs[0].hdr(), Some(true));
+        assert_eq!(s.outputs[0].sdr_brightness(), Some(250));
+        // Out-of-range sdr_brightness clamps cleanly.
+        let clamped = Settings::from_toml("[[outputs]]\nname = \"DP-1\"\nsdr_brightness = 900\n").unwrap();
+        assert_eq!(clamped.outputs[0].sdr_brightness(), Some(MAX_SDR_BRIGHTNESS));
+        let low = Settings::from_toml("[[outputs]]\nname = \"DP-1\"\nsdr_brightness = 10\n").unwrap();
+        assert_eq!(low.outputs[0].sdr_brightness(), Some(MIN_SDR_BRIGHTNESS));
         let d = Settings::default();
         assert_eq!(d.windows.tab_double_click(), TabDoubleClick::Fill);
         assert_eq!(d.input.keyboard.slow_keys(), None);
@@ -301,6 +333,8 @@ mod tests {
         // Written back as they were.
         let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
         assert_eq!(back.outputs[0].mirror(), Some("eDP-1"));
+        assert_eq!(back.outputs[0].hdr(), Some(true));
+        assert_eq!(back.outputs[0].sdr_brightness(), Some(250));
     }
 
     #[test]

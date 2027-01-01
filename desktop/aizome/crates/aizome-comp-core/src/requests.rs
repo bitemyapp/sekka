@@ -73,7 +73,7 @@ impl State {
                 self.reload_config()?;
                 Response::Ok
             }
-            Request::OutputConfig { name, mode, scale, position, transform, enabled } => {
+            Request::OutputConfig { name, mode, scale, position, transform, enabled, hdr, sdr_brightness } => {
                 let mode = match mode {
                     Some(m) => Some(aizome_config::parse_mode(&m).ok_or_else(|| format!("bad mode {m}"))?),
                     None => None,
@@ -85,6 +85,8 @@ impl State {
                     position: position.map(|p| (p[0], p[1])),
                     transform: transform.map(transform_from_ipc),
                     enabled,
+                    hdr,
+                    sdr_brightness,
                 };
                 self.configure_output(&change)?;
                 Response::Ok

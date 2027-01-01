@@ -91,6 +91,8 @@ impl State {
                 position: cfg.position.map(|p| (p[0], p[1])),
                 transform: cfg.transform.map(crate::outputs::transform_from_config),
                 enabled: cfg.enabled,
+                hdr: cfg.hdr(),
+                sdr_brightness: cfg.sdr_brightness(),
             };
             if let Err(e) = self.configure_output(&change) {
                 warn!("output {}: {e}", o.name());

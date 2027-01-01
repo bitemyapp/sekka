@@ -319,6 +319,8 @@ impl Dispatch<Configuration, ConfigData> for State {
                                 position: hc.position,
                                 transform: hc.transform,
                                 enabled: Some(true),
+                                hdr: None,
+                                sdr_brightness: None,
                             }
                         }
                         None => OutputChange { name: name.clone(), enabled: Some(false), ..Default::default() },

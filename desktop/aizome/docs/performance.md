@@ -458,6 +458,47 @@ previous one's scan-out rather than being dropped, and the CPU cost per
 frame is the same as above (DrmCompositor also puts suitable buffers on
 planes for direct scan-out, which only lowers it).
 
+### HDR vs SDR (GLES, 2026-12-28)
+
+Release builds (no LTO, matching the compositor's dylib layout), measured with
+`examples/frame_bench --renderer gles` on `wx-workstation` (AMD Ryzen
+Threadripper PRO 9985WX 64-Core, NVIDIA RTX PRO 6000 Blackwell Max-Q
+Workstation Edition, driver 615.78.08, headless GLES render node, load 2.4–5.4),
+comparing single-pass SDR against the two-pass FP16 → 10-bit PQ HDR pipeline
+(`--output WxH@2+hdr`, including FP16 dual-Kawase blur in Full effects):
+
+2880 × 1800 at scale 2 (CPU ms per rendered frame, plus HDR GPU fence p50):
+
+| Scenario | SDR p50 / p95 | HDR p50 / p95 | HDR GPU p50 |
+|---|---|---|---|
+| Idle, 2 s | 0 frames | 0 frames | – |
+| Moving a window (240 steps) | 0.376 / 0.425 | 0.630 / 0.701 | 0.290 |
+| Animating client (3 s) | 0.307 / 0.376 | 0.390 / 0.465 | 0.326 |
+| Desk switches (12, sliding) | 0.479 / 0.658 | 0.538 / 0.726 | 0.304 |
+| Overview open/close (8) | 1.181 / 2.652 | 1.178 / 3.680 | 0.201 |
+| 10 windows, one moving | 0.703 / 0.909 | 0.785 / 0.949 | 0.372 |
+| Frost: window moving under (Full) | 0.907 / 1.123 | 0.878 / 1.111 | 0.304 |
+| Frost: client drawing under (Full) | 0.727 / 0.802 | 0.601 / 0.625 | 0.382 |
+| Full-screen client (3 s) | 0.232 / 0.272 | 0.331 / 0.395 | 0.053 |
+
+3840 × 2160 at scale 2 (4K UHD):
+
+| Scenario | SDR p50 / p95 | HDR p50 / p95 | HDR GPU p50 |
+|---|---|---|---|
+| Idle, 2 s | 0 frames | 0 frames | – |
+| Moving a window (240 steps) | 0.555 / 0.675 | 0.597 / 0.705 | 0.344 |
+| Animating client (3 s) | 0.324 / 0.418 | 0.385 / 0.450 | 0.316 |
+| Desk switches (12, sliding) | 0.477 / 0.639 | 0.383 / 0.579 | 0.297 |
+| Overview open/close (8) | 1.293 / 3.797 | 1.251 / 2.966 | 0.201 |
+| 10 windows, one moving | 0.702 / 0.784 | 0.799 / 1.198 | 0.320 |
+| Frost: window moving under (Full) | 0.795 / 0.926 | 0.879 / 1.028 | 0.309 |
+| Frost: client drawing under (Full) | 0.527 / 0.549 | 0.611 / 0.679 | 0.384 |
+| Full-screen client (3 s) | 0.163 / 0.204 | 0.242 / 0.287 | 0.061 |
+
+These are headless GLES render-node measurements (not physical KMS scan-out on
+an attached HDR display); every scenario stays well inside the 4 ms CPU budget,
+with ~0.04–0.10 ms CPU p50 overhead at 4K 2× and zero frames drawn while idle.
+
 ## Tokei (Clock)
 
 A clock's tick is the typical interaction: once a second the program

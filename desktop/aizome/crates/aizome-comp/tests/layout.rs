@@ -185,6 +185,8 @@ fn a_late_deskbar_and_output_shrink_fit_free_windows_and_fullscreen_restores() {
         position: None,
         transform: None,
         enabled: None,
+        hdr: None,
+        sdr_brightness: None,
     });
     app.wait_seen("fullscreen refits changed output", |s| s.size == (1024, 640));
     c.ok(Request::Fullscreen { id: Some(free.id), state: Some(false) });
@@ -205,6 +207,8 @@ fn refitting_one_output_does_not_claim_a_window_on_its_neighbour() {
         position: Some([1200, 0]),
         transform: None,
         enabled: None,
+        hdr: None,
+        sdr_brightness: None,
     });
     let _app = c.client(Spec::new("neighbour", 0x886644));
     let w = c.wait_window("neighbour");

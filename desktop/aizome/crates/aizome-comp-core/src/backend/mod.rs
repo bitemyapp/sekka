@@ -11,6 +11,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::RenderElementStates;
+use smithay::backend::renderer::gles::GlesTexture;
 use smithay::backend::renderer::{Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::{
@@ -24,12 +25,14 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Buffer as BufferCoords, Rectangle, Size, Transform};
 
-use crate::render::{OutputElement, scene_elements};
+use crate::color::math::{TargetSpace, srgb_solid_to_hdr_nits};
+use crate::color::pipeline::{ColorRenderer, HdrPassState, HdrPresentElement};
+use crate::render::{OutputElement, scene_elements_for_target};
 use crate::scene::Scene;
 use crate::state::Aizome;
 
 pub enum Backend {
-    Headless(headless::Headless),
+    Headless(Box<headless::Headless>),
     Winit(Box<winit::WinitBackend>),
     Udev(Box<udev::Udev>),
 }
@@ -210,6 +213,9 @@ impl Backend {
             Backend::Udev(u) => u.configure_output(az, change),
             Backend::Headless(h) => h.configure_output(az, change),
             Backend::Winit(_) if change.enabled == Some(false) => Err("the window's output can't be turned off".into()),
+            Backend::Winit(_) if change.hdr == Some(true) => {
+                Err("HDR is not supported on the nested winit backend".into())
+            }
             Backend::Winit(_) => crate::outputs::apply_logical(az, change),
         }
     }
@@ -230,10 +236,13 @@ impl Backend {
         }
     }
 
-    /// Night Light's temperature on the displays that take gamma ramps.
+    /// Night Light's temperature on displays that support it (DRM gamma LUT on
+    /// SDR outputs, or linear BT.2020 shader matrix on HDR outputs).
     pub fn set_temperature(&mut self, az: &mut Aizome, kelvin: u32) {
-        if let Backend::Udev(u) = self {
-            u.set_temperature(az, kelvin);
+        match self {
+            Backend::Udev(u) => u.set_temperature(az, kelvin),
+            Backend::Headless(h) => h.set_temperature(az),
+            Backend::Winit(_) => {}
         }
     }
 
@@ -275,7 +284,7 @@ pub fn render_frame<R>(
     wait_gpu: bool,
 ) -> Result<Frame, String>
 where
-    R: Renderer + ImportAll + ImportMem + crate::blur::BlurRenderer,
+    R: Renderer + ImportAll + ImportMem + crate::blur::BlurRenderer + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let res = tracker.render_output(renderer, framebuffer, age, elements, clear).map_err(|e| format!("{e:?}"))?;
@@ -290,6 +299,37 @@ where
     };
     let states = res.states;
     Ok(Frame { damaged, states, cpu, gpu })
+}
+
+/// Runs Pass 1 of the two-pass HDR pipeline: composites `elements` in linear
+/// BT.2020 cd/m² into the persistent `GL_RGBA16F` intermediate in `pass`, then
+/// returns the Pass 2 [`HdrPresentElement`], whether Pass 2 has work, and Pass
+/// 1's element states (for client frame callbacks & presentation feedback).
+#[allow(clippy::too_many_arguments)]
+pub fn render_hdr_pass<R>(
+    renderer: &mut R,
+    pass: &mut HdrPassState,
+    elements: &[OutputElement<R>],
+    clear_nits: [f32; 4],
+    night_kelvin: u32,
+    max_luminance: f32,
+    dither_bits: u8,
+) -> Result<(HdrPresentElement, bool, RenderElementStates), String>
+where
+    R: Renderer + ImportAll + ImportMem + Bind<GlesTexture> + crate::blur::BlurRenderer + ColorRenderer,
+    R::TextureId: Clone + Send + 'static,
+{
+    let age = if pass.valid { 1 } else { 0 };
+    let res = {
+        let mut fb = renderer.bind(&mut pass.texture).map_err(|e| format!("bind HDR FP16: {e:?}"))?;
+        pass.tracker
+            .render_output(renderer, &mut fb, age, elements, clear_nits)
+            .map_err(|e| format!("render HDR pass 1: {e:?}"))?
+    };
+    let states = res.states;
+    let damage = res.damage.cloned();
+    let (present, changed) = pass.finish_pass1(damage, night_kelvin, max_luminance, dither_bits);
+    Ok((present, changed, states))
 }
 
 /// After a frame: statistics, the surfaces' primary outputs, frame
@@ -417,12 +457,19 @@ pub fn capture_with<R, T>(
     clear: [f32; 4],
 ) -> Result<Capture, String>
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem + crate::blur::BlurRenderer,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let size = az.output_pixels(output).ok_or("the output has no mode")?;
     let scale = output.current_scale().fractional_scale();
-    let (elements, clear) = scene_for::<R, T>(renderer, az, output, scene, clear);
+    let (elements, clear) = scene_for_target::<R, T>(renderer, az, output, scene, clear, TargetSpace::SdrSrgb);
     let buffer_size: Size<i32, BufferCoords> = Size::from((size.w, size.h));
     let mut target: T =
         renderer.create_buffer(Fourcc::Abgr8888, buffer_size).map_err(|e| format!("offscreen buffer: {e:?}"))?;
@@ -449,7 +496,14 @@ pub fn memory_with<R, T>(
     scale: f64,
 ) -> Result<Capture, String>
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem + crate::blur::BlurRenderer,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     use smithay::backend::renderer::element::Kind;
@@ -571,15 +625,51 @@ pub fn scene_for<R, T>(
     clear: [f32; 4],
 ) -> (Vec<OutputElement<R>>, [f32; 4])
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem + crate::blur::BlurRenderer,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
+    R::TextureId: Clone + Send + 'static,
+{
+    scene_for_target::<R, T>(renderer, az, output, scene, clear, TargetSpace::SdrSrgb)
+}
+
+/// Like [`scene_for`], targeting either SDR sRGB or HDR Linear BT.2020 nits.
+pub fn scene_for_target<R, T>(
+    renderer: &mut R,
+    az: &Aizome,
+    output: &Output,
+    scene: &Scene,
+    clear: [f32; 4],
+    target: TargetSpace,
+) -> (Vec<OutputElement<R>>, [f32; 4])
+where
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     let Some(source) = az.mirror_source(output) else {
         let scale = output.current_scale().fractional_scale();
-        return (scene_elements(renderer, scale, scene), clear);
+        let clear = match target {
+            TargetSpace::SdrSrgb => clear,
+            TargetSpace::HdrLinearBt2020 { sdr_brightness, max_luminance } => {
+                srgb_solid_to_hdr_nits(clear, sdr_brightness, max_luminance)
+            }
+        };
+        return (scene_elements_for_target(renderer, scale, scene, target), clear);
     };
     let black = [0.0, 0.0, 0.0, 1.0];
-    match mirror_elements::<R, T>(renderer, az, output, &source, scene, clear) {
+    match mirror_elements::<R, T>(renderer, az, output, &source, scene, clear, target) {
         Ok(e) => (e, black),
         Err(e) => {
             tracing::warn!("mirroring {} on {}: {e}", source.name(), output.name());
@@ -595,9 +685,17 @@ fn mirror_elements<R, T>(
     source: &Output,
     scene: &Scene,
     clear: [f32; 4],
+    target: TargetSpace,
 ) -> Result<Vec<OutputElement<R>>, String>
 where
-    R: Renderer + ImportAll + ImportMem + Offscreen<T> + Bind<T> + ExportMem + crate::blur::BlurRenderer,
+    R: Renderer
+        + ImportAll
+        + ImportMem
+        + Offscreen<T>
+        + Bind<T>
+        + ExportMem
+        + crate::blur::BlurRenderer
+        + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
     use smithay::backend::renderer::element::Kind;
@@ -631,7 +729,18 @@ where
         Kind::Unspecified,
     )
     .map_err(|e| format!("{e:?}"))?;
-    Ok(vec![OutputElement::Memory(e)])
+    if matches!(target, TargetSpace::HdrLinearBt2020 { .. }) {
+        renderer.prepare_color_shaders();
+        let params = crate::color::pipeline::ColorTransformParams::build(
+            &crate::color::ImageDescription::srgb(),
+            crate::color::RenderingIntent::Perceptual,
+            crate::color::ColorRepresentation::default(),
+            target,
+        );
+        Ok(vec![OutputElement::ColorMemory(crate::color::pipeline::ColorElement::from_memory(e, params))])
+    } else {
+        Ok(vec![OutputElement::Memory(e)])
+    }
 }
 
 /// A picture of size `src` fitted into `dst`: its size and where it goes.

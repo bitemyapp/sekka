@@ -139,6 +139,10 @@ pub struct Display {
     /// Reported by the compositor now (else known only from the settings
     /// file, as a display that's off).
     pub present: bool,
+    /// True if the display and driver support HDR (PQ / BT.2020).
+    pub hdr_supported: bool,
+    /// Peak luminance reported by the display's EDID (cd/m²).
+    pub max_luminance: Option<u32>,
     pub settings: Settings,
 }
 
@@ -155,6 +159,10 @@ pub struct Settings {
     pub transform: Transform,
     /// Showing the display with this connector (placed over it).
     pub mirror: Option<String>,
+    /// High Dynamic Range on or off.
+    pub hdr: bool,
+    /// SDR reference white level while HDR is on (cd/m²).
+    pub sdr_brightness: u32,
 }
 
 impl Settings {
@@ -195,6 +203,11 @@ impl Display {
         // The compositor says what it mirrors (a mirror previewed, or set
         // elsewhere); the settings file, for a compositor that doesn't.
         let mirror = o.mirror.clone().filter(|m| !m.is_empty()).or_else(|| entry.and_then(mirror_of));
+        let sdr_brightness = if o.sdr_brightness > 0 {
+            o.sdr_brightness
+        } else {
+            entry.and_then(|e| e.sdr_brightness()).unwrap_or(aizome_config::compositor::DEFAULT_SDR_BRIGHTNESS)
+        };
         Display {
             name: o.name.clone(),
             make: o.make.trim().to_owned(),
@@ -204,6 +217,8 @@ impl Display {
             preferred,
             physical_mm: o.physical_size_mm,
             present: true,
+            hdr_supported: o.hdr_supported,
+            max_luminance: o.max_luminance,
             settings: Settings {
                 name: o.name.clone(),
                 enabled: o.enabled,
@@ -213,6 +228,8 @@ impl Display {
                 scale: if o.scale > 0.0 { o.scale } else { 1.0 },
                 transform: o.transform,
                 mirror,
+                hdr: o.hdr,
+                sdr_brightness,
             },
         }
     }
@@ -669,12 +686,24 @@ pub fn changed(before: &[Settings], after: &[Settings]) -> Vec<String> {
     after.iter().filter(|s| !before.contains(s)).map(|s| s.name.clone()).collect()
 }
 
+/// Upper limit for the SDR content brightness slider on `d`, in cd/m².
+pub fn sdr_brightness_max(d: &Display) -> u32 {
+    use aizome_config::compositor::{MAX_SDR_BRIGHTNESS, MIN_SDR_BRIGHTNESS};
+    d.max_luminance.unwrap_or(MAX_SDR_BRIGHTNESS).clamp(MIN_SDR_BRIGHTNESS, MAX_SDR_BRIGHTNESS)
+}
+
 /// Whether a change can leave a screen blank (and so asks to be kept):
-/// resolution, refresh rate, rotation, mirroring, or turning a display
-/// off or on.
+/// resolution, refresh rate, rotation, mirroring, HDR mode, or turning a
+/// display off or on.
 pub fn risky(before: &[Settings], after: &[Settings]) -> bool {
     after.iter().any(|a| match before.iter().find(|b| b.name == a.name) {
-        Some(b) => a.mode != b.mode || a.transform != b.transform || a.mirror != b.mirror || a.enabled != b.enabled,
+        Some(b) => {
+            a.mode != b.mode
+                || a.transform != b.transform
+                || a.mirror != b.mirror
+                || a.enabled != b.enabled
+                || a.hdr != b.hdr
+        }
         None => true,
     })
 }
@@ -689,6 +718,8 @@ pub fn request(s: &Settings) -> Request {
             position: None,
             transform: None,
             enabled: Some(false),
+            hdr: None,
+            sdr_brightness: None,
         };
     }
     Request::OutputConfig {
@@ -698,6 +729,8 @@ pub fn request(s: &Settings) -> Request {
         position: Some([s.x, s.y]),
         transform: Some(s.transform),
         enabled: Some(true),
+        hdr: Some(s.hdr),
+        sdr_brightness: s.hdr.then_some(s.sdr_brightness),
     }
 }
 
@@ -764,6 +797,14 @@ pub fn write_entries(outputs: &mut Vec<OutputConfig>, displays: &[(ConfigKey, Se
         } else {
             e.extra.remove("primary");
         }
+        if s.hdr || e.extra.contains_key("hdr") {
+            e.extra.insert("hdr".into(), toml::Value::Boolean(s.hdr));
+        }
+        if s.hdr || s.sdr_brightness != aizome_config::compositor::DEFAULT_SDR_BRIGHTNESS {
+            e.extra.insert("sdr_brightness".into(), toml::Value::Integer(s.sdr_brightness as i64));
+        } else {
+            e.extra.remove("sdr_brightness");
+        }
     }
     // One main display: the others' marks go.
     if let Some(main) = main {
@@ -801,6 +842,8 @@ pub fn known_off(outputs: &[OutputConfig], present: &[Display]) -> Vec<Display> 
                 preferred: Some(mode),
                 physical_mm: (0, 0),
                 present: false,
+                hdr_supported: false,
+                max_luminance: None,
                 settings: Settings {
                     name,
                     enabled: false,
@@ -810,6 +853,8 @@ pub fn known_off(outputs: &[OutputConfig], present: &[Display]) -> Vec<Display> 
                     scale: e.scale.unwrap_or(1.0),
                     transform: e.transform.map(ipc_transform).unwrap_or_default(),
                     mirror: None,
+                    hdr: e.hdr().unwrap_or(false),
+                    sdr_brightness: e.sdr_brightness().unwrap_or(aizome_config::compositor::DEFAULT_SDR_BRIGHTNESS),
                 },
             })
         })
@@ -1061,5 +1106,26 @@ mod tests {
         infer_mirrors(&mut ds);
         assert_eq!(ds[1].settings.mirror.as_deref(), Some("eDP-1"));
         assert_eq!(ds[0].settings.mirror, None);
+    }
+
+    #[test]
+    fn hdr_toggle_is_risky_and_sdr_brightness_is_live_and_persisted() {
+        let (before, _) = two();
+        let mut with_hdr = before.clone();
+        with_hdr[0].hdr = true;
+        assert!(risky(&before, &with_hdr), "enabling HDR must prompt to keep or revert");
+
+        let mut brighter = with_hdr.clone();
+        brighter[0].sdr_brightness = 280;
+        assert!(!risky(&with_hdr, &brighter), "adjusting SDR brightness is live without modeset");
+
+        let req = request(&brighter[0]);
+        assert!(matches!(req, Request::OutputConfig { hdr: Some(true), sdr_brightness: Some(280), .. }), "{req:?}");
+
+        let d = Display::from_output(&output("DP-1", 3840, 2160, 2.0, 0), None);
+        let mut outputs = Vec::new();
+        write_entries(&mut outputs, &[(d.config_key(), brighter[0].clone())], Some("DP-1"));
+        assert_eq!(outputs[0].hdr(), Some(true));
+        assert_eq!(outputs[0].sdr_brightness(), Some(280));
     }
 }

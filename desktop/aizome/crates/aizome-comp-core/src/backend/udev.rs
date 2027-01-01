@@ -52,8 +52,12 @@ use smithay::wayland::dmabuf::DmabufFeedbackBuilder;
 use smithay::wayland::presentation::Refresh;
 use tracing::{error, info, warn};
 
-use super::{Capture, Frame, capture_with, post_frame, scene_for, take_feedback};
+use super::{Capture, Frame, capture_with, post_frame, render_hdr_pass, scene_for, scene_for_target, take_feedback};
 use crate::cli::RendererKind;
+use crate::color::drm_hdr::DrmHdrConnector;
+use crate::color::math::TargetSpace;
+use crate::color::pipeline::{HdrPassState, probe_gles_hdr_support};
+use crate::color::{OutputColorData, OutputColorState};
 use crate::outputs::{OutputChange, OutputSerial};
 use crate::render::OutputElement;
 use crate::state::{Aizome, State};
@@ -168,6 +172,10 @@ struct Surface {
     drm: SurfaceOutput,
     /// What changed under blurs since the last frame ([`crate::blur`]).
     blur_probe: crate::blur::Probe,
+    /// DRM connector HDR properties & active metadata blob.
+    hdr_connector: DrmHdrConnector,
+    /// Persistent `GL_RGBA16F` linear intermediate while HDR is active.
+    hdr_pass: Option<HdrPassState>,
     redraw: Redraw,
     modes: Vec<smithay::reexports::drm::control::Mode>,
 }
@@ -206,6 +214,8 @@ pub struct Udev {
     seat: String,
     primary_gpu: DrmNode,
     renderers: Renderers,
+    /// True if the primary GLES renderer supports `GL_RGBA16F` buffers and HDR shaders.
+    gpu_supports_hdr: bool,
     /// Thumbnails drawn once and kept (pixman), in the dumb buffers'
     /// channel order.
     thumbs: crate::thumbs::ThumbCache,
@@ -284,11 +294,36 @@ impl Udev {
                                 if let Err(e) = res {
                                     error!("reactivating a DRM device: {e}");
                                 }
+                                let drm_dev = match &d.manager {
+                                    Manager::Gles(m) => m.device(),
+                                    Manager::Pixman(m) => m.device(),
+                                };
                                 for s in d.surfaces.values_mut() {
                                     s.redraw = Redraw::Idle;
                                     match &mut s.drm {
                                         SurfaceOutput::Gles(o) => o.reset_buffers(),
                                         SurfaceOutput::Pixman(o) => o.reset_buffers(),
+                                    }
+                                    // Another VT may have cleared HDR metadata or Colorspace.
+                                    let color = state
+                                        .az
+                                        .out
+                                        .get(&s.output)
+                                        .map(|o| o.color.clone())
+                                        .unwrap_or_else(|| OutputColorData::get(&s.output));
+                                    if color.hdr {
+                                        if let Err(e) = s.hdr_connector.apply(
+                                            drm_dev,
+                                            s.connector,
+                                            &s.output.name(),
+                                            &color.capabilities,
+                                            true,
+                                        ) {
+                                            warn!("restoring HDR on {} after VT switch: {e}", s.output.name());
+                                        }
+                                        if let Some(pass) = s.hdr_pass.as_mut() {
+                                            pass.valid = false;
+                                        }
                                     }
                                     // The other VT may have lit a display
                                     // that's off here.
@@ -313,6 +348,7 @@ impl Udev {
             seat,
             primary_gpu,
             renderers,
+            gpu_supports_hdr: false,
             thumbs: crate::thumbs::ThumbCache::new(Fourcc::Argb8888),
             devices: HashMap::new(),
             libinput,
@@ -537,40 +573,134 @@ impl Udev {
                 });
                 match renderer {
                     Ok(mut r) => {
-                        let (mut elements, clear) = scene_for::<_, GlesRenderbuffer>(&mut r, az, output, &scene, clear);
-                        crate::blur::prepare(&mut surface.blur_probe, output, &mut elements, Some(render_node));
-                        match drm.render_frame(&mut r, &elements, clear, frame_flags(az)) {
-                            Ok(res) => {
-                                let damaged = !res.is_empty;
-                                let needs_sync = damaged && res.needs_sync();
-                                // An empty frame drew nothing: its plane still
-                                // names the previous frame's fence.
-                                let sync = match &res.primary_element {
-                                    PrimaryPlaneElement::Swapchain(e) if damaged => Some(&e.sync),
-                                    _ => None,
+                        let color =
+                            az.out.get(output).map(|o| o.color.clone()).unwrap_or_else(|| OutputColorData::get(output));
+                        type PreparedFrame<'r> =
+                            (Vec<OutputElement<UdevRenderer<'r>>>, [f32; 4], FrameFlags, Option<RenderElementStates>);
+                        let prepared: Result<PreparedFrame<'_>, String> = if color.hdr {
+                            if crate::render::hdr_direct_scanout_eligible(az, output, &scene) {
+                                // Exact matching BT.2020 PQ fullscreen client: pass straight through
+                                // with primary-plane direct scanout (and NO cursor/overlay plane scanout).
+                                let scale = output.current_scale().fractional_scale();
+                                let elements: Vec<OutputElement<UdevRenderer<'_>>> = match scene.first() {
+                                    Some(crate::scene::SceneItem::Surface { surface, loc, alpha, kind }) => {
+                                        smithay::backend::renderer::element::surface::render_elements_from_surface_tree(
+                                            &mut r, surface, *loc, scale, *alpha, *kind,
+                                        )
+                                        .into_iter()
+                                        .map(OutputElement::Surface)
+                                        .collect()
+                                    }
+                                    _ => Vec::new(),
                                 };
-                                let states = res.states;
-                                match wait_before_scanout(&mut device.copied, cross_gpu, sync, needs_sync) {
-                                    Err(e) if holds.may_hold() => {
-                                        // Leave the prepared frame unsubmitted. smithay
-                                        // drops it at the next render; every buffer
-                                        // repaints in full.
-                                        drm.with_compositor(|c| c.reset_buffer_ages());
-                                        retry_sync(az, output, &mut surface.redraw, holds);
-                                        Err(format!("waiting before scan-out: {e}"))
-                                    }
-                                    waited => {
-                                        if let Err(e) = waited {
-                                            warn!("showing {} without waiting for its frame: {e}", output.name());
+                                Ok((elements, [0.0, 0.0, 0.0, 1.0], FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT, None))
+                            } else if let Some(size) = az.output_pixels(output) {
+                                let scale = output.current_scale().fractional_scale();
+                                let sdr_brightness = color.effective_sdr_brightness();
+                                let max_lum = color.capabilities.max_luminance;
+                                let night_kelvin = if az.night.current == 0 {
+                                    aizome_config::compositor::NEUTRAL_K
+                                } else {
+                                    az.night.current
+                                };
+                                let target_space = TargetSpace::HdrLinearBt2020 {
+                                    sdr_brightness: sdr_brightness as f32,
+                                    max_luminance: max_lum,
+                                };
+                                let (mut elements, clear_nits) = scene_for_target::<_, GlesRenderbuffer>(
+                                    &mut r,
+                                    az,
+                                    output,
+                                    &scene,
+                                    clear,
+                                    target_space,
+                                );
+                                crate::blur::prepare(&mut surface.blur_probe, output, &mut elements, Some(render_node));
+                                let dither_bits = match drm.format() {
+                                    Fourcc::Abgr2101010
+                                    | Fourcc::Argb2101010
+                                    | Fourcc::Xbgr2101010
+                                    | Fourcc::Xrgb2101010 => 10,
+                                    _ => 8,
+                                };
+                                HdrPassState::ensure(
+                                    &mut surface.hdr_pass,
+                                    &mut r,
+                                    size,
+                                    scale,
+                                    sdr_brightness,
+                                    night_kelvin,
+                                )
+                                .and_then(|pass| {
+                                    render_hdr_pass(
+                                        &mut r,
+                                        pass,
+                                        &elements,
+                                        clear_nits,
+                                        night_kelvin,
+                                        max_lum,
+                                        dither_bits,
+                                    )
+                                })
+                                .map(|(present, _changed, pass1_states)| {
+                                    (
+                                        vec![OutputElement::HdrPresent(present)],
+                                        [0.0, 0.0, 0.0, 1.0],
+                                        FrameFlags::empty(),
+                                        Some(pass1_states),
+                                    )
+                                })
+                            } else {
+                                Err("output has no mode".into())
+                            }
+                        } else {
+                            surface.hdr_pass = None;
+                            let (mut elements, clear) =
+                                scene_for::<_, GlesRenderbuffer>(&mut r, az, output, &scene, clear);
+                            crate::blur::prepare(&mut surface.blur_probe, output, &mut elements, Some(render_node));
+                            let flags = frame_flags_for(az, crate::render::has_color_converted_elements(&elements));
+                            Ok((elements, clear, flags, None))
+                        };
+                        match prepared {
+                            Ok((elements, clear, flags, override_states)) => {
+                                match drm.render_frame(&mut r, &elements, clear, flags) {
+                                    Ok(res) => {
+                                        let damaged = !res.is_empty;
+                                        let needs_sync = damaged && res.needs_sync();
+                                        // An empty frame drew nothing: its plane still
+                                        // names the previous frame's fence.
+                                        let sync = match &res.primary_element {
+                                            PrimaryPlaneElement::Swapchain(e) if damaged => Some(&e.sync),
+                                            _ => None,
+                                        };
+                                        let states = override_states.unwrap_or(res.states);
+                                        match wait_before_scanout(&mut device.copied, cross_gpu, sync, needs_sync) {
+                                            Err(e) if holds.may_hold() => {
+                                                // Leave the prepared frame unsubmitted. smithay
+                                                // drops it at the next render; every buffer
+                                                // repaints in full.
+                                                drm.with_compositor(|c| c.reset_buffer_ages());
+                                                retry_sync(az, output, &mut surface.redraw, holds);
+                                                Err(format!("waiting before scan-out: {e}"))
+                                            }
+                                            waited => {
+                                                if let Err(e) = waited {
+                                                    warn!(
+                                                        "showing {} without waiting for its frame: {e}",
+                                                        output.name()
+                                                    );
+                                                }
+                                                queue(az, output, damaged, &states, |fb| {
+                                                    drm.queue_frame(fb).map_err(|e| format!("{e:?}"))
+                                                })
+                                                .map(|q| (q, states))
+                                            }
                                         }
-                                        queue(az, output, damaged, &states, |fb| {
-                                            drm.queue_frame(fb).map_err(|e| format!("{e:?}"))
-                                        })
-                                        .map(|q| (q, states))
                                     }
+                                    Err(e) => Err(format!("{e:?}")),
                                 }
                             }
-                            Err(e) => Err(format!("{e:?}")),
+                            Err(e) => Err(e),
                         }
                     }
                     Err(e) => Err(e),
@@ -698,8 +828,10 @@ impl Udev {
         drm.set_gamma(crtc, r, g, b).map_err(|e| e.to_string())
     }
 
-    /// Night Light: a temperature through every CRTC's gamma ramp (but
-    /// those a wlr-gamma-control client holds).
+    /// Night Light: a temperature through every CRTC's gamma ramp on SDR
+    /// outputs (except those a wlr-gamma-control client holds), and via the
+    /// linear BT.2020 Pass 2 shader on HDR outputs (resetting legacy CRTC gamma
+    /// to identity so it never distorts the PQ curve).
     pub fn set_temperature(&mut self, az: &mut Aizome, kelvin: u32) {
         for d in self.devices.values() {
             let drm = match &d.manager {
@@ -707,6 +839,19 @@ impl Udev {
                 Manager::Pixman(m) => m.device(),
             };
             for (crtc, s) in &d.surfaces {
+                if az.out.get(&s.output).is_some_and(|o| o.color.hdr) {
+                    // Reset CRTC gamma LUT to neutral identity on HDR outputs.
+                    let size = drm.get_crtc(*crtc).map(|c| c.gamma_length() as usize).unwrap_or(0);
+                    if size > 1 {
+                        let (r, g, b) = crate::night::ramps(aizome_config::compositor::NEUTRAL_K, size);
+                        let _ = drm.set_gamma(*crtc, &r, &g, &b);
+                    }
+                    if let Some(o) = az.out.get_mut(&s.output) {
+                        o.gamma = true;
+                    }
+                    az.queue_redraw(&s.output);
+                    continue;
+                }
                 if az.out.get(&s.output).is_some_and(|o| o.gamma_client) {
                     continue;
                 }
@@ -751,6 +896,12 @@ impl Udev {
             let id = *output.user_data().get::<UdevOutputId>().ok_or("not a DRM output")?;
             let device = self.devices.get_mut(&id.node).ok_or("no device")?;
             if let Some(mut s) = device.surfaces.remove(&id.crtc) {
+                let drm_dev = match &device.manager {
+                    Manager::Gles(m) => m.device(),
+                    Manager::Pixman(m) => m.device(),
+                };
+                s.hdr_connector.cleanup(drm_dev, s.connector);
+                s.hdr_pass = None;
                 let res = match &mut s.drm {
                     SurfaceOutput::Gles(o) => o.with_compositor(|c| c.clear()).map_err(|e| format!("{e:?}")),
                     SurfaceOutput::Pixman(o) => o.with_compositor(|c| c.clear()).map_err(|e| format!("{e:?}")),
@@ -789,11 +940,56 @@ impl Udev {
                 _ => Err("renderer and output disagree".into()),
             };
             res?;
+            s.hdr_pass = None;
+            let color = az.out.get(&output).map(|o| o.color.clone()).unwrap_or_else(|| OutputColorData::get(&output));
+            if color.hdr {
+                let drm_dev = match &device.manager {
+                    Manager::Gles(m) => m.device(),
+                    Manager::Pixman(m) => m.device(),
+                };
+                if let Err(e) = s.hdr_connector.apply(drm_dev, s.connector, &change.name, &color.capabilities, true) {
+                    warn!("re-applying HDR after mode change on {}: {e}", change.name);
+                }
+            }
             let wl = WlMode::from(mode);
             output.change_current_state(Some(wl), None, None, None);
             if let Some(o) = az.out.get_mut(&output) {
                 o.refresh = Duration::from_nanos(1_000_000_000_000 / wl.refresh.max(1) as u64);
             }
+        }
+        if change.hdr.is_some() || change.sdr_brightness.is_some() {
+            if let Some(nits) = change.sdr_brightness {
+                use aizome_config::compositor::{MAX_SDR_BRIGHTNESS, MIN_SDR_BRIGHTNESS};
+                if !(MIN_SDR_BRIGHTNESS..=MAX_SDR_BRIGHTNESS).contains(&nits) {
+                    return Err(format!(
+                        "sdr_brightness {nits} is out of range ({MIN_SDR_BRIGHTNESS}–{MAX_SDR_BRIGHTNESS} cd/m²)"
+                    ));
+                }
+            }
+            let color = az.out.get(&output).map(|o| o.color.clone()).unwrap_or_else(|| OutputColorData::get(&output));
+            if let Some(want_hdr) = change.hdr
+                && want_hdr != color.hdr
+            {
+                if want_hdr && !color.capabilities.hdr_supported {
+                    return Err(format!("{} does not support HDR", change.name));
+                }
+                let id = *output.user_data().get::<UdevOutputId>().ok_or("not a DRM output")?;
+                let device = self.devices.get_mut(&id.node).ok_or("no device")?;
+                let drm_dev = match &device.manager {
+                    Manager::Gles(m) => m.device(),
+                    Manager::Pixman(m) => m.device(),
+                };
+                let s = device.surfaces.get_mut(&id.crtc).ok_or("no surface")?;
+                s.hdr_connector.apply(drm_dev, s.connector, &change.name, &color.capabilities, want_hdr)?;
+                if !want_hdr {
+                    s.hdr_pass = None;
+                }
+                match &mut s.drm {
+                    SurfaceOutput::Gles(o) => o.with_compositor(|c| c.reset_buffer_ages()),
+                    SurfaceOutput::Pixman(o) => o.with_compositor(|c| c.reset_buffer_ages()),
+                }
+            }
+            crate::outputs::apply_color_settings(az, &output, change.hdr, change.sdr_brightness)?;
         }
         crate::outputs::apply_logical(az, change)
     }
@@ -909,6 +1105,9 @@ fn device_added(state: &mut State, node: DrmNode, path: &Path) -> Result<(), Str
                 .filter(|f| render_node.is_some() || f.modifier == Modifier::Linear)
                 .copied()
                 .collect();
+            if target == u.primary_gpu || !u.gpu_supports_hdr {
+                u.gpu_supports_hdr |= probe_gles_hdr_support(r.as_mut());
+            }
             (
                 Manager::Gles(DrmOutputManager::new(
                     drm,
@@ -1101,10 +1300,9 @@ fn connector_blob(drm: &DrmDevice, conn: connector::Handle, name: &str) -> Optio
     drm.get_property_blob(blob).ok()
 }
 
-/// Make, model and serial from a connector's EDID.
-fn edid_info(drm: &DrmDevice, conn: connector::Handle) -> (String, String, String) {
-    let unknown = || ("Unknown".to_string(), "Unknown".to_string(), String::new());
-    connector_blob(drm, conn, "EDID").and_then(|e| parse_edid(&e)).unwrap_or_else(unknown)
+/// Make, model, serial, primaries and HDR capabilities from a connector's EDID.
+fn edid_full_info(drm: &DrmDevice, conn: connector::Handle) -> crate::color::edid::EdidInfo {
+    connector_blob(drm, conn, "EDID").and_then(|e| crate::color::edid::parse_edid_full(&e)).unwrap_or_default()
 }
 
 /// Where a connector's picture goes in a monitor made of tiles (the
@@ -1277,12 +1475,15 @@ fn connector_connected_as(
     let name = connector_name(&info);
     let crate::backend::Backend::Udev(u) = &mut state.backend else { return };
     let primary = u.primary_gpu;
+    let gpu_supports_hdr = u.gpu_supports_hdr && matches!(u.renderers, Renderers::Gles(_));
     let Some(device) = u.devices.get_mut(&node) else { return };
     let drm = match &device.manager {
         Manager::Gles(m) => m.device(),
         Manager::Pixman(m) => m.device(),
     };
-    let (make, model, serial) = edid_info(drm, info.handle());
+    let edid = edid_full_info(drm, info.handle());
+    let (make, model, serial) = (edid.make.clone(), edid.model.clone(), edid.serial.clone());
+    let (color_caps, mut hdr_connector) = DrmHdrConnector::probe(drm, info.handle(), &name, &edid, gpu_supports_hdr);
     let modes: Vec<_> = info.modes().to_vec();
     if modes.is_empty() {
         return;
@@ -1318,6 +1519,7 @@ fn connector_connected_as(
     output.set_preferred(WlMode::from(preferred));
     output.user_data().insert_if_missing(|| UdevOutputId { node, crtc });
     output.user_data().insert_if_missing(|| OutputSerial(serial.clone()));
+    OutputColorData::set(&output, OutputColorState::new(color_caps.clone()));
     let wl_mode = WlMode::from(drm_mode);
     output.change_current_state(Some(wl_mode), None, None, None);
     // A laptop's panel behind its closed lid, with another display lit:
@@ -1386,6 +1588,23 @@ fn connector_connected_as(
             return;
         }
     };
+    let want_hdr = cfg.as_ref().and_then(|c| c.hdr()) == Some(true) && color_caps.hdr_supported;
+    let want_sdr_brightness = cfg.as_ref().and_then(|c| c.sdr_brightness());
+    let hdr_applied = if want_hdr {
+        let drm_dev = match &device.manager {
+            Manager::Gles(m) => m.device(),
+            Manager::Pixman(m) => m.device(),
+        };
+        match hdr_connector.apply(drm_dev, info.handle(), &name, &color_caps, true) {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("enabling configured HDR on {name}: {e}");
+                false
+            }
+        }
+    } else {
+        false
+    };
     device.connectors.insert(info.handle(), crtc);
     device.surfaces.insert(
         crtc,
@@ -1394,6 +1613,8 @@ fn connector_connected_as(
             connector: info.handle(),
             drm: drm_output,
             blur_probe: Default::default(),
+            hdr_connector,
+            hdr_pass: None,
             redraw: Redraw::Idle,
             modes,
         },
@@ -1401,8 +1622,25 @@ fn connector_connected_as(
     let scale = cfg.as_ref().and_then(|c| c.scale).unwrap_or_else(|| auto_scale(wl_mode.size.w, mm_w as i32));
     let x = state.az.outputs.iter().map(|o| state.az.output_rect(o).right()).max().unwrap_or(0);
     let pos = position.or(cfg.as_ref().and_then(|c| c.position).map(|p| (p[0], p[1]))).unwrap_or((x, 0));
-    info!(name, make, model, ?pos, scale, "output connected");
+    info!(
+        name,
+        make,
+        model,
+        ?pos,
+        scale,
+        hdr = hdr_applied,
+        hdr_supported = color_caps.hdr_supported,
+        "output connected"
+    );
     crate::outputs::add_output(&mut state.az, &output, wl_mode, scale, pos, &serial);
+    if hdr_applied || want_sdr_brightness.is_some() {
+        let _ = crate::outputs::apply_color_settings(
+            &mut state.az,
+            &output,
+            hdr_applied.then_some(true),
+            want_sdr_brightness,
+        );
+    }
     if let Some(t) = cfg.and_then(|c| c.transform) {
         output.change_current_state(None, Some(crate::outputs::transform_from_config(t)), None, None);
     }
@@ -1422,10 +1660,14 @@ fn connector_disconnected(state: &mut State, node: DrmNode, crtc: crtc::Handle) 
     }
     let Some(device) = u.devices.get_mut(&node) else { return };
     device.connectors.retain(|_, c| *c != crtc);
-    let Some(surface) = device.surfaces.remove(&crtc) else { return };
+    let Some(mut surface) = device.surfaces.remove(&crtc) else { return };
+    let drm_dev = match &device.manager {
+        Manager::Gles(m) => m.device(),
+        Manager::Pixman(m) => m.device(),
+    };
+    surface.hdr_connector.cleanup(drm_dev, surface.connector);
     info!("output {} disconnected", surface.output.name());
     crate::outputs::remove_output(&mut state.az, &surface.output);
-    let _ = surface.connector;
 }
 
 /// A frame reached the screen: presentation feedback, then the next frame
@@ -1440,6 +1682,18 @@ fn vblank(state: &mut State, node: DrmNode, crtc: crtc::Handle, metadata: &mut O
         SurfaceOutput::Pixman(o) => o.frame_submitted().map_err(|e| format!("{e:?}")),
     };
     let output = surface.output.clone();
+    if surface.hdr_connector.pending_commit {
+        let drm_dev = match &device.manager {
+            Manager::Gles(m) => m.device(),
+            Manager::Pixman(m) => m.device(),
+        };
+        let color = state.az.out.get(&output).map(|o| o.color.clone()).unwrap_or_else(|| OutputColorData::get(&output));
+        if let Err(e) =
+            surface.hdr_connector.apply(drm_dev, surface.connector, &output.name(), &color.capabilities, color.hdr)
+        {
+            warn!("deferred HDR commit on {}: {e}", output.name());
+        }
+    }
     let refresh = output
         .current_mode()
         .map(|m| Duration::from_nanos(1_000_000_000_000 / m.refresh.max(1) as u64))
@@ -1592,6 +1846,13 @@ fn apply_device_settings(d: &mut libinput::Device, input: &aizome_config::Input)
 /// off while the recovery overlay shows, so it shows above everything.
 fn frame_flags(az: &Aizome) -> FrameFlags {
     if az.recovery.is_open() { FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT } else { FrameFlags::DEFAULT }
+}
+
+/// On SDR outputs, suppress primary/overlay plane scanout whenever any surface
+/// requires colour-conversion shaders (e.g., an HDR PQ or wide-gamut window on
+/// an SDR display).
+fn frame_flags_for(az: &Aizome, has_color_converted: bool) -> FrameFlags {
+    if has_color_converted { FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT } else { frame_flags(az) }
 }
 
 #[cfg(test)]

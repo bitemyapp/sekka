@@ -70,7 +70,7 @@ Protocol version: **1** (`version` reports it).
 | `spawn` | `argv`, `cwd?`, `in_desk_folder` (default true) | `spawned {pid}`; with the session's environment, in `cwd`, else the current Desk's folder, else home |
 | `screenshot` | `output?`, `path?`, `window?`, `area? {x,y,w,h}`, `clipboard` (bool) | `screenshot {path}`; PNG of one output, a window (with its tab, frame and shadow), an area, or (none given) every output side by side, at the largest scale of the outputs it shows (one on a single output keeps that output's pixels; a smaller-scale output beside a larger one is enlarged to fill its place); default path `~/Pictures/Screenshots/Screenshot YYYY-MM-DD at HH.MM.SS.png`; also emits `screenshot-taken` |
 | `reload-config` | | `ok`; re-reads `settings.toml`, applies it, emits `config-changed` |
-| `output-config` | `name`, `mode?` (`"WxH"` or `"WxH@Hz"`), `scale?`, `position? [x,y]`, `transform?`, `enabled?` | `ok`; for this session (Settings writes the file). `enabled: false` turns the output off (its CRTC disabled on udev; out of the layout, its Desk out of sight, or on the main display when it had the focus); `true` turns it on again, at `position` or right of the others, with its Desk back |
+| `output-config` | `name`, `mode?` (`"WxH"` or `"WxH@Hz"`), `scale?`, `position? [x,y]`, `transform?`, `enabled?`, `hdr?` (bool), `sdr_brightness?` (u32, cd/m², clamped 80–500) | `ok`; for this session (Settings writes the file). `enabled: false` turns the output off (its CRTC disabled on udev; out of the layout, its Desk out of sight, or on the main display when it had the focus); `true` turns it on again, at `position` or right of the others, with its Desk back. `hdr: true` fails with `error` on outputs without HDR capability or under pixman/winit (`aizomectl output NAME --hdr on\|off --sdr-brightness NITS`) |
 | `stats` | `reset` (bool) | `stats {stats}`: frame times per output, and `logic` (the build running, where from, reloads, rollbacks, the last error) |
 | `reload` | `logic`, `shell` (bools), `from?` (a logic library), `shell_from?` (a shell binary), `check` | `reload {report}`: `logic`, `shell`, `settings` and `core`, each an `action` (`reloaded`, `restarted`, `unchanged`, `would-reload`, `refused`, `failed`, `skipped`, and for `core` `same` or `needs-restart`) and a `detail`. With none of `logic`, `shell`, `from`, `shell_from`: whatever changed since it was loaded. Emits `reloaded` (`docs/reload.md`) |
 | `quit` | | `ok`; ends the session |
@@ -262,7 +262,12 @@ refresh (mHz), preferred}`, `modes`, `scale`, `transform`, `logical {x,y,w,h}`
 in the settings or `set-primary-output`, else the first in the layout; the
 Deskbar's, and where windows rescued from outputs that go end up),
 `mirror` (the output whose picture it shows; `logical` and `usable` are then
-the source's), `gamma` (it takes gamma ramps, so Night Light shows).
+the source's), `gamma` (it takes gamma ramps, so Night Light shows),
+`hdr_supported` (display and renderer can drive HDR), `hdr` (HDR active on
+this output), `sdr_brightness` (reference white for SDR content in HDR mode,
+cd/m², default 203), `max_luminance` (advertised/sanitized display peak
+luminance in cd/m², 0 when unknown/SDR), `min_luminance` (display minimum
+luminance in cd/m²).
 `enabled: false` outputs (turned off with `output-config` or `enabled =
 false` in the settings) are listed so they can be turned on again; they
 have no place in the layout.
@@ -272,7 +277,8 @@ have no place in the layout.
 `enabled`, `temperature` (the warm temperature, K), `schedule` (`sunset`,
 `manual`, `always`), `active` (warm now), `current` (what the displays show
 now, K; 6500 is neutral), `outputs` (those that can show it: DRM outputs
-whose CRTC takes a gamma LUT; headless and winit outputs can't).
+whose CRTC takes a gamma LUT, plus any output currently in HDR mode, where
+Night Light runs in the compositor's linear BT.2020 pass).
 
 ### Stats
 

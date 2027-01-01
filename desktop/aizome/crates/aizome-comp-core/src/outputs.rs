@@ -20,6 +20,10 @@ pub struct OutputChange {
     pub position: Option<(i32, i32)>,
     pub transform: Option<Transform>,
     pub enabled: Option<bool>,
+    /// High Dynamic Range on or off.
+    pub hdr: Option<bool>,
+    /// SDR reference white level while HDR is on, in cd/m².
+    pub sdr_brightness: Option<u32>,
 }
 
 /// smithay's scale for a number: integer where it is one.
@@ -30,7 +34,12 @@ pub fn scale_of(s: f64) -> Scale {
 /// Puts an output into the layout and advertises it.
 pub fn add_output(az: &mut Aizome, output: &Output, mode: Mode, scale: f64, position: (i32, i32), _serial: &str) {
     output.change_current_state(Some(mode), Some(Transform::Normal), Some(scale_of(scale)), Some(position.into()));
-    az.out.insert(output.clone(), OutputState::new(mode.refresh));
+    let mut os = OutputState::new(mode.refresh);
+    // Preserve colour capabilities attached by the backend before `add_output`.
+    let color = crate::color::OutputColorData::get(output);
+    crate::color::OutputColorData::set(output, color.clone());
+    os.color = color;
+    az.out.insert(output.clone(), os);
     attach(az, output);
 }
 
@@ -211,6 +220,52 @@ pub fn apply_logical(az: &mut Aizome, change: &OutputChange) -> Result<(), Strin
     Ok(())
 }
 
+/// Validates and applies HDR toggle and/or SDR reference white brightness
+/// (`sdr_brightness`, in cd/m²) on `output`. Returns `Ok(true)` if either
+/// setting changed.
+pub fn apply_color_settings(
+    az: &mut Aizome,
+    output: &Output,
+    hdr: Option<bool>,
+    sdr_brightness: Option<u32>,
+) -> Result<bool, String> {
+    use aizome_config::compositor::{MAX_SDR_BRIGHTNESS, MIN_SDR_BRIGHTNESS};
+    if let Some(nits) = sdr_brightness
+        && !(MIN_SDR_BRIGHTNESS..=MAX_SDR_BRIGHTNESS).contains(&nits)
+    {
+        return Err(format!("sdr_brightness {nits} is out of range ({MIN_SDR_BRIGHTNESS}–{MAX_SDR_BRIGHTNESS} cd/m²)"));
+    }
+    let mut color =
+        az.out.get(output).map(|o| o.color.clone()).unwrap_or_else(|| crate::color::OutputColorData::get(output));
+    if hdr == Some(true) && !color.capabilities.hdr_supported {
+        return Err(format!("{} does not support HDR", output.name()));
+    }
+    let mut changed = false;
+    if let Some(want_hdr) = hdr
+        && color.hdr != want_hdr
+    {
+        color.hdr = want_hdr;
+        changed = true;
+    }
+    if let Some(nits) = sdr_brightness
+        && color.sdr_brightness != nits
+    {
+        color.sdr_brightness = nits;
+        changed = true;
+    }
+    if changed {
+        color.bump_version();
+        crate::color::OutputColorData::set(output, color.clone());
+        if let Some(o) = az.out.get_mut(output) {
+            o.color = color;
+        }
+        crate::protocols::color_management::notify_output_changed(az, output);
+        az.queue_redraw(output);
+        outputs_changed(az);
+    }
+    Ok(changed)
+}
+
 pub fn transform_to_ipc(t: Transform) -> IpcTransform {
     match t {
         Transform::Normal => IpcTransform::Normal,
@@ -274,6 +329,9 @@ pub fn info(az: &Aizome, output: &Output) -> OutputInfo {
     } else {
         (IpcRect::default(), IpcRect::default())
     };
+    let color =
+        az.out.get(output).map(|o| o.color.clone()).unwrap_or_else(|| crate::color::OutputColorData::get(output));
+    let caps = &color.capabilities;
     OutputInfo {
         name: output.name(),
         make: props.make,
@@ -295,7 +353,12 @@ pub fn info(az: &Aizome, output: &Output) -> OutputInfo {
         powered: enabled && az.out.get(output).is_none_or(|o| o.powered),
         primary: az.primary_output().as_ref() == Some(output),
         mirror: mirror.map(|s| s.name()),
-        gamma: az.out.get(output).is_some_and(|o| o.gamma),
+        gamma: az.out.get(output).is_some_and(|o| o.gamma || o.color.hdr),
+        hdr_supported: caps.hdr_supported,
+        hdr: enabled && color.hdr,
+        sdr_brightness: color.effective_sdr_brightness(),
+        max_luminance: caps.hdr_supported.then(|| caps.max_luminance.round() as u32),
+        min_luminance: caps.hdr_supported.then_some(caps.min_luminance),
     }
 }
 
@@ -387,7 +450,7 @@ impl crate::state::State {
             // An explicit disable while docked stays disabled on lid-open.
             self.az.power.lid_disabled.retain(|saved| saved.name != change.name);
         }
-        if change.enabled == Some(true) && !enabling_udev {
+        if (change.enabled == Some(true) && !enabling_udev) || change.hdr.is_some() {
             self.update_night_light(true);
         }
         Ok(())

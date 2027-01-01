@@ -7,33 +7,45 @@
 //! buffers, so the damage tracker redraws only what changed: moving a
 //! window composites and asks nothing of its client.
 
-use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
-use smithay::backend::renderer::element::surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree};
+use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::utils::{CropRenderElement, RelocateRenderElement, RescaleRenderElement};
+use smithay::backend::renderer::element::{Element, Kind};
+use smithay::backend::renderer::utils::RendererSurfaceStateUserData;
 use smithay::backend::renderer::{ImportAll, ImportMem, Renderer};
 use smithay::desktop::layer_map_for_output;
 use smithay::desktop::utils::bbox_from_surface_tree;
 use smithay::input::pointer::{CursorImageStatus, CursorImageSurfaceData};
 use smithay::output::Output;
-use smithay::utils::{Logical, Physical, Point, Rectangle, Size};
-use smithay::wayland::compositor::with_states;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::wayland::compositor::{TraversalAction, with_states, with_surface_tree_downward};
 use smithay::wayland::shell::wlr_layer::Layer;
+use tracing::warn;
 
 use crate::WinId;
 use crate::blur::BlurRenderer;
+use crate::color::math::{TargetSpace, srgb_solid_to_hdr_nits};
+use crate::color::pipeline::{ColorElement, ColorRenderer, ColorTransformParams, HdrPresentElement, ThumbElement};
+use crate::color::{
+    ColorPrimaries, ColorRepresentation, ImageDescription, RenderingIntent, SurfaceColorCached, TransferFunction,
+};
 use crate::input::Owner;
 use crate::scene::{Purpose, Scene, SceneItem};
 use crate::state::{Aizome, State};
 
 smithay::backend::renderer::element::render_elements! {
-    pub OutputElement<R> where R: ImportAll + ImportMem + BlurRenderer;
+    pub OutputElement<R> where R: ImportAll + ImportMem + BlurRenderer + ColorRenderer;
     Surface = WaylandSurfaceRenderElement<R>,
+    ColorSurface = ColorElement<WaylandSurfaceRenderElement<R>>,
     Solid = SolidColorRenderElement,
     Memory = MemoryRenderBufferRenderElement<R>,
-    Thumb = CropRenderElement<RelocateRenderElement<RescaleRenderElement<WaylandSurfaceRenderElement<R>>>>,
+    ColorMemory = ColorElement<MemoryRenderBufferRenderElement<R>>,
+    Thumb = ThumbElement<R>,
+    ColorThumb = ColorElement<ThumbElement<R>>,
     Blur = crate::blur::BlurElement,
+    HdrPresent = HdrPresentElement,
 }
 
 /// The colour behind everything.
@@ -82,53 +94,289 @@ impl State {
     }
 }
 
-/// Render elements for a scene at an output's scale.
+/// Render elements for a scene at an output's scale, targeting SDR sRGB
+/// (preserving the zero-overhead fast path when all surfaces are unmanaged sRGB).
 pub fn scene_elements<R>(renderer: &mut R, scale: f64, scene: &Scene) -> Vec<OutputElement<R>>
 where
-    R: Renderer + ImportAll + ImportMem + crate::blur::BlurRenderer,
+    R: Renderer + ImportAll + ImportMem + BlurRenderer + ColorRenderer,
     R::TextureId: Clone + Send + 'static,
 {
+    scene_elements_for_target(renderer, scale, scene, TargetSpace::SdrSrgb)
+}
+
+/// True if `cached` needs colour conversion when targeting `target`.
+fn needs_color_transform(cached: &SurfaceColorCached, target: TargetSpace) -> bool {
+    match target {
+        TargetSpace::HdrLinearBt2020 { .. } => true,
+        TargetSpace::SdrSrgb => {
+            !cached.representation.is_default() || cached.description.as_ref().is_some_and(|d| !d.is_default_srgb())
+        }
+    }
+}
+
+/// Builds render elements for a surface tree (including subsurfaces), checking
+/// each surface's individual `wp_color_management_v1` and
+/// `wp_color_representation_v1` state so HDR video subsurfaces inside SDR
+/// windows convert independently.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_tree_elements<R>(
+    renderer: &mut R,
+    surface: &WlSurface,
+    location: Point<i32, Physical>,
+    scale: f64,
+    alpha: f32,
+    kind: Kind,
+    target: TargetSpace,
+    out: &mut Vec<OutputElement<R>>,
+) where
+    R: Renderer + ImportAll + ImportMem + BlurRenderer + ColorRenderer,
+    R::TextureId: Clone + Send + 'static,
+{
+    let location = location.to_f64();
+    let scale = Scale::from(scale);
+    let default_srgb = ImageDescription::srgb();
+
+    with_surface_tree_downward(
+        surface,
+        location,
+        |_, states, location| {
+            let mut location = *location;
+            if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>()
+                && let Some(view) = data.lock().unwrap().view()
+            {
+                location += view.offset.to_f64().to_physical(scale);
+                return TraversalAction::DoChildren(location);
+            }
+            TraversalAction::SkipChildren
+        },
+        |wl, states, location| {
+            let mut location = *location;
+            let has_view = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .and_then(|data| data.lock().unwrap().view())
+                .map(|view| {
+                    location += view.offset.to_f64().to_physical(scale);
+                })
+                .is_some();
+            if !has_view {
+                return;
+            }
+            let cached = states.cached_state.get::<SurfaceColorCached>().current().clone();
+            let convert = needs_color_transform(&cached, target);
+            let elem_kind = if convert { Kind::Unspecified } else { kind };
+            match WaylandSurfaceRenderElement::from_surface(renderer, wl, states, location, alpha, elem_kind) {
+                Ok(Some(elem)) => {
+                    if convert {
+                        renderer.prepare_color_shaders();
+                        let desc = cached.description.as_ref().unwrap_or(&default_srgb);
+                        let params = ColorTransformParams::build(desc, cached.intent, cached.representation, target);
+                        out.push(OutputElement::ColorSurface(ColorElement::from_surface(
+                            elem,
+                            params,
+                            cached.color_elem_id,
+                        )));
+                    } else {
+                        out.push(OutputElement::Surface(elem));
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => warn!("Failed to import surface: {err}"),
+            }
+        },
+        |_, _, _| true,
+    );
+}
+
+/// Builds render elements for `scene` targeting `target` (either SDR sRGB or
+/// Pass 1 HDR Linear BT.2020 cd/m²).
+pub fn scene_elements_for_target<R>(
+    renderer: &mut R,
+    scale: f64,
+    scene: &Scene,
+    target: TargetSpace,
+) -> Vec<OutputElement<R>>
+where
+    R: Renderer + ImportAll + ImportMem + BlurRenderer + ColorRenderer,
+    R::TextureId: Clone + Send + 'static,
+{
+    let is_hdr = matches!(target, TargetSpace::HdrLinearBt2020 { .. });
+    if is_hdr {
+        renderer.prepare_color_shaders();
+    }
+    let srgb_desc = ImageDescription::srgb();
+    let srgb_params = is_hdr.then(|| {
+        ColorTransformParams::build(&srgb_desc, RenderingIntent::Perceptual, ColorRepresentation::default(), target)
+    });
+
     let mut out: Vec<OutputElement<R>> = Vec::with_capacity(scene.len() + 16);
     for item in scene {
         match item {
-            SceneItem::Surface { surface, loc, alpha, kind } => out.extend(
-                render_elements_from_surface_tree(renderer, surface, *loc, scale, *alpha, *kind)
-                    .into_iter()
-                    .map(OutputElement::Surface),
-            ),
-            SceneItem::Solid(e) => out.push(OutputElement::Solid(e.clone())),
+            SceneItem::Surface { surface, loc, alpha, kind } => {
+                surface_tree_elements(renderer, surface, *loc, scale, *alpha, *kind, target, &mut out);
+            }
+            SceneItem::Solid(e) => match target {
+                TargetSpace::SdrSrgb => out.push(OutputElement::Solid(e.clone())),
+                TargetSpace::HdrLinearBt2020 { sdr_brightness, max_luminance } => {
+                    let converted = srgb_solid_to_hdr_nits(e.color().components(), sdr_brightness, max_luminance);
+                    out.push(OutputElement::Solid(SolidColorRenderElement::new(
+                        e.id().clone(),
+                        e.geometry(Scale::from(1.0)),
+                        e.current_commit(),
+                        converted,
+                        Kind::Unspecified,
+                    )));
+                }
+            },
             SceneItem::Memory { buffer, loc, alpha, src, size, kind } => {
+                let elem_kind = if is_hdr { Kind::Unspecified } else { *kind };
                 if let Ok(e) =
-                    MemoryRenderBufferRenderElement::from_buffer(renderer, *loc, buffer, *alpha, *src, *size, *kind)
+                    MemoryRenderBufferRenderElement::from_buffer(renderer, *loc, buffer, *alpha, *src, *size, elem_kind)
                 {
-                    out.push(OutputElement::Memory(e));
+                    if let Some(params) = &srgb_params {
+                        out.push(OutputElement::ColorMemory(ColorElement::from_memory(e, params.clone())));
+                    } else {
+                        out.push(OutputElement::Memory(e));
+                    }
                 }
             }
-            SceneItem::Thumb { surface, surface_loc, alpha, k, target, crop } => {
-                let elems: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
-                    renderer,
+            SceneItem::Thumb { surface, surface_loc, alpha, k, target: dst_loc, crop } => {
+                let mut raw = Vec::new();
+                let loc = surface_loc.to_f64();
+                let sc = Scale::from(scale);
+                with_surface_tree_downward(
                     surface,
-                    *surface_loc,
-                    scale,
-                    *alpha,
-                    Kind::Unspecified,
+                    loc,
+                    |_, states, location| {
+                        let mut location = *location;
+                        if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>()
+                            && let Some(view) = data.lock().unwrap().view()
+                        {
+                            location += view.offset.to_f64().to_physical(sc);
+                            return TraversalAction::DoChildren(location);
+                        }
+                        TraversalAction::SkipChildren
+                    },
+                    |wl, states, location| {
+                        let mut location = *location;
+                        let has_view = states
+                            .data_map
+                            .get::<RendererSurfaceStateUserData>()
+                            .and_then(|data| data.lock().unwrap().view())
+                            .map(|view| {
+                                location += view.offset.to_f64().to_physical(sc);
+                            })
+                            .is_some();
+                        if !has_view {
+                            return;
+                        }
+                        let cached = states.cached_state.get::<SurfaceColorCached>().current().clone();
+                        if let Ok(Some(e)) = WaylandSurfaceRenderElement::from_surface(
+                            renderer,
+                            wl,
+                            states,
+                            location,
+                            *alpha,
+                            Kind::Unspecified,
+                        ) {
+                            raw.push((e, cached));
+                        }
+                    },
+                    |_, _, _| true,
                 );
-                out.extend(elems.into_iter().filter_map(|e| {
+                for (e, cached) in raw {
                     let e = RescaleRenderElement::from_element(e, Point::from((0, 0)), *k);
                     let e = RelocateRenderElement::from_element(
                         e,
-                        *target,
+                        *dst_loc,
                         smithay::backend::renderer::element::utils::Relocate::Relative,
                     );
-                    CropRenderElement::from_element(e, scale, *crop).map(OutputElement::Thumb)
-                }));
+                    let Some(cropped) = CropRenderElement::from_element(e, scale, *crop) else { continue };
+                    if needs_color_transform(&cached, target) {
+                        renderer.prepare_color_shaders();
+                        let desc = cached.description.as_ref().unwrap_or(&srgb_desc);
+                        let params = ColorTransformParams::build(desc, cached.intent, cached.representation, target);
+                        out.push(OutputElement::ColorThumb(ColorElement::from_thumb(
+                            cropped,
+                            params,
+                            cached.color_elem_id,
+                        )));
+                    } else {
+                        out.push(OutputElement::Thumb(cropped));
+                    }
+                }
             }
             SceneItem::Blur { surface, loc, output } => {
-                out.extend(crate::blur::BlurElement::new(surface, *loc, output, scale).map(OutputElement::Blur));
+                if let Some(mut b) = crate::blur::BlurElement::new(surface, *loc, output, scale) {
+                    b.hdr = is_hdr;
+                    out.push(OutputElement::Blur(b));
+                }
             }
         }
     }
     out
+}
+
+/// True if an HDR output can safely bypass the two-pass FP16 pipeline and
+/// attempt direct primary-plane scanout of a fullscreen matching PQ client.
+pub fn hdr_direct_scanout_eligible(az: &Aizome, output: &Output, scene: &Scene) -> bool {
+    if az.recovery.is_open()
+        || az.lock.is_locked()
+        || az.mirror_source(output).is_some()
+        || (az.night.current != 0 && az.night.current < aizome_config::compositor::NEUTRAL_K)
+    {
+        return false;
+    }
+    let Some(os) = az.out.get(output) else { return false };
+    if !os.color.hdr {
+        return false;
+    }
+    let [SceneItem::Surface { surface, loc, alpha, .. }] = scene.as_slice() else {
+        return false;
+    };
+    if *loc != Point::from((0, 0)) || (*alpha - 1.0).abs() > 1e-4 {
+        return false;
+    }
+    let Some(out_px) = az.output_pixels(output) else { return false };
+    let scale = output.current_scale().fractional_scale();
+    let mut surface_count = 0usize;
+    let mut eligible = false;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, states, _| {
+            let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else { return };
+            let Some(view) = data.lock().unwrap().view() else { return };
+            surface_count += 1;
+            if surface_count > 1 {
+                eligible = false;
+                return;
+            }
+            let sz = view.dst.to_f64().to_physical_precise_round(scale);
+            let cached = states.cached_state.get::<SurfaceColorCached>().current().clone();
+            let desc_ok = cached.description.as_ref().is_some_and(|d| {
+                d.tf == TransferFunction::St2084Pq
+                    && d.primaries.approx_eq(&ColorPrimaries::BT2020, 1e-3)
+                    && d.effective_max_luminance() <= os.color.capabilities.max_luminance * 1.02
+            });
+            eligible = sz == out_px && desc_ok && cached.representation.is_default();
+        },
+        |_, _, _| true,
+    );
+    surface_count == 1 && eligible
+}
+
+/// True if any element in `elements` requires colour shader conversion
+/// (used on SDR outputs to suppress direct scanout of HDR/wide-gamut surfaces).
+pub fn has_color_converted_elements<R>(elements: &[OutputElement<R>]) -> bool
+where
+    R: Renderer + ImportAll + ImportMem + BlurRenderer + ColorRenderer,
+    R::TextureId: Clone + Send + 'static,
+{
+    elements.iter().any(|e| {
+        matches!(e, OutputElement::ColorSurface(_) | OutputElement::ColorMemory(_) | OutputElement::ColorThumb(_))
+    })
 }
 
 /// Layer surfaces on one layer of an output (their popups are in the

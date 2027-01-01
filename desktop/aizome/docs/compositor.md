@@ -14,7 +14,7 @@ management reloads live, without disconnecting a client:
 aizome                                   # udev on a TTY, winit inside another session
 aizome --backend udev                    # DRM/KMS through libseat (aizome.service does this)
 aizome --backend winit                   # a window in another session, for development
-aizome --backend headless --headless-output 2880x1800@2 [--headless-output …]
+aizome --backend headless --headless-output 2880x1800@2[+hdr] [--headless-output …]
 aizome --renderer pixman                 # or AIZOME_RENDERER=pixman; GLES falls back to it
 aizome --socket NAME --no-shell --no-xwayland --no-session -- foot
 aizome --logic PATH                      # or AIZOME_LOGIC: another build of the logic library
@@ -166,7 +166,7 @@ fractional-scale, presentation-time, single-pixel-buffer, cursor-shape,
 idle-notify, idle-inhibit, keyboard-shortcuts-inhibit, pointer-constraints,
 relative-pointer, pointer-gestures, text-input-v3, input-method-v2,
 virtual-keyboard, security-context, content-type, tablet, alpha-modifier,
-fifo, commit-timing, xdg-toplevel-icon, xdg-toplevel-tag (a window
+fifo, commit-timing, wp-color-management-v1 (3), wp-color-representation-v1 (1), xdg-toplevel-icon, xdg-toplevel-tag (a window
 tagged `utility` is kept by itself: see below), xdg-system-bell (rung as
 the shell's `bell` binding), ext-foreign-toplevel-list,
 wlr-foreign-toplevel-management (3), wlr-output-management (4),
@@ -446,13 +446,48 @@ Notes for client authors:
   `always`), checked every minute (the time zone too) and on changes;
   the IPC's state says today's `from` and `to` and the `place`; Auto's
   theme on the tabs turns in the same minute; `night-light` over IPC changes it
-  for the session. It goes through the CRTC's gamma LUT (legacy gamma
-  ioctl), the same under GLES and pixman, and re-applies after a VT
-  switch; outputs without gamma (headless, winit, virtio-gpu) can't show
-  it, and the IPC says which can. Screenshots are untinted. A
-  wlr-gamma-control client (gammastep, wlsunset) holding an output's ramps
-  takes it over from Night Light until it lets go; outputs without gamma
-  answer it `failed`.
+  for the session. On SDR outputs it goes through the CRTC's gamma LUT
+  (legacy gamma ioctl), the same under GLES and pixman, and re-applies
+  after a VT switch; on HDR outputs the CRTC gamma LUT is reset to
+  identity and Night Light is applied as a linear BT.2020 matrix in the
+  compositor's PQ encoding pass (avoiding gamma-LUT corruption of ST.2084
+  PQ signals). SDR outputs without gamma (headless, winit, virtio-gpu)
+  can't show it, and the IPC says which can. Screenshots are untinted. A
+  wlr-gamma-control client (gammastep, wlsunset) holding an SDR output's
+  ramps takes it over from Night Light until it lets go; outputs without
+  gamma or currently in HDR mode answer it `failed`.
+- **High Dynamic Range (HDR)**: requires GLES with FP16 offscreen render
+  targets (pixman reports `hdr_supported: false` and refuses HDR). On udev,
+  each connector is probed from both DRM properties (`HDR_OUTPUT_METADATA`,
+  optional `Colorspace` preferring `BT2020_RGB` / `RGB_Wide_Fixed` /
+  `RGB_Wide_Gamut_Fixed_Point` and falling back to `BT2020_YCC` /
+  `BT2020_CYCC` only when the EDID advertises YCbCr support, optional
+  `max bpc` raised to ≥10 when exposed, and eDP panels that omit
+  `Colorspace`) and EDID blocks (CTA-861 Colorimetry + HDR Static Metadata
+  blocks, DisplayID 1.3/2.0 CTA container `0x81` used by modern laptop
+  OLED panels, and DisplayID 2.0 Display Parameters `0x21` 12-bit primaries
+  and half-float luminances). Missing, zero, or swapped EDID luminance
+  fields common on HDMI TVs are sanitized to safe defaults, and
+  `HDR_OUTPUT_METADATA` infoframes always populate non-zero BT.2020
+  primaries, D65 white point, and display luminance (avoiding displays
+  washing out on all-zero metadata). Atomic `TEST_ONLY | ALLOW_MODESET`
+  pre-flight validates commits before mutating state; `EBUSY` commits defer
+  cleanly to the next vblank, and HDR properties re-apply across mode
+  changes, lid open/close, and VT switches. Enabled per output via
+  `[[outputs]]` (`hdr = true`, `sdr_brightness = 203`), Settei › Displays
+  (15 s keep-or-revert confirmation for the HDR switch; live SDR reference
+  white slider in 80–500 cd/m²), or `aizomectl output NAME --hdr on|off
+  --sdr-brightness NITS`. Clients negotiate HDR through
+  `wp_color_management_v1` (v1–v3, parametric descriptions,
+  `windows_scrgb`, `windows_bt2100`, per-surface and per-subsurface
+  descriptions, output descriptions, and surface feedback tracking output
+  moves and SDR reference brightness) and `wp_color_representation_v1`
+  (alpha modes and YCbCr coefficients/ranges). Fullscreen BT.2020 PQ
+  clients matching the output qualify for primary-plane direct scanout
+  when Night Light is neutral (cursor/overlay plane scanout is disabled
+  for HDR outputs); SDR direct scanout is suppressed for color-converted
+  surfaces. Screenshots, screencopy, image-copy-capture, and mirrors
+  render through BT.2390 SDR tone mapping (`docs/rendering.md`).
 - **Renderer**: `[performance] renderer` (`auto`, `gpu`, `software`) picks
   GLES or pixman at start-up unless `--renderer` or `AIZOME_RENDERER` say
   otherwise; `stats` reports when it differs from the running one.
@@ -555,12 +590,13 @@ connections and the way out depend on.
 | `view.rs`, `scene.rs` | What the logic publishes (windows' places, focus, stacking) and the renderer-free scene it returns each frame |
 | `render.rs` | Turning a scene into render elements: windows, layer surfaces, popups, thumbnails, the cursor and drag icon, the lock screen |
 | `thumbs.rs` | Under pixman, thumbnails (the overview's, the switcher's) kept as pictures at their size, scaled again only where their window drew |
-| `blur.rs` | Under GLES, the blur behind a scene's `Blur` items (dual Kawase, masked by the surface's own alpha), taken again only when what's under it changed |
+| `blur.rs` | Under GLES, the blur behind a scene's `Blur` items (dual Kawase, masked by the surface's own alpha; `GL_RGBA16F` intermediates on HDR outputs), taken again only when what's under it changed |
+| `color/` | Color science (`math.rs`: CIE primaries, Bradford adaptation, transfer functions, BT.2390 tone mapping, linear Night Light), EDID/CTA-861/DisplayID 2.0 HDR parsing (`edid.rs`), DRM `HDR_OUTPUT_METADATA` / `Colorspace` / `max bpc` management (`drm_hdr.rs`), and two-pass FP16 → PQ GLES shaders and damage tracking (`pipeline.rs`) |
 | `ghosts.rs` | Layer surfaces' last frames, kept for the logic to move away as they go |
 | `input.rs`, `focus.rs` | Input from libinput, winit or IPC; the core's keys (VT switching, ⌃❖R, Ctrl+Alt+Del) before the logic's, a key `catch-key` waits for, and those `catch-keys` keeps over a window; keyboard focus, popup grabs, grab wrappers |
 | `keyboards.rs` | The keyboards that type, who each is, and the keymap of the one typing (its own keys from `[[input.keyboards]]`) |
 | `shell.rs`, `handlers.rs`, `popups.rs` | Surfaces, xdg-shell, layer shell, session lock and the smaller protocols; the window registry |
-| `protocols/` | wlr-screencopy and ext-image-copy-capture with its output and window sources (`capture`: the streams and copies they share, wl_shm and dmabuf, per-stream damage; an output's copy draws the logic's scene), wlr foreign toplevel management, wlr output management, wlr gamma control, xdg-toplevel-icon, and the tag xdg-toplevel-tag gives a window (`toplevel_tag`) |
+| `protocols/` | wlr-screencopy and ext-image-copy-capture with its output and window sources (`capture`: the streams and copies they share, wl_shm and dmabuf, per-stream damage; an output's copy draws the logic's scene), `wp_color_management_v1` (v1–v3, `color_management.rs`), `wp_color_representation_v1` (`color_representation.rs`), wlr foreign toplevel management, wlr output management, wlr gamma control, xdg-toplevel-icon, and the tag xdg-toplevel-tag gives a window (`toplevel_tag`) |
 | `backend/` | headless (GLES on a render node or pixman, 60 Hz pacing only while damaged), winit, udev (DRM/KMS, multi-GPU GLES or pixman dumb buffers) |
 | `recovery/` | Ctrl+Alt+Del's overlay: state, keys and actions (`mod.rs`), drawing (`view.rs`, with the core's painter), apps' processes on a thread (`procinfo.rs`, `x11.rs`), pings (`ping.rs`), Reset Input (`reset.rs`). The core calls it before the logic: the first check in `decide_key` and `pointer_button`, `pointer_moved` and `scroll` in input, `may_constrain` (pointer constraints), the first items of `State::scene`, `frame_flags` (udev), `exclusive_keyboard_target`, `handle_request`, `client_pong` and `constraint_requested`, and `start` in `run`. |
 | `watchdog.rs` | systemd's watchdog keepalive from the main loop and the stall watcher (backtrace, `stall.log`, the notice after a restart). |
@@ -591,6 +627,15 @@ nix develop .#aizome --command cargo test -p aizome-comp
 
 - Unit tests: the model (placement, focus order, stacks, Desks), tab
   layout and hit testing, bindings, EDID parsing, statistics.
+- `tests/hdr.rs`: headless GLES and pixman HDR checks: IPC/config/CLI
+  toggling and pixman rejection, `wp_color_management_v1` v3/v1 and
+  `wp_color_representation_v1` protocol conformance (including error
+  paths), surface feedback tracking windows moving between SDR and HDR
+  outputs and SDR brightness updates, and end-to-end PQ surface rendering
+  with Full-effects FP16 blur, linear Night Light, and BT.2390
+  tone-mapped SDR screenshots. Unit tests in `aizome-comp-core::color`
+  cover EDID/CTA-861/DisplayID 2.0 parsing, color math, Linux UAPI
+  `hdr_output_metadata` layout, and real GLES shader pixel accuracy.
 - `tests/headless.rs`: a headless compositor in a child process with
   solid-colour Wayland test clients, checking IPC state and screenshot
   pixels (the focused tab, the rail, the frame, the 3pt hard shadow,

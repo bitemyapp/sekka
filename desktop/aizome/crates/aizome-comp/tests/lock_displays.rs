@@ -22,6 +22,8 @@ fn configure(
         mode: mode.map(str::to_owned),
         transform,
         position: None,
+        hdr: None,
+        sdr_brightness: None,
     });
 }
 
