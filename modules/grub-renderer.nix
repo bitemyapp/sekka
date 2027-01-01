@@ -17,10 +17,21 @@ let
     let
       boundary = "# Atomically switch to the new config";
       parts = lib.splitString boundary (builtins.readFile src);
-      # A failed appender can leave a partial archive. Never let that
-      # replace the last working copy while rendering an older entry.
+      # Leave new archives under their unique names, so even a successful
+      # appender cannot overwrite an archive used by the live menu. Discard
+      # partial output from failed appenders before the file-size check.
       candidate =
-        lib.replaceStrings [ "if ($current) {" ] [ "unlink $initrdSecretsPathTemp; if ($current) {" ]
+        lib.replaceStrings
+          [
+            "if ($current) {"
+            ''rename $initrdSecretsPathTemp, $initrdSecretsPath or die "failed to move initrd secrets into place: $!\n";''
+            ''. "/kernels/$systemName-secrets";''
+          ]
+          [
+            "unlink $initrdSecretsPathTemp; if ($current) {"
+            "$initrdSecretsPath = $initrdSecretsPathTemp;"
+            ''. "/kernels/" . basename($initrdSecretsPath);''
+          ]
           (builtins.head parts);
     in
     # Review both the cut and the caller whenever either upstream file changes.

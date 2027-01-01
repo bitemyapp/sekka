@@ -1804,36 +1804,33 @@ impl Program for Yukimi {
             Msg::Older(choice) => self.older = choice.min(3),
             Msg::CleanUp => {
                 let days = [Some(7), Some(30), Some(90), None][self.older.min(3)];
-                let freeable = self.model.freeable.clone();
-                let comes_back = |extra: u64| match &freeable {
+                let freeable = self.model.freeable.as_deref();
+                let (confirmed, extra) = match days.zip(freeable) {
+                    Some((d, f)) => {
+                        let (numbers, extra) = f.older(d);
+                        (Some(numbers.to_vec()), extra)
+                    }
+                    None => (None, 0),
+                };
+                let comes_back = match freeable {
                     Some(f) => format!(" About {} comes back.", human_size(f.garbage + extra)),
                     None => String::new(),
                 };
+                let action = match (days, confirmed.as_deref()) {
+                    (None, _) | (_, Some([])) => "keep all generations".to_owned(),
+                    (Some(d), Some(numbers)) => {
+                        format!("delete eligible generations older than {d} days ({})", generation_words(numbers))
+                    }
+                    (Some(d), None) => format!("delete eligible generations older than {d} days"),
+                };
                 self.confirm(
                     "Clean up the store?".to_owned(),
-                    match days {
-                        Some(d) => {
-                            let (numbers, extra) = freeable.as_ref().map_or((&[][..], 0), |f| f.older(d));
-                            let action = if freeable.is_some() && numbers.is_empty() {
-                                "keep all generations".to_owned()
-                            } else if numbers.is_empty() {
-                                format!("delete eligible generations older than {d} days")
-                            } else {
-                                format!("delete eligible generations older than {d} days ({})", generation_words(numbers))
-                            };
-                            format!(
-                                "Clean Up will {action} and remove unused store files.{} This asks for an administrator password.",
-                                comes_back(extra)
-                            )
-                        }
-                        None => format!(
-                            "Everything nothing needs is removed; all generations are kept.{} This asks for an \
-                             administrator password.",
-                            comes_back(0)
-                        ),
-                    },
+                    format!(
+                        "Clean Up will {action} and remove unused store files.{comes_back} \
+                         This asks for an administrator password."
+                    ),
                     "Clean up".to_owned(),
-                    Operation::Clean { older_than_days: days },
+                    Operation::Clean { older_than_days: days, confirmed },
                     cx,
                 );
             }

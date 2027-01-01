@@ -155,14 +155,26 @@ fn check_boot_dir(grub: &Path, root: u64) -> Result<()> {
 
 fn check_boot_paths(grub: &Path, root: u64, mounts: &[u8]) -> Result<()> {
     let boot = grub.parent().context("missing boot directory")?;
-    for path in [boot, grub, &boot.join("kernels")] {
-        // A bind mount can hide the real state or payloads without changing
-        // st_dev. Field five is the mount point. Our fixed paths need no
-        // unescaping, and unrelated mount names need not be UTF-8.
-        let mounted = mounts.split(|&b| b == b'\n').any(|line| {
-            line.split(|&b| b == b' ').nth(4) == Some(path.as_os_str().as_encoded_bytes())
-        });
-        ensure!(!mounted, "{} must not be a mount point", path.display());
+    let kernels = boot.join("kernels");
+    // Same-device binds can hide individual files as well as directories.
+    // Only the fixed prefix matters, so escaped names below it need no decoding.
+    use std::os::unix::ffi::OsStrExt;
+    for line in mounts
+        .split(|&b| b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let field = line
+            .split(|&b| b == b' ')
+            .nth(4)
+            .context("missing mount point")?;
+        let point = Path::new(std::ffi::OsStr::from_bytes(field));
+        ensure!(
+            point != boot && !point.starts_with(grub) && !point.starts_with(&kernels),
+            "unexpected mount point at {}",
+            point.display()
+        );
+    }
+    for path in [boot, grub, &kernels] {
         // Fresh installation can precede the creation of these directories.
         match path.symlink_metadata() {
             Ok(meta) => ensure!(
@@ -304,7 +316,21 @@ fn same_device_mounts_cannot_hide_boot_state_or_payloads() {
     fs::create_dir(&grub).unwrap();
     fs::create_dir(&kernels).unwrap();
     check_boot_paths(&grub, root, mounts.as_bytes()).unwrap();
-    for path in [&boot, &grub, &kernels] {
+    for sibling in ["efi", "grub2", "kernels.old"] {
+        let line = format!(
+            "54 45 8:2 /old {} rw - xfs /dev/sda2 rw",
+            boot.join(sibling).display()
+        );
+        check_boot_paths(&grub, root, line.as_bytes()).unwrap();
+    }
+    for path in [
+        &boot,
+        &grub,
+        &kernels,
+        &grub.join("state"),
+        &grub.join("i386-pc"),
+        &kernels.join("initrd"),
+    ] {
         let bound = format!(
             "{mounts}54 45 8:2 /old {} rw - xfs /dev/sda2 rw\n",
             path.display()

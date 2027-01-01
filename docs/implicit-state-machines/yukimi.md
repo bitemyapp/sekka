@@ -67,7 +67,9 @@ The helper stages snapshots as `generation-N.new` under
 directory into place. `restore_choices` compares the current choices with
 the saved running and requested generations. Manual edits are preserved
 when they diverge. Deletion and age-based cleanup prune saved choices after
-the menu refresh. A snapshot still excludes hidden files and files over
+the menu refresh. Age cleanup with no eligible generations still prunes
+orphan snapshots. Pruning requires a confirmed missing profile link and
+propagates errors before releasing recovery roots. A snapshot still excludes hidden files and files over
 1 MiB. Replacing a snapshot takes a remove and a rename, and an external
 cleanup can still lead to [reused generation numbers](reproductions.md#yuk-10).
 

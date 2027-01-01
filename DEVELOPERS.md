@@ -1923,11 +1923,13 @@ contract. Its public operations are as follows.
 checks both upstream source hashes and cuts `install-grub.pl` before the
 menu rename, kernel pruning and installation steps. NixOS still builds
 the candidate menu, specialisations, initrd secrets and list of files to
-keep. Rust checks the default and recovery payloads before installing GRUB
-or publishing the menu, then prunes obsolete files after the rename is
-durable. Same-filesystem bind mounts over the boot directories also cause
-refusal. On pin changes review both upstream
-files and run the VM check before accepting new hashes. Replace the
+keep. The renderer gives each secrets archive its own name so that even
+a rejected candidate leaves the previous menu's archives intact. Rust
+checks the default and recovery payloads before installing GRUB or
+publishing the menu, then prunes obsolete files after the rename is
+durable. Mounts at `/boot` or anywhere in `/boot/grub` or `/boot/kernels`
+cause refusal, including same-filesystem binds. On pin changes review both
+upstream files and run the VM check before accepting new hashes. Replace the
 adapter when upstream exposes a menu-only interface with the same guarantees.
 
 ### Rollback and recovery
@@ -2809,12 +2811,14 @@ helper takes only plain generation numbers (digits, no sign or leading zero,
 each once) whose `/nix/var/nix/profiles/system-<n>-link` is a link to a
 store path, and refuses the whole request if it names the generation the
 profile selects for the next start, the running system or the one the
-machine started with; the GUI offers boxes only beside the others. It commits
-first, then deletes the links with `nix-env --delete-generations`, removes
-their kept configurations, and makes the boot menu again with the selected
-system's `switch-to-configuration boot`, as `clean` does, so no boot entry is
-left for a generation whose files are about to be collected. Only then, and
-only with `--collect-garbage`, it collects garbage, which may be stopped.
+machine started with. The GUI offers boxes only beside the others. After
+planning, the worker commits, deletes the links with
+`nix-env --delete-generations` and verifies their removal. Both `delete`
+and `clean` then refresh the selected system's menu with `refresh-menu` on
+managed systems or `switch-to-configuration boot` on native systems.
+Only after the refresh do they prune saved configurations and release
+recovery roots. Garbage collection can be stopped and runs for `delete`
+only with `--collect-garbage`.
 Without it the space comes back at the next clean-up (or Nix's own collection
 below `min-free`). The result reports the estimate it made beforehand, as
 root, and, measured with `statvfs` around the collection, what came back.
@@ -2853,9 +2857,11 @@ changes), which adds what only they share: generations next to each other
 share most of what they have, such as the packages a later update replaced,
 so the set's figure can be far more than theirs added up. `Freeable` keeps
 the `Store` it was measured from for this, since a store read since numbers
-its paths differently. Clean Up's is the garbage plus what
-`nix-env --delete-generations <n>d` would delete (`generations::older_than`
-keeps the generation that was in use at the cutoff, as Nix does). The
+its paths differently. Clean Up counts garbage plus eligible generations
+older than the cutoff. `generations::older_than` preserves the last generation
+before the cutoff as well as the selected, running and booted generations.
+When a preview is available, `--confirmed` sends the displayed numbers
+including an empty list. The worker refuses a changed set before deletion. The
 Storage page's composition stays in NAR sizes, now counting a path shared
 with a profile or project as theirs, so "Older generations" is what only
 they keep. `yukimi-helper estimate <n>...` prints the same estimate as JSON,

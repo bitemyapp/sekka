@@ -30,7 +30,7 @@ fn includes(parent: &Path, active: &Path) -> Result<bool> {
 // may add a generation between plan and activation. Links are intentionally
 // absent from the disk expectation so a cleanup may remove older entries.
 fn retained(
-    links: &[PathBuf],
+    links: &[(u64, PathBuf)],
     active: &Path,
     top: &Path,
     limit: usize,
@@ -42,9 +42,22 @@ fn retained(
     }
     // Nix createGeneration reuses only the latest link for --set.
     // Switching to a numbered generation never creates a link.
-    let additional = usize::from(setting && links.first().map(PathBuf::as_path) != Some(top));
-    for (index, parent) in links.iter().enumerate() {
-        if includes(parent, active)? {
+    let mut additional = usize::from(setting);
+    for (index, (_, link)) in links.iter().enumerate() {
+        // addProfile counts the slot before skipping a missing generation.
+        // Never follow an older link once the recovery entry is known.
+        let parent = match link.canonicalize() {
+            Ok(parent) => parent,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        if parent == top {
+            if index == 0 {
+                additional = 0;
+            }
+            continue;
+        }
+        if includes(&parent, active)? {
             ensure!(
                 index + additional < limit,
                 "boot.loader.grub.configurationLimit would omit the running system. Raise it to at least {} and rebuild before activating",
@@ -57,8 +70,21 @@ fn retained(
 }
 
 pub(super) fn recovery(top: &Path, limit: usize, setting: bool) -> Result<Option<PathBuf>> {
+    recovery_in(
+        top,
+        limit,
+        setting,
+        Path::new("/nix/var/nix/profiles"),
+        [
+            Path::new("/run/booted-system"),
+            Path::new("/run/current-system"),
+        ],
+    )
+}
+
+fn generation_links(profiles: &Path) -> Result<Vec<(u64, PathBuf)>> {
     let mut links = Vec::new();
-    for entry in fs::read_dir("/nix/var/nix/profiles")? {
+    for entry in fs::read_dir(profiles)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(number) = name
@@ -69,20 +95,35 @@ pub(super) fn recovery(top: &Path, limit: usize, setting: bool) -> Result<Option
         else {
             continue;
         };
-        links.push((number, entry.path().canonicalize()?));
+        links.push((number, entry.path()));
     }
     links.sort_unstable_by_key(|(number, _)| std::cmp::Reverse(*number));
-    let paths = links.into_iter().map(|(_, path)| path).collect::<Vec<_>>();
-    for link in ["/run/booted-system", "/run/current-system"] {
+    Ok(links)
+}
+
+fn recovery_in(
+    top: &Path,
+    limit: usize,
+    setting: bool,
+    profiles: &Path,
+    systems: [&Path; 2],
+) -> Result<Option<PathBuf>> {
+    let mut links = None;
+    let mut unlisted = None;
+    for link in systems {
         let active = match fs::canonicalize(link) {
             Ok(path) => path,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        if active == top {
+        if active == top || unlisted.as_ref() == Some(&active) {
             return Ok(None);
         }
-        if retained(&paths, &active, top, limit, setting)? {
+        let paths = match &links {
+            Some(paths) => paths,
+            None => links.insert(generation_links(profiles)?),
+        };
+        if retained(paths, &active, top, limit, setting)? {
             for file in ["nixos-version", "kernel", "initrd", "init"] {
                 ensure!(
                     active.join(file).is_file(),
@@ -92,6 +133,7 @@ pub(super) fn recovery(top: &Path, limit: usize, setting: bool) -> Result<Option
             }
             return Ok(Some(active));
         }
+        unlisted = Some(active);
     }
     // Fresh installation or no retained profile for the running closure.
     Ok(None)
@@ -296,10 +338,22 @@ fn verify_entry_in_store(top: &Path, boot: &Path, entry: &str, store: &Path) -> 
             .context("missing generation name")?
             .to_str()
             .context("invalid generation name")?;
-        let archive = boot.join("kernels").join(format!("{generation}-secrets"));
         let word = initrds.next().context("missing initrd secrets archive")?;
-        ensure!(grub_path(word)? == archive, "wrong initrd secrets archive");
-        boot_payload(boot, &archive)
+        let archive = grub_path(word)?;
+        let prefix = format!("{generation}-secrets.");
+        ensure!(
+            archive.parent() == Some(boot.join("kernels").as_path())
+                && archive
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|name| name.strip_prefix(&prefix))
+                    .is_some_and(|suffix| suffix.len() == 8
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+            "wrong initrd secrets archive"
+        );
+        boot_payload(boot, archive)
             .with_context(|| format!("invalid initrd secrets archive {}", archive.display()))?;
     }
     ensure!(initrds.next().is_none(), "unexpected extra initrd");
@@ -377,7 +431,7 @@ mod entry_tests {
             fs::remove_file(&appender).unwrap();
             fs::write(&appender, "appender").unwrap();
             assert!(!valid(""));
-            let archive = boot.join("kernels/generation-secrets");
+            let archive = boot.join("kernels/generation-secrets.AbC012_3");
             let extra = format!(" ($drive1){}", archive.display());
             assert!(!valid(&extra));
             fs::write(&archive, []).unwrap();
@@ -417,16 +471,63 @@ fn store_and_copied_payloads_accept_only_nixos_drive_prefixes() {
 }
 
 #[test]
+fn recovery_skips_stale_links_but_counts_their_menu_slots() {
+    use std::os::unix::fs::symlink;
+    let scratch = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("grub-profiles-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let top = scratch.join("new");
+    let running = scratch.join("running");
+    let profiles = scratch.join("profiles");
+    fs::create_dir(&top).unwrap();
+    fs::create_dir(&running).unwrap();
+    for file in ["nixos-version", "kernel", "initrd", "init"] {
+        fs::write(running.join(file), []).unwrap();
+    }
+    let systems = [running.as_path(), running.as_path()];
+    // A refresh of the booted system does not need the profiles at all.
+    assert_eq!(
+        recovery_in(&running, 1, false, &profiles, systems).unwrap(),
+        None
+    );
+    fs::create_dir(&profiles).unwrap();
+    symlink(&running, profiles.join("system-9-link")).unwrap();
+    // A loop after the match would fail if we followed it eagerly.
+    symlink("system-1-link", profiles.join("system-1-link")).unwrap();
+    symlink("missing", profiles.join("system-10-link")).unwrap();
+    let check = |limit, setting| recovery_in(&top, limit, setting, &profiles, systems);
+    assert_eq!(check(2, false).unwrap().as_deref(), Some(running.as_path()));
+    let omitted = |limit, setting| check(limit, setting).unwrap_err().to_string();
+    assert!(omitted(1, false).contains("at least 2"));
+    assert!(omitted(2, true).contains("at least 3"));
+    // If the newest link already points at the target, --set reuses it.
+    symlink(&top, profiles.join("system-11-link")).unwrap();
+    assert_eq!(check(3, true).unwrap().as_deref(), Some(running.as_path()));
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
 fn reserve_a_slot_when_nix_env_set_would_add_a_link() {
-    let paths = vec![PathBuf::from("running"), PathBuf::from("older")];
-    let running = Path::new("running");
-    let upgrade = Path::new("upgrade");
-    assert!(retained(&paths, running, upgrade, 1, true).is_err());
-    assert!(retained(&paths, running, upgrade, 2, true).unwrap());
+    let scratch = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("grub-slots-{}", std::process::id()));
+    fs::create_dir(&scratch).unwrap();
+    let running = scratch.join("running");
+    let older = scratch.join("older");
+    let upgrade = scratch.join("upgrade");
+    fs::create_dir(&running).unwrap();
+    fs::create_dir(&older).unwrap();
+    let paths = [(2, running.clone()), (1, older.clone())];
+    assert!(retained(&paths, &running, &upgrade, 1, true).is_err());
+    assert!(retained(&paths, &running, &upgrade, 2, true).unwrap());
     // --set of an existing non-latest toplevel can still add a generation.
-    assert!(retained(&paths, running, Path::new("older"), 1, true).is_err());
-    assert!(retained(&paths, running, Path::new("older"), 1, false).unwrap());
-    assert!(!retained(&paths, Path::new("absent"), upgrade, 1, true).unwrap());
+    assert!(retained(&paths, &running, &older, 1, true).is_err());
+    assert!(retained(&paths, &running, &older, 1, false).unwrap());
+    assert!(!retained(&paths, &scratch.join("absent"), &upgrade, 1, true).unwrap());
+    fs::remove_dir_all(&scratch).unwrap();
 }
 
 #[test]
@@ -442,7 +543,8 @@ fn a_booted_specialisation_uses_its_parents_slot() {
     fs::create_dir(&active).unwrap();
     fs::create_dir_all(parent.join("specialisation")).unwrap();
     std::os::unix::fs::symlink(&active, parent.join("specialisation/recovery")).unwrap();
-    let links = vec![other.clone(), parent.clone()];
+    fs::create_dir(&other).unwrap();
+    let links = [(2, other.clone()), (1, parent.clone())];
     assert!(retained(&links, &active, &other, 1, true).is_err());
     assert!(retained(&links, &active, &other, 2, true).unwrap());
     assert!(retained(&links, &active, &scratch.join("new"), 2, true).is_err());

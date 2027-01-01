@@ -204,8 +204,20 @@ let
             mv /var/lib/recovery-test /run/recovery-test
             refused "missing initrd secrets" "$next/bin/switch-to-configuration" boot
             test "$(sha256sum "$archive")" = "$saved_archive"
+            # A successful appender followed by a rejected kernel copy
+            # must also leave the previous menu's archive untouched.
+            echo changed > /var/lib/recovery-test
+            initrd=$(readlink -f "$next/initrd")
+            relative=''${initrd#/nix/store/}
+            copied=/boot/kernels/''${relative//\//-}
+            test -s "$copied"
+            echo truncated > "$copied"
+            refused "invalid copied initrd" "$next/bin/switch-to-configuration" boot
+            test "$(sha256sum "$archive")" = "$saved_archive"
+            rm "$copied"
             mv /run/recovery-test /var/lib/recovery-test
             "$next/bin/switch-to-configuration" boot
+            test ! -e "$archive"
           ''}
           ${pkgs.lib.optionalString (generation >= 2) ''
             program=$(jq -er '."computer.sekka.boot.v1".program' "$current/boot.json")
@@ -232,10 +244,10 @@ let
               # The child still inherits grub.devices on this pin. Its
               # installer must not reach the old writer on the wrong disk.
               refused "parent generation" "$devices_next/specialisation/recovery/bin/switch-to-configuration" boot
-              for dir in /boot /boot/grub /boot/kernels; do
-                mount --bind "$dir" "$dir"
+              for path in /boot /boot/grub /boot/kernels /boot/grub/state /boot/grub/i386-pc /boot/kernels/*-secrets.*; do
+                mount --bind "$path" "$path"
                 refused "mount point" "$update" boot
-                umount "$dir"
+                umount "$path"
               done
               # The renderer alone can stage a candidate, never publish it
               # or write state, even with a missing record and force set.
@@ -333,9 +345,20 @@ let
     }).config.system.build.toplevel;
   stockSystem = installedSystem {
     generation = 1;
-    extra.boot.initrd.secrets."/etc/sekka-recovery-test" = "/var/lib/recovery-test";
+    extra = {
+      # Stock GRUB can already hit the XFS bug on the very first boot.
+      # Keep this upgrade source independent of /nix/store directory size.
+      boot.loader.grub.copyKernels = true;
+      boot.initrd.secrets."/etc/sekka-recovery-test" = "/var/lib/recovery-test";
+      # Upstream treats every child as current and would abort before
+      # the Rust check for the older parent's missing archive runs.
+      specialisation.recovery.configuration.boot.initrd.secrets = pkgs.lib.mkForce { };
+    };
   };
-  patchedSystem = installedSystem { generation = 2; };
+  patchedSystem = installedSystem {
+    generation = 2;
+    extra.boot.loader.grub.copyKernels = true;
+  };
   managedSystem = installedSystem {
     generation = 3;
     extra = {

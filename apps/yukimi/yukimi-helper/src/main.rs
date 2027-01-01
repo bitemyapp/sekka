@@ -26,7 +26,7 @@
 //!     the Sekka input, preserving all independent dependency pins.
 //! - `rollback <generation>` switches to an earlier system generation, and
 //!   puts back the configuration it was built from.
-//! - `clean [--older-than-days n]` deletes old system generations and
+//! - `clean [--older-than-days n [--confirmed GENERATION...]]` deletes old system generations and
 //!   collects garbage.
 //! - `delete <generation>... [--collect-garbage]` deletes particular system
 //!   generations: never the one selected for the next start, the running
@@ -495,19 +495,26 @@ fn restore_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<Pat
 }
 
 /// Forget the configurations of generations that no longer exist.
-fn prune_saved() {
-    let Ok(entries) = std::fs::read_dir(SAVED) else {
-        return;
+fn prune_saved() -> Result<()> {
+    use std::io::ErrorKind;
+    let entries = match std::fs::read_dir(SAVED) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let generation = name.strip_prefix("generation-").and_then(|n| n.parse::<u32>().ok());
-        let exists =
-            generation.map(|g| Path::new(&format!("{PROFILE}-{g}-link")).symlink_metadata().is_ok()).unwrap_or(false);
-        if !exists {
-            let _ = std::fs::remove_dir_all(entry.path());
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|s| s.strip_prefix("generation-")).and_then(parse_generation) else {
+            continue;
+        };
+        match std::fs::symlink_metadata(format!("{PROFILE}-{number}-link")) {
+            Ok(_) => (),
+            Err(e) if e.kind() == ErrorKind::NotFound => std::fs::remove_dir_all(entry.path())?,
+            Err(e) => return Err(e.into()),
         }
     }
+    Ok(())
 }
 
 fn split_list(value: &str) -> Vec<String> {
@@ -1231,27 +1238,35 @@ fn rollback(args: &[String]) -> Result<String> {
 }
 
 fn clean(args: &[String]) -> Result<String> {
-    let mut days = None;
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        match flag.as_str() {
-            "--older-than-days" => {
-                days = Some(
-                    it.next()
-                        .and_then(|d| d.parse::<u32>().ok())
-                        .filter(|d| *d > 0)
-                        .ok_or_else(|| Failure("--older-than-days needs a number of days".into()))?,
-                )
-            }
-            other => return Err(Failure(format!("Unknown option {other}"))),
+    if !args.is_empty() {
+        let [flag, days, rest @ ..] = args else {
+            return Err(Failure("Expected --older-than-days and a number of days".into()));
+        };
+        if flag != "--older-than-days" {
+            return Err(Failure(format!("Unknown option {flag}")));
         }
-    }
-    if let Some(days) = days {
+        let days = days
+            .parse::<u32>()
+            .ok()
+            .filter(|d| *d > 0)
+            .ok_or_else(|| Failure("--older-than-days needs a number of days".into()))?;
         use yukimi_system::generations;
         let systems = boot::Systems::read()?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         let numbers = generations::older_than(&generations::system(), now - i64::from(days) * 86400);
-        if !numbers.is_empty() {
+        // An age cutoff can move during confirmation or authentication.
+        // Require the exact sorted list shown to the user when available.
+        if let [flag, confirmed @ ..] = rest {
+            if flag != "--confirmed" {
+                return Err(Failure(format!("Unknown option {flag}")));
+            }
+            if !confirmed.iter().map(String::as_str).eq(numbers.iter().map(u32::to_string)) {
+                return Err(Failure("The generations eligible for cleanup changed. Refresh and confirm again.".into()));
+            }
+        }
+        if numbers.is_empty() {
+            prune_saved()?;
+        } else {
             let victims = deletable(&systems, &numbers)?;
             remove_generations(&systems, &victims, "old generations")?;
         }
@@ -1412,7 +1427,7 @@ fn remove_generations(systems: &boot::Systems, victims: &Victims, what: &str) ->
     stage_done(1);
     stage(2, "Updating the boot menu");
     operation.refresh()?;
-    prune_saved();
+    prune_saved()?;
     operation.finish()?;
     stage_done(2);
     settle();
