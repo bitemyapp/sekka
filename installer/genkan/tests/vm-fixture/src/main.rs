@@ -676,12 +676,13 @@ fn main() -> Result<()> {
                 .find_map(|line| line.trim().strip_prefix("calamares.desktops = "))
                 .context("No desktop selection")?;
             let aizome = desktops.contains("\"aizome\"");
-            // Aizome's terminals open in fish, no application chosen for it.
+            // Aizome's terminals open in Sekka's bash, no application chosen
+            // for it; other desktops' in bash as NixOS sets it up.
             let bashrc = fs::read_to_string("/etc/bashrc")?;
             ensure!(
-                bashrc.contains("/bin/fish $LOGIN_OPTION") == aizome
-                    && (!aizome || Path::new("/run/current-system/sw/bin/fish").exists()),
-                "fish is the terminals' shell exactly where Aizome is installed"
+                bashrc.contains("-sekka.bash\n") == aizome
+                    && !bashrc.contains("/bin/fish $LOGIN_OPTION"),
+                "Sekka's bash is the terminals' shell exactly where Aizome is installed"
             );
             // The keyboard step's ❖, for the console, the login screen and
             // Aizome's session alike.

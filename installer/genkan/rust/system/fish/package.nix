@@ -4,7 +4,8 @@
 # the same omarchy-fish and fzf.fish releases, whose tarballs match its
 # SHA-256 sums, in the vendor directories fish finds through XDG_DATA_DIRS.
 # Its bashrc template and omarchy-setup-fish are left out: the catalog module
-# hands interactive bash to fish itself.
+# hands interactive bash to fish itself. The releases install their own MIT
+# licenses in share/omarchy-fish.
 {
   lib,
   stdenvNoCC,

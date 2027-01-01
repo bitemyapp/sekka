@@ -38,12 +38,13 @@ when connecting.
 
 ## Default shells
 
-New panes start fish where it's installed, else `$SHELL`, else `/bin/sh`;
-`shell = "…"` in Hotaru's TOML settings names another. Fish is the shell
-Sekka's terminals open in. Started directly, it loads Hotaru's fish
-integration whatever the login shell is, which a bash handing itself over to
-fish would skip, and it doesn't depend on the `SHLVL` a Hotaru started from a
-shell inherits. A command named at launch (`-- COMMAND`) runs as given.
+New panes start the system's default, where one is set
+(`/etc/xdg/aizome/hotaru-shell`, which Sekka writes for its Terminal shell
+choice), else `$SHELL`, else `/bin/sh`; `shell = "…"` in Hotaru's TOML
+settings names another. Each pane gets `HOTARU_SHELL_PARENT`, Hotaru's PID, so
+a system bashrc can tell a shell Hotaru started from one nested in it whatever
+`SHLVL` Hotaru inherited. A command named at launch (`-- COMMAND`) runs as
+given.
 
 `PtyCommand::shell()` enables integration for a recognized default shell with
 no explicit arguments. `PtyCommand::new()` and native `-- COMMAND [ARG…]`

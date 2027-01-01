@@ -219,7 +219,7 @@ get in return: generations, Yukimi, a choice of desktops.
 
 - Material: "What it leaves out of Omarchy" in
   [site/src/pages.rs](../site/src/pages.rs),
-  [DEVELOPERS.md, "Omarchy's fish configuration"](../DEVELOPERS.md#omarchys-fish-configuration).
+  [DEVELOPERS.md, "The terminal shell"](../DEVELOPERS.md#the-terminal-shell).
 
 ### A desktop for small virtual machines
 

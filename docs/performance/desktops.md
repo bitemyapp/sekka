@@ -62,8 +62,8 @@ size of RAM, the latest kernel, NetworkManager, CUPS, PipeWire, US English
 in UTC, and one person, "Demo", who logs in with a password (no automatic
 login). The application catalog module is imported with nothing chosen, so
 there is no Firefox; each desktop brings what Sekka's desktop module gives
-it (for Aizome that includes fish as the terminal's shell, as on every
-Aizome install).
+it (for Aizome that included fish as the terminal's shell, as on every
+Aizome install then).
 
 The same for all four, and different from an installation: no Plymouth
 boot splash (its quiet console settings are kept); stock Nix rather than

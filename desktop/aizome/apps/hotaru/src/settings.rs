@@ -2,7 +2,7 @@
 
 use crate::ids::RequestId;
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -242,7 +242,7 @@ pub struct Settings {
     pub scrollback: usize,
     pub copy_format: CopyFormat,
     /// The shell new panes start, given no arguments. Unset, use the system's
-    /// default; without one, prefer installed fish, then `$SHELL`.
+    /// default; without one, `$SHELL`.
     /// A command named at launch (`-- COMMAND`) runs instead.
     pub shell: Option<String>,
     /// Override `TERM` for new panes. Unset, Hotaru exports `xterm-256color`
@@ -314,27 +314,12 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// The shell a pane starts: the person's override, the system's default,
-/// fish on `path`, `shell` (`$SHELL`), then `/bin/sh`.
-/// Started directly it loads Hotaru's fish integration, which a bash handing
-/// itself over to fish skips, and it can't be lost to a bash that keeps
-/// itself because the `SHLVL` it inherited isn't 1.
-fn resolve_shell(
-    configured: Option<&str>,
-    system: Option<&str>,
-    path: Option<&OsStr>,
-    shell: Option<OsString>,
-) -> OsString {
+/// `shell` (`$SHELL`), then `/bin/sh`.
+fn resolve_shell(configured: Option<&str>, system: Option<&str>, shell: Option<OsString>) -> OsString {
     if let Some(configured) = configured.or(system) {
         return configured.into();
     }
-    let fish = path.into_iter().flat_map(std::env::split_paths).map(|directory| directory.join("fish")).find(|fish| {
-        use std::os::unix::fs::PermissionsExt;
-        fish.is_absolute()
-            && std::fs::metadata(fish).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-    });
-    fish.map(PathBuf::into_os_string)
-        .or_else(|| shell.filter(|shell| !shell.is_empty()))
-        .unwrap_or_else(|| "/bin/sh".into())
+    shell.filter(|shell| !shell.is_empty()).unwrap_or_else(|| "/bin/sh".into())
 }
 
 /// Read on each new pane: switching the system can change this default while
@@ -350,12 +335,7 @@ impl Settings {
     /// The program a new default-shell pane runs.
     pub fn shell_program(&self) -> OsString {
         let system = system_shell(Path::new("/etc/xdg/aizome/hotaru-shell"));
-        resolve_shell(
-            self.shell.as_deref(),
-            system.as_deref(),
-            std::env::var_os("PATH").as_deref(),
-            std::env::var_os("SHELL"),
-        )
+        resolve_shell(self.shell.as_deref(), system.as_deref(), std::env::var_os("SHELL"))
     }
 
     /// The family the terminal asks for first.
@@ -865,34 +845,26 @@ mod tests {
         assert_eq!(Settings::parse(&toml::to_string(&settings).unwrap()).unwrap(), settings);
     }
     #[test]
-    fn panes_start_fish_where_its_installed_unless_a_shell_is_set() {
-        use std::os::unix::fs::PermissionsExt;
+    fn panes_start_the_systems_shell_unless_a_shell_is_set() {
         let root = std::env::temp_dir().join(format!("hotaru-shell-{}", std::process::id()));
-        let (bin, other) = (root.join("bin"), root.join("other"));
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::create_dir_all(&other).unwrap();
-        // Not executable: not a shell to start.
-        std::fs::write(other.join("fish"), "").unwrap();
-        let path = std::env::join_paths([&other, &bin]).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
         let bash = || Some(OsString::from("/run/current-system/sw/bin/bash"));
-        assert_eq!(resolve_shell(None, None, Some(&path), bash()), "/run/current-system/sw/bin/bash");
-        std::fs::write(bin.join("fish"), "").unwrap();
-        std::fs::set_permissions(bin.join("fish"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(resolve_shell(None, None, Some(&path), bash()), bin.join("fish").into_os_string());
-        assert_eq!(resolve_shell(Some("zsh"), None, Some(&path), bash()), "zsh");
-        assert_eq!(resolve_shell(None, None, None, Some(OsString::new())), "/bin/sh");
-        // A system's Bash choice must work even when fish remains installed.
+        // Without a system default, $SHELL.
+        assert_eq!(resolve_shell(None, None, bash()), "/run/current-system/sw/bin/bash");
+        assert_eq!(resolve_shell(Some("zsh"), None, bash()), "zsh");
+        assert_eq!(resolve_shell(None, None, Some(OsString::new())), "/bin/sh");
+        assert_eq!(resolve_shell(None, None, None), "/bin/sh");
         let file = root.join("system-shell");
         assert_eq!(system_shell(&file), None);
         std::fs::write(&file, "/system/bin/bash\n").unwrap();
         let system = system_shell(&file);
-        assert_eq!(resolve_shell(None, system.as_deref(), Some(&path), bash()), "/system/bin/bash");
+        assert_eq!(resolve_shell(None, system.as_deref(), bash()), "/system/bin/bash");
         // An explicit per-app shell still wins over the system's choice.
-        assert_eq!(resolve_shell(Some("fish"), system.as_deref(), Some(&path), bash()), "fish");
+        assert_eq!(resolve_shell(Some("fish"), system.as_deref(), bash()), "fish");
         std::fs::write(&file, "/system/bin/fish\n").unwrap();
         let system = system_shell(&file);
-        assert_eq!(resolve_shell(None, system.as_deref(), Some(&path), bash()), "/system/bin/fish");
-        assert_eq!(resolve_shell(Some("bash"), system.as_deref(), Some(&path), bash()), "bash");
+        assert_eq!(resolve_shell(None, system.as_deref(), bash()), "/system/bin/fish");
+        assert_eq!(resolve_shell(Some("bash"), system.as_deref(), bash()), "bash");
         for invalid in ["", "fish", "/bin/bash\n/bin/fish"] {
             std::fs::write(&file, invalid).unwrap();
             assert_eq!(system_shell(&file), None);

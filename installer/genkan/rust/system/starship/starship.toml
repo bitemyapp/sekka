@@ -1,6 +1,6 @@
 # Omarchy's Starship prompt, unchanged from config/starship.toml at
 # https://github.com/omacom/omarchy commit cce8b1c971df64a7610b818ff8819e4bea04584a
-# (MIT; see LICENSE beside this file).
+# (MIT; see LICENSE beside this file). Sekka's bash and Omarchy's fish use it.
 
 add_newline = true
 command_timeout = 200

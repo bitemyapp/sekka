@@ -74,7 +74,7 @@ def close(w):
 
 
 def descendants(pid):
-    """Processes under pid, by command name."""
+    """Processes under pid, as (pid, command name)."""
     out = aizome.succeed("ps -e -o pid=,ppid=,comm=")
     rows = [line.split(None, 2) for line in out.splitlines() if line.strip()]
     children = {}
@@ -83,14 +83,21 @@ def descendants(pid):
     found, todo = [], [pid]
     while todo:
         for p, comm in children.get(todo.pop(), []):
-            found.append(comm)
+            found.append((p, comm))
             todo.append(p)
     return found
 
 
 def shells(pid):
     """The shells under pid, as ps names them."""
-    return [c for c in descendants(pid) if c in ("fish", "bash")]
+    return [c for _, c in descendants(pid) if c in ("fish", "bash")]
+
+
+def flyline_loaded(pid):
+    """Whether every bash under pid has loaded Flyline, Sekka's line editor."""
+    found = [p for p, c in descendants(pid) if c == "bash"]
+    maps = [aizome.succeed(f"cat /proc/{p}/maps") for p in found]
+    return bool(found) and all("libflyline.so" in m for m in maps)
 
 
 def wait_shells(what, pid, *expected):
@@ -209,40 +216,41 @@ with subtest("Aizome's session starts from the system's keyboard"):
     keyboards = until("a keyboard that types", lambda: json.loads(ctl("--json keyboards"))["keyboards"])
     print("keyboards:", keyboards)
 
-with subtest("Hotaru and foot open fish, which came with Aizome"):
+with subtest("Hotaru and foot open Sekka's bash, which came with Aizome"):
     assert "fish" not in aizome.succeed("cat /etc/installer-applications.json"), "fish isn't an application"
-    # A parent marker inherited from a different process must not disable
-    # the handoff in another terminal.
+    # A parent marker inherited from a different process must not keep
+    # another terminal's shell plain.
     for argv, app_id in [("aizome-hotaru", "org.aizome.Hotaru"), ("env HOTARU_SHELL_PARENT=1 foot", "foot")]:
         w = launch(argv, app_id)
-        print(app_id, "runs", wait_shells(f"{app_id} to run fish alone", w["pid"], "fish"))
+        print(app_id, "runs", wait_shells(f"{app_id} to run bash alone", w["pid"], "bash"))
+        until(f"{app_id}'s bash to load Flyline", lambda pid=w["pid"]: flyline_loaded(pid))
+        if app_id == "org.aizome.Hotaru":
+            # Typed through Flyline, which closes quotes as they are typed:
+            # Starship's prompt, with Hotaru's own integration ahead of it.
+            aizome.send_chars("echo $PROMPT_COMMAND > /tmp/hotaru-prompt\n")
+            aizome.wait_for_file("/tmp/hotaru-prompt")
+            prompt = aizome.succeed("cat /tmp/hotaru-prompt")
+            assert prompt.startswith("_hotaru_prompt;") and "starship_precmd_post" in prompt, prompt
         close(w)
 
-with subtest("Hotaru's explicit shell overrides the system's fish default"):
-    user("printf 'shell = \"/run/current-system/sw/bin/bash\"\\n' > /tmp/hotaru-bash.toml")
-    # SHLVL=0 makes Bash's handoff eligible: Hotaru's parent marker must
-    # preserve the explicitly selected Bash even in a fresh desktop session.
-    w = launch("env SHLVL=0 aizome-hotaru --config-file /tmp/hotaru-bash.toml", "org.aizome.Hotaru")
-    wait_shells("the explicitly selected Bash", w["pid"], "bash")
-    aizome.send_chars("echo $BASH_VERSION:$SHLVL > /tmp/hotaru-bash-state\n")
-    aizome.wait_for_file("/tmp/hotaru-bash-state")
-    version, level = aizome.succeed("cat /tmp/hotaru-bash-state").strip().split(":")
-    assert version and level == "1", (version, level)
+with subtest("Hotaru's explicit shell overrides the system's default"):
+    user("printf 'shell = \"/run/current-system/sw/bin/fish\"\\n' > /tmp/hotaru-fish.toml")
+    w = launch("env SHLVL=0 aizome-hotaru --config-file /tmp/hotaru-fish.toml", "org.aizome.Hotaru")
+    wait_shells("the explicitly selected fish", w["pid"], "fish")
     close(w)
 
-with subtest("An open Hotaru follows the system shell choice while fish stays installed"):
+with subtest("An open Hotaru follows the system shell choice"):
     w = launch("env SHLVL=0 aizome-hotaru", "org.aizome.Hotaru")
-    wait_shells("the first Fish pane", w["pid"], "fish")
-    # Model the /etc file update performed by a system switch. Fish remains
-    # installed, and even the old Bash handoff is still in effect in this VM.
+    wait_shells("the first bash pane", w["pid"], "bash")
+    # Model the /etc file update performed by a system switch.
     shell_file = "/etc/xdg/aizome/hotaru-shell"
     original = aizome.succeed("cat " + shell_file).strip()
-    aizome.succeed("rm " + shell_file + "; printf '%s\\n' /run/current-system/sw/bin/bash > " + shell_file)
+    aizome.succeed("rm " + shell_file + "; printf '%s\\n' /run/current-system/sw/bin/fish > " + shell_file)
     aizome.send_key("alt-t")
-    wait_shells("a new Bash pane in the same Hotaru", w["pid"], "bash", "fish")
+    wait_shells("a new fish pane in the same Hotaru", w["pid"], "bash", "fish")
     aizome.succeed("printf '%s\\n' " + shlex.quote(original) + " > " + shell_file)
     aizome.send_key("alt-t")
-    wait_shells("the next pane to follow Fish again", w["pid"], "bash", "fish", "fish")
+    wait_shells("the next pane to follow bash again", w["pid"], "bash", "bash", "fish")
     close(w)
 
 with subtest("❖A selects all in Genkan's fields: QEMU's Alt, beside the space bar, is ❖"):
