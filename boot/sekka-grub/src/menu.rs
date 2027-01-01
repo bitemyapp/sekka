@@ -2,6 +2,7 @@
 
 use super::absolute;
 use anyhow::{Context, Result, ensure};
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -28,12 +29,20 @@ fn includes(parent: &Path, active: &Path) -> Result<bool> {
 // The pinned renderer lists generations newest first. A proposed upgrade
 // may add a generation between plan and activation. Links are intentionally
 // absent from the disk expectation so a cleanup may remove older entries.
-fn retained(links: &[PathBuf], active: &Path, top: &Path, limit: usize) -> Result<bool> {
+fn retained(
+    links: &[PathBuf],
+    active: &Path,
+    top: &Path,
+    limit: usize,
+    setting: bool,
+) -> Result<bool> {
     // The default entry's children are independent of the submenu limit.
     if includes(top, active)? {
         return Ok(true);
     }
-    let additional = usize::from(!links.iter().any(|path| path == top));
+    // Nix createGeneration reuses only the latest link for --set.
+    // Switching to a numbered generation never creates a link.
+    let additional = usize::from(setting && links.first().map(PathBuf::as_path) != Some(top));
     for (index, parent) in links.iter().enumerate() {
         if includes(parent, active)? {
             ensure!(
@@ -47,7 +56,7 @@ fn retained(links: &[PathBuf], active: &Path, top: &Path, limit: usize) -> Resul
     Ok(false)
 }
 
-pub(super) fn recovery(top: &Path, limit: usize) -> Result<Option<PathBuf>> {
+pub(super) fn recovery(top: &Path, limit: usize, setting: bool) -> Result<Option<PathBuf>> {
     let mut links = Vec::new();
     for entry in fs::read_dir("/nix/var/nix/profiles")? {
         let entry = entry?;
@@ -73,7 +82,7 @@ pub(super) fn recovery(top: &Path, limit: usize) -> Result<Option<PathBuf>> {
         if active == top {
             return Ok(None);
         }
-        if retained(&paths, &active, top, limit)? {
+        if retained(&paths, &active, top, limit, setting)? {
             for file in ["nixos-version", "kernel", "initrd", "init"] {
                 ensure!(
                     active.join(file).is_file(),
@@ -106,8 +115,68 @@ fn grub_path(word: &str) -> Result<&Path> {
     Ok(Path::new(path))
 }
 
-pub(super) fn verify(top: &Path, boot: &Path, recovery: Option<&Path>) -> Result<()> {
-    let cfg = fs::read_to_string(boot.join("grub/grub.cfg"))?;
+/// The upstream renderer leaves the live menu and its recovery files
+/// in place. Only a verified candidate can be published.
+pub(super) struct Candidate {
+    dir: PathBuf,
+    keep: HashSet<PathBuf>,
+}
+
+impl Candidate {
+    pub(super) fn render(
+        top: &Path,
+        contract: &super::Contract,
+        recovery: Option<&Path>,
+    ) -> Result<Self> {
+        let dir = contract.directory();
+        let tmp = dir.join("grub.cfg.tmp");
+        let manifest = dir.join("grub.cfg.tmp.keep");
+        for path in [&tmp, &manifest] {
+            match fs::remove_file(path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
+        }
+        ensure!(
+            std::process::Command::new(&contract.renderer)
+                .arg(top)
+                .status()?
+                .success(),
+            "GRUB renderer failed"
+        );
+        let keep = serde_json::from_slice(&fs::read(&manifest)?)?;
+        fs::remove_file(manifest)?;
+        let cfg = fs::read_to_string(tmp)?;
+        verify(&cfg, top, &contract.boot_path, recovery)?;
+        Ok(Self { dir, keep })
+    }
+
+    pub(super) fn publish(self) -> Result<()> {
+        // Make new payloads durable before selecting them, and the menu
+        // durable before deleting anything that the old menu referenced.
+        super::sync_boot(&self.dir)?;
+        fs::rename(self.dir.join("grub.cfg.tmp"), self.dir.join("grub.cfg"))?;
+        fs::File::open(&self.dir)?.sync_all()?;
+        let kernels = self.dir.with_file_name("kernels");
+        let files = match fs::read_dir(kernels) {
+            Ok(files) => files,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in files {
+            let file = entry?;
+            if !self.keep.contains(&file.path())
+                && !file.file_name().as_encoded_bytes().starts_with(b".")
+                && !file.file_type()?.is_dir()
+            {
+                fs::remove_file(file.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify(cfg: &str, top: &Path, boot: &Path, recovery: Option<&Path>) -> Result<()> {
     let mut entries = cfg.split("\nmenuentry ");
     let header = entries.next().context("missing GRUB header")?;
     ensure!(
@@ -131,6 +200,56 @@ pub(super) fn verify(top: &Path, boot: &Path, recovery: Option<&Path>) -> Result
 }
 
 fn verify_entry(top: &Path, boot: &Path, entry: &str) -> Result<()> {
+    verify_entry_in_store(top, boot, entry, Path::new("/nix/store"))
+}
+
+// These paths are interpreted by GRUB on the root filesystem. A symlink or
+// another filesystem mounted at kernels/ can make a Linux-only check pass.
+fn boot_payload(boot: &Path, path: &Path) -> Result<fs::Metadata> {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = boot.join("kernels").symlink_metadata()?;
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        dir.is_dir()
+            && dir.dev() == boot.metadata()?.dev()
+            && meta.dev() == dir.dev()
+            && meta.is_file()
+            && meta.len() != 0,
+        "expected a nonempty regular boot payload on the root filesystem: {}",
+        path.display()
+    );
+    Ok(meta)
+}
+
+// The pinned renderer reuses any existing destination without comparing it.
+// Compare only copies, in bounded chunks even for a large initrd.
+fn verify_copy(boot: &Path, source: &Path, copied: &Path) -> Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut remaining = boot_payload(boot, copied)?.len();
+    let mut original = fs::File::open(source)?;
+    let mut copy = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(copied)?;
+    ensure!(
+        original.metadata()?.len() == remaining && copy.metadata()?.len() == remaining,
+        "wrong payload size"
+    );
+    let (mut a, mut b) = ([0; 64 * 1024], [0; 64 * 1024]);
+    while remaining > 0 {
+        let n = remaining.min(a.len() as u64) as usize;
+        original.read_exact(&mut a[..n])?;
+        copy.read_exact(&mut b[..n])?;
+        ensure!(a[..n] == b[..n], "payload bytes differ from the store");
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+fn verify_entry_in_store(top: &Path, boot: &Path, entry: &str, store: &Path) -> Result<()> {
     let mut lines = entry.lines().map(str::trim);
     let mut linux = lines
         .find(|line| line.starts_with("linux "))
@@ -140,29 +259,138 @@ fn verify_entry(top: &Path, boot: &Path, entry: &str) -> Result<()> {
     let kernel = linux.next().context("missing kernel")?;
     let init = format!("init={}", top.join("init").canonicalize()?.display());
     ensure!(linux.next() == Some(&init), "wrong init in GRUB menu");
-    let initrd = lines
+    let mut initrds = lines
         .next()
         .and_then(|l| l.strip_prefix("initrd "))
-        .and_then(|s| s.split_whitespace().next())
-        .context("missing initrd")?;
+        .context("missing initrd")?
+        .split_whitespace();
+    let initrd = initrds.next().context("missing initrd")?;
     for (key, path) in [("kernel", kernel), ("initrd", initrd)] {
         // NixOS can either refer to the store directly or copy into kernels/.
         let source = top.join(key).canonicalize()?;
         let copied = boot.join("kernels").join(
             source
-                .strip_prefix("/nix/store")?
+                .strip_prefix(store)?
                 .to_string_lossy()
                 .replace('/', "-"),
         );
         let actual = grub_path(path)?;
         ensure!(
-            (actual == source || actual == copied) && actual.is_file(),
+            (actual == source || actual == copied) && source.is_file(),
             "wrong {key} in GRUB menu: found {path}, expected {} or {}",
             source.display(),
             copied.display()
         );
+        if actual == copied {
+            verify_copy(boot, &source, &copied)
+                .with_context(|| format!("invalid copied {key} at {}", copied.display()))?;
+        }
     }
+    // Older entries may lose the second archive if their appender failed.
+    // NixOS links the appender only when this generation declares secrets.
+    let appender = top.join("append-initrd-secrets");
+    if !matches!(appender.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound) {
+        ensure!(appender.is_file(), "invalid initrd secrets appender");
+        let generation = top
+            .file_name()
+            .context("missing generation name")?
+            .to_str()
+            .context("invalid generation name")?;
+        let archive = boot.join("kernels").join(format!("{generation}-secrets"));
+        let word = initrds.next().context("missing initrd secrets archive")?;
+        ensure!(grub_path(word)? == archive, "wrong initrd secrets archive");
+        boot_payload(boot, &archive)
+            .with_context(|| format!("invalid initrd secrets archive {}", archive.display()))?;
+    }
+    ensure!(initrds.next().is_none(), "unexpected extra initrd");
     Ok(())
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn fixture(name: &str, check: impl FnOnce(&Path, &Path, &Path)) {
+        let scratch = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("grub-{name}-{}", std::process::id()));
+        let store = scratch.join("store");
+        let top = store.join("generation");
+        let boot = scratch.join("boot");
+        fs::create_dir(&scratch).unwrap();
+        fs::create_dir_all(&top).unwrap();
+        fs::create_dir_all(boot.join("kernels")).unwrap();
+        fs::write(top.join("init"), "init").unwrap();
+        fs::write(top.join("kernel"), "kernel").unwrap();
+        fs::write(top.join("initrd"), vec![7; 131_073]).unwrap();
+        check(&top, &boot, &store);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn copied_payloads_must_match_the_store() {
+        fixture("copies", |top, boot, store| {
+            let kernel = boot.join("kernels/generation-kernel");
+            let initrd = boot.join("kernels/generation-initrd");
+            let entry = format!(
+                "linux ($drive1){} init={}/init\ninitrd ($drive1){}",
+                kernel.display(),
+                top.display(),
+                initrd.display()
+            );
+            let valid = || verify_entry_in_store(top, boot, &entry, store).is_ok();
+            fs::copy(top.join("kernel"), &kernel).unwrap();
+            fs::copy(top.join("initrd"), &initrd).unwrap();
+            assert!(valid());
+            let mut corrupt = fs::read(&initrd).unwrap();
+            *corrupt.last_mut().unwrap() ^= 1;
+            fs::write(&initrd, corrupt).unwrap();
+            assert!(!valid());
+            fs::copy(top.join("initrd"), &initrd).unwrap();
+            fs::write(&kernel, "short").unwrap();
+            assert!(!valid());
+            fs::remove_file(&kernel).unwrap();
+            symlink(top.join("kernel"), &kernel).unwrap();
+            assert!(!valid());
+            fs::remove_file(&kernel).unwrap();
+            fs::create_dir(&kernel).unwrap();
+            assert!(!valid());
+        });
+    }
+
+    #[test]
+    fn initrd_secrets_require_the_generations_own_nonempty_archive() {
+        fixture("secrets", |top, boot, store| {
+            let entry = format!(
+                "linux {0}/kernel init={0}/init\ninitrd {0}/initrd",
+                top.display()
+            );
+            let valid = |tail: &str| {
+                verify_entry_in_store(top, boot, &format!("{entry}{tail}"), store).is_ok()
+            };
+            assert!(valid(""));
+            let appender = top.join("append-initrd-secrets");
+            symlink("missing", &appender).unwrap();
+            assert!(!valid(""));
+            fs::remove_file(&appender).unwrap();
+            fs::write(&appender, "appender").unwrap();
+            assert!(!valid(""));
+            let archive = boot.join("kernels/generation-secrets");
+            let extra = format!(" ($drive1){}", archive.display());
+            assert!(!valid(&extra));
+            fs::write(&archive, []).unwrap();
+            assert!(!valid(&extra));
+            fs::write(&archive, "archive").unwrap();
+            assert!(valid(&extra));
+            assert!(!valid(&extra.replace("generation-", "other-")));
+            assert!(!valid(&extra.repeat(2)));
+            fs::remove_file(&archive).unwrap();
+            symlink(top.join("initrd"), &archive).unwrap();
+            assert!(!valid(&extra));
+        });
+    }
 }
 
 #[test]
@@ -189,14 +417,16 @@ fn store_and_copied_payloads_accept_only_nixos_drive_prefixes() {
 }
 
 #[test]
-fn reserve_a_slot_for_a_proposed_upgrade_but_not_an_existing_generation() {
+fn reserve_a_slot_when_nix_env_set_would_add_a_link() {
     let paths = vec![PathBuf::from("running"), PathBuf::from("older")];
     let running = Path::new("running");
     let upgrade = Path::new("upgrade");
-    assert!(retained(&paths, running, upgrade, 1).is_err());
-    assert!(retained(&paths, running, upgrade, 2).unwrap());
-    assert!(retained(&paths, running, Path::new("older"), 1).unwrap());
-    assert!(!retained(&paths, Path::new("absent"), upgrade, 1).unwrap());
+    assert!(retained(&paths, running, upgrade, 1, true).is_err());
+    assert!(retained(&paths, running, upgrade, 2, true).unwrap());
+    // --set of an existing non-latest toplevel can still add a generation.
+    assert!(retained(&paths, running, Path::new("older"), 1, true).is_err());
+    assert!(retained(&paths, running, Path::new("older"), 1, false).unwrap());
+    assert!(!retained(&paths, Path::new("absent"), upgrade, 1, true).unwrap());
 }
 
 #[test]
@@ -213,9 +443,9 @@ fn a_booted_specialisation_uses_its_parents_slot() {
     fs::create_dir_all(parent.join("specialisation")).unwrap();
     std::os::unix::fs::symlink(&active, parent.join("specialisation/recovery")).unwrap();
     let links = vec![other.clone(), parent.clone()];
-    assert!(retained(&links, &active, &other, 1).is_err());
-    assert!(retained(&links, &active, &other, 2).unwrap());
-    assert!(retained(&links, &active, &scratch.join("new"), 2).is_err());
-    assert!(retained(&links, &active, &parent, 1).unwrap());
+    assert!(retained(&links, &active, &other, 1, true).is_err());
+    assert!(retained(&links, &active, &other, 2, true).unwrap());
+    assert!(retained(&links, &active, &scratch.join("new"), 2, true).is_err());
+    assert!(retained(&links, &active, &parent, 1, false).unwrap());
     fs::remove_dir_all(&scratch).unwrap();
 }

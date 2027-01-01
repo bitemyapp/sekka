@@ -215,20 +215,41 @@ fn refresh_and_stale_expectations_do_not_reach_a_writer() {
     let dir = env::temp_dir().join(format!("grub-no-write-{}", std::process::id()));
     let never = || panic!("unexpected mutation");
     let mut rendered = false;
-    menu.execute(&dir, true, Some(&menu.expectation), never, || {
-        rendered = true;
-        Ok(())
-    })
+    menu.execute(
+        &dir,
+        true,
+        Some(&menu.expectation),
+        || {
+            rendered = true;
+            Ok(())
+        },
+        never,
+        |()| Ok(()),
+    )
     .unwrap();
     assert!(rendered);
     assert!(
         install
-            .execute(&dir, true, Some(&install.expectation), never, never)
+            .execute(
+                &dir,
+                true,
+                Some(&install.expectation),
+                never,
+                never,
+                |()| panic!()
+            )
             .is_err()
     );
     assert!(
         install
-            .execute(&dir, false, Some(&menu.expectation), never, never)
+            .execute(
+                &dir,
+                false,
+                Some(&menu.expectation),
+                never,
+                never,
+                |()| panic!()
+            )
             .is_err()
     );
     assert!(!dir.exists());
@@ -255,15 +276,18 @@ fn interrupted_write_or_render_never_publishes_success_or_retries() {
             false,
             Some(&plan.expectation),
             || {
+                rendered = true;
+                ensure!(phase != "render", "simulated candidate rejection");
+                Ok(())
+            },
+            || {
                 assert!(read_state(&dir).is_err());
                 assert_eq!(fs::read(&pending)?, plan.record);
                 wrote = true;
                 ensure!(phase != "write", "simulated partial install");
                 Ok(())
             },
-            || {
-                rendered = true;
-                ensure!(phase != "render", "simulated menu failure");
+            |()| {
                 if phase == "publish" {
                     // A directory cannot be replaced by the receipt rename.
                     fs::remove_file(&state)?;
@@ -272,9 +296,13 @@ fn interrupted_write_or_render_never_publishes_success_or_retries() {
                 Ok(())
             },
         );
-        assert_eq!(wrote, phase != "pending");
-        assert_eq!(rendered, !matches!(phase, "pending" | "write"));
-        if phase == "complete" {
+        assert_eq!(wrote, !matches!(phase, "pending" | "render"));
+        assert!(rendered);
+        if phase == "render" {
+            assert!(result.is_err());
+            assert!(!pending.exists());
+            assert_eq!(read_state(&dir).unwrap().unwrap(), b"original");
+        } else if phase == "complete" {
             result.unwrap();
             assert_eq!(read_state(&dir).unwrap().unwrap(), plan.record);
             assert!(!pending.exists());

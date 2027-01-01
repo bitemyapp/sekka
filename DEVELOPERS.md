@@ -1884,7 +1884,8 @@ then **replace** the old GRUB device setting in the installed configuration
 with `calamares.grubOnBootDisk = true;` or the verified whole-disk by-id
 path. Do not append another target. Rebuild with the corrected settings.
 A custom boot directory on XFS, a separate GRUB disk, several distinct
-targets for one boot path, or custom installation hooks need a reviewed native configuration
+targets for one boot path, or custom installation hooks need a reviewed
+native configuration
 (`calamares.grubOnBootDisk = false;`). Yukimi blocks switching a managed
 machine to an unguarded installer. Changing that policy is an administrator
 migration. If an external writer changes the embedded loader without
@@ -1902,7 +1903,10 @@ contract. Its public operations are as follows.
 
 - `sekka-grub plan TOPLEVEL` inspects the mounted filesystem, live and
   on-disk partition maps, UUID uniqueness and installation record. It
-  returns an action and an expectation bound to that observation.
+  returns an action and an expectation bound to that observation. The
+  worker adds `--set` for a rebuild so the planner reserves a menu slot
+  if Nix will append a link. Switching to an existing generation reuses
+  that generation's slot.
 - NixOS calls `sekka-grub TOPLEVEL` under its activation lock. It repeats
   those checks, rejects a changed Yukimi expectation and revalidates the
   target before calling the generation's absolute `grub-install`. The
@@ -1917,15 +1921,23 @@ contract. Its public operations are as follows.
 
 `modules/grub-renderer.nix` adapts the pinned NixOS module privately. It
 checks both upstream source hashes and cuts `install-grub.pl` before the
-entire reinstall and state section. NixOS still builds the menu, including
-specialisations and initrd secrets. On pin changes review both upstream
+menu rename, kernel pruning and installation steps. NixOS still builds
+the candidate menu, specialisations, initrd secrets and list of files to
+keep. Rust checks the default and recovery payloads before installing GRUB
+or publishing the menu, then prunes obsolete files after the rename is
+durable. Same-filesystem bind mounts over the boot directories also cause
+refusal. On pin changes review both upstream
 files and run the VM check before accepting new hashes. Replace the
 adapter when upstream exposes a menu-only interface with the same guarantees.
 
 ### Rollback and recovery
 
 Use Yukimi for persistent rollback between generations with compatible
-managed providers. Use GRUB's **All configurations** menu to boot an older
+managed providers. Install from the parent generation. A specialisation
+can be booted from the menu or activated temporarily with
+`switch-to-configuration test`. Its persistent installer refuses, even
+when the child inherits a GRUB device list. Use GRUB's **All configurations**
+menu to boot an older
 pre-contract kernel, initrd and userspace once. The selected profile and
 saved configuration stay unchanged. If its entry is missing, check that
 the generation link still exists, raise `boot.loader.grub.configurationLimit`

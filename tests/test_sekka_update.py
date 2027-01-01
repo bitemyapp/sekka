@@ -103,7 +103,10 @@ elif name == 'loginctl':
     assert a == ['list-users', '--no-legend'], a
     if p('/state/users').exists(): print(p('/state/users').read_text(), end='')
 elif name == 'sekka-grub':
-    assert a == ['plan', '/nix/store/system-new'], a
+    if a[-1] == '/nix/store/system-old':
+        assert a == ['plan', '/nix/store/system-old'], a
+    else:
+        assert a == ['plan', '--set', '/nix/store/system-new'], a
     print(json.dumps({'action': 'menu', 'expectation': 'a' * 64}))
 elif name == 'switch-to-configuration':
     assert a[-1] in ['boot', 'switch'], a
@@ -225,6 +228,57 @@ class Update(unittest.TestCase):
         self.assertIn('operation is incomplete', result.stderr)
         self.assertEqual((self.root / 'nix/var/nix/profiles/system').readlink(), Path('system-2-link'))
         self.assertFalse((self.root / 'state/activation').exists())
+
+    def test_failed_snapshot_publication_keeps_recovery_after_activation(self):
+        self.managed('system-new')
+        destination = self.root / 'var/lib/yukimi/configurations/generation-2'
+        destination.parent.mkdir(parents=True)
+        destination.write_text('occupied')
+        result = self.run_cmd('/bin/sekka-update', ok=False)
+        self.assertIn('generation 2', result.stderr)
+        self.assertTrue((self.root / 'state/activation').exists())
+        self.assertEqual(destination.read_text(), 'occupied')
+        self.assert_recovery()
+
+    def assert_recovery(self):
+        self.assertTrue((self.root / 'nix/var/nix/gcroots/yukimi-recovery/operation.json').is_file())
+        receipt = json.loads((self.root / 'var/lib/yukimi/update.json').read_text())
+        self.assertEqual(receipt['state'], 'activating')
+
+    def prepare_rollback(self):
+        self.managed('system-new')
+        self.run_cmd('/bin/sekka-update')
+        self.managed('system-old')
+        (self.root / 'state/activation').unlink()
+
+    def test_rollback_preserves_lock_when_saved_copy_is_unreadable(self):
+        self.prepare_rollback()
+        flake = (self.config / 'flake.nix').read_text()
+        lock = self.root / 'var/lib/yukimi/configurations/generation-1/flake.lock'
+        lock.unlink()
+        lock.mkdir()
+        result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1', ok=False)
+        self.assertIn('generation-1/flake.lock', result.stderr)
+        self.assertEqual((self.config / 'flake.nix').read_text(), flake)
+        self.assertEqual((self.config / 'flake.lock').read_text(), UPDATED)
+        self.assertFalse((self.root / 'state/activation').exists())
+        self.assert_recovery()
+
+    def test_rollback_keeps_recovery_if_restoring_a_file_fails(self):
+        self.prepare_rollback()
+        result = self.run_cmd('--ro-bind', str(self.config), '/etc/nixos',
+                              '/bin/yukimi-helper', 'rollback', '1', ok=False)
+        self.assertIn('/etc/nixos/flake.nix', result.stderr)
+        self.assertFalse((self.root / 'state/activation').exists())
+        self.assert_recovery()
+
+    def test_rollback_without_a_local_configuration_still_activates(self):
+        self.prepare_rollback()
+        shutil.rmtree(self.config)
+        self.run_cmd('/bin/yukimi-helper', 'rollback', '1')
+        self.assertFalse(self.config.exists())
+        self.assertTrue((self.root / 'state/activation').exists())
+        self.assertFalse((self.root / 'nix/var/nix/gcroots/yukimi-recovery').exists())
 
     def test_failed_build_restores_migration_and_lock(self):
         (self.root / 'state/fail').touch()

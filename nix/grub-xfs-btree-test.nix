@@ -24,12 +24,15 @@ let
       ]
       ++ modules;
     };
-  package =
+  standalone = eval [ ];
+  genkan =
     extra:
-    (eval [
+    eval [
       { calamares.installUser = "installer"; }
       extra
-    ]).pkgs.grub2.outPath;
+    ];
+  legacy = genkan { };
+  package = extra: (genkan extra).pkgs.grub2.outPath;
   contract = system: system.config.boot.bootspec.extensions."computer.sekka.boot.v1";
   fresh = eval [
     {
@@ -51,12 +54,7 @@ let
     builtins.any (
       a: !a.assertion && pkgs.lib.hasPrefix "calamares.grubOnBootDisk" a.message
     ) system.config.assertions;
-  loader =
-    extra:
-    (eval [
-      { calamares.installUser = "installer"; }
-      extra
-    ]).config.system.build.installBootLoader.name;
+  loader = extra: (genkan extra).config.system.build.installBootLoader.name;
   # NixOS uses mountPoint in fstab. The attribute name is only its default.
   namedBoot =
     mountPoint:
@@ -94,6 +92,7 @@ let
       calamares.installUser = "installer";
       boot.loader.grub.device = pkgs.lib.mkForce "";
       boot.loader.grub.devices = [ "/dev/vdb" ];
+      specialisation.recovery.configuration.boot.kernelParams = [ "recovery" ];
     }
   ];
   mirrored =
@@ -141,6 +140,11 @@ let
     }
   ];
 in
+# NixOS adds nodev to the singular option on a child but inherited
+# plural devices survive. A child must never activate the native installer.
+assert
+  devicesOnly.config.specialisation.recovery.configuration.system.build.installBootLoader.name
+  == "install-sekka-grub";
 # Exercise the same module import used by existing installed flakes.
 assert separateMirror.config.system.build.grub.outPath == pkgs.grub2.outPath;
 assert (contract separateMirror).mode == "native";
@@ -162,9 +166,9 @@ assert rejected {
   boot.loader.grub.device = pkgs.lib.mkForce "";
   boot.loader.grub.efiSupport = true;
 };
-assert (contract (eval [ ])).mode == "native";
+assert (contract standalone).mode == "native";
 assert installed.pkgs.grub2.outPath == pkgs.grub2.outPath;
-assert package { } == grub.outPath;
+assert legacy.pkgs.grub2.outPath == grub.outPath;
 assert package { boot.loader.grub.efiSupport = true; } == pkgs.grub2.outPath;
 assert
   package {
@@ -192,8 +196,8 @@ assert builtins.all
       "//."
     ]
   );
-assert loader { } == "install-sekka-grub";
-assert (eval [ ]).config.system.build.installBootLoader.name == "install-grub.sh";
+assert legacy.config.system.build.installBootLoader.name == "install-sekka-grub";
+assert standalone.config.system.build.installBootLoader.name == "install-grub.sh";
 assert
   loader { boot.loader.grub.device = pkgs.lib.mkForce "/dev/disk/by-id/ata-fixture"; }
   == "install-sekka-grub";
@@ -227,11 +231,9 @@ assert builtins.all
     && system.config.system.build.installBootLoader.name == "install-sekka-grub"
   )
   [
-    "/boot/"
-    "/boot//"
-    "/./boot/"
-    "/boot/."
-    "//boot"
+    # More aliases are covered by the Rust tests without paying for a
+    # separate installed-system evaluation per spelling.
+    "//./boot//."
     "/boot1"
   ];
 assert zfsVariant.config.system.build.grub.outPath != zfsVariant.pkgs.grub2.outPath;

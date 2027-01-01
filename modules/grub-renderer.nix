@@ -15,8 +15,13 @@ let
   renderOnly =
     src:
     let
-      boundary = "# Install GRUB if the parameters changed from the last time we installed it.";
+      boundary = "# Atomically switch to the new config";
       parts = lib.splitString boundary (builtins.readFile src);
+      # A failed appender can leave a partial archive. Never let that
+      # replace the last working copy while rendering an older entry.
+      candidate =
+        lib.replaceStrings [ "if ($current) {" ] [ "unlink $initrdSecretsPathTemp; if ($current) {" ]
+          (builtins.head parts);
     in
     # Review both the cut and the caller whenever either upstream file changes.
     assert
@@ -26,7 +31,13 @@ let
       builtins.hashFile "sha256" (source + "/grub.nix")
       == "eafb917928e6f2489563e070b378ad45dbb08b78584db120d54ba3ae274961e1";
     assert builtins.length parts == 2;
-    pkgs.writeText "render-grub.pl" (builtins.head parts);
+    # Rust verifies the candidate before publishing it and pruning kernels.
+    pkgs.writeText "render-grub.pl" (
+      candidate
+      + ''
+        writeFile("$tmpFile.keep", encode_json([keys %copied]));
+      ''
+    );
 in
 import (source + "/grub.nix") (
   args

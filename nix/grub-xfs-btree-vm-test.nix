@@ -197,6 +197,14 @@ let
               sync -f "$root/nix/store"
             )
             ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$next"
+            # A failed old appender must not silently drop the recovery
+            # archive or publish a menu without it, even on first migration.
+            archive=/boot/kernels/$(basename "$current")-secrets
+            saved_archive=$(sha256sum "$archive")
+            mv /var/lib/recovery-test /run/recovery-test
+            refused "missing initrd secrets" "$next/bin/switch-to-configuration" boot
+            test "$(sha256sum "$archive")" = "$saved_archive"
+            mv /run/recovery-test /var/lib/recovery-test
             "$next/bin/switch-to-configuration" boot
           ''}
           ${pkgs.lib.optionalString (generation >= 2) ''
@@ -221,16 +229,24 @@ let
               fi
               read -r zfs_next < /var/lib/zfs-system
               read -r devices_next < /var/lib/devices-system
-              # Call the renderer directly with forced reinstall and missing
-              # state. It can publish a menu but cannot write state.
+              # The child still inherits grub.devices on this pin. Its
+              # installer must not reach the old writer on the wrong disk.
+              refused "parent generation" "$devices_next/specialisation/recovery/bin/switch-to-configuration" boot
+              for dir in /boot /boot/grub /boot/kernels; do
+                mount --bind "$dir" "$dir"
+                refused "mount point" "$update" boot
+                umount "$dir"
+              done
+              # The renderer alone can stage a candidate, never publish it
+              # or write state, even with a missing record and force set.
               renderer=$(jq -er '."computer.sekka.boot.v1".renderer' "$current/boot.json")
               mv /boot/grub/state /run/grub-state
               rm /boot/grub/grub.cfg
               NIXOS_INSTALL_BOOTLOADER=1 "$renderer" "$current"
-              grep -Fq 'sekka-recovery' /boot/grub/grub.cfg
+              grep -Fq 'sekka-recovery' /boot/grub/grub.cfg.tmp
+              test ! -e /boot/grub/grub.cfg
               test ! -e /boot/grub/state
               cp /run/grub-state /boot/grub/state
-              rm /boot/grub/grub.cfg
               NIXOS_INSTALL_BOOTLOADER=0 "$update" boot
               test -s /boot/grub/grub.cfg
               "$devices_next/bin/switch-to-configuration" boot
@@ -315,7 +331,10 @@ let
         '';
       };
     }).config.system.build.toplevel;
-  stockSystem = installedSystem { generation = 1; };
+  stockSystem = installedSystem {
+    generation = 1;
+    extra.boot.initrd.secrets."/etc/sekka-recovery-test" = "/var/lib/recovery-test";
+  };
   patchedSystem = installedSystem { generation = 2; };
   managedSystem = installedSystem {
     generation = 3;
@@ -332,6 +351,7 @@ let
     generation = 2;
     extra = {
       boot.kernelParams = [ "sekka-devices-option" ];
+      specialisation.recovery.configuration.boot.kernelParams = [ "devices-child" ];
       boot.loader.grub.device = "";
       boot.loader.grub.devices = [ "/dev/vdb" ];
     };
@@ -475,6 +495,7 @@ pkgs.testers.runNixOSTest {
         f"mkdir -p /mnt && mount -t xfs {root_part} /mnt",
     )
     machine.succeed(
+        "mkdir -p /mnt/var/lib && echo test > /mnt/var/lib/recovery-test",
         "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
         "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${mirrorSystem} ${zfsSystem} ${nodevSystem} ${aliasesSystem}",
         "echo ${aliasesSystem} > /mnt/var/lib/aliases-system",

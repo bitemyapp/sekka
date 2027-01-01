@@ -22,7 +22,7 @@ use std::process::Command;
 #[derive(Deserialize)]
 struct BootSpec {
     #[serde(rename = "computer.sekka.boot.v1")]
-    contract: Contract,
+    contract: serde_json::Value,
 }
 
 #[derive(Deserialize, Serialize, PartialEq)]
@@ -220,21 +220,23 @@ impl Plan {
         Ok(())
     }
 
-    fn execute(
+    fn execute<C>(
         &self,
         dir: &Path,
         refresh: bool,
         expected: Option<&str>,
+        render: impl FnOnce() -> Result<C>,
         install: impl FnOnce() -> Result<()>,
-        render: impl FnOnce() -> Result<()>,
+        publish: impl FnOnce(C) -> Result<()>,
     ) -> Result<()> {
         self.authorize(refresh, expected)?;
+        let candidate = render()?;
         if refresh || self.action == Action::Menu {
-            return render();
+            return publish(candidate);
         }
         commit(dir, &self.record, || {
             install()?;
-            render()
+            publish(candidate)
         })
     }
 }
@@ -272,7 +274,7 @@ fn read_state(dir: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 // A durable proposed record is also the interruption marker. Rename only
-// after the physical install and verified renderer have both succeeded.
+// after the physical install and menu publication have both succeeded.
 fn commit(dir: &Path, record: &[u8], operation: impl FnOnce() -> Result<()>) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -295,8 +297,9 @@ pub fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let (operation, argument) = match args.as_slice() {
         [top] => ("apply", top),
+        [op, flag, top] if op == "plan" && flag == "--set" => ("plan-set", top),
         [op, top] if matches!(op.as_str(), "plan" | "refresh-menu") => (op.as_str(), top),
-        _ => bail!("usage: sekka-grub [plan|refresh-menu] TOPLEVEL"),
+        _ => bail!("usage: sekka-grub [plan [--set]|refresh-menu] TOPLEVEL"),
     };
     // switch-to-configuration already owns this lock during apply.
     let refresh = operation == "refresh-menu";
@@ -313,6 +316,11 @@ pub fn run() -> Result<()> {
     let top = fs::canonicalize(argument)?;
     ensure!(top.starts_with("/nix/store"), "expected a store toplevel");
     let BootSpec { contract } = serde_json::from_slice(&fs::read(top.join("boot.json"))?)?;
+    ensure!(
+        contract["mode"] != "specialisation",
+        "Only the parent generation can install GRUB. Choose this specialisation in the boot menu or use switch-to-configuration test."
+    );
+    let contract: Contract = serde_json::from_value(contract)?;
     contract.validate()?;
     ensure!(
         contract.program.canonicalize()? == env::current_exe()?,
@@ -339,8 +347,8 @@ pub fn run() -> Result<()> {
             input.display()
         );
     }
-    let recovery = menu::recovery(&top, contract.configuration_limit)?;
-    if operation == "plan" {
+    let recovery = menu::recovery(&top, contract.configuration_limit, operation == "plan-set")?;
+    if matches!(operation, "plan" | "plan-set") {
         println!("{}", serde_json::to_string(&plan)?);
         return Ok(());
     }
@@ -354,25 +362,15 @@ pub fn run() -> Result<()> {
             "selected system changed after planning"
         );
     }
-    let render = || {
-        ensure!(
-            Command::new(&contract.renderer)
-                .arg(&top)
-                .status()?
-                .success(),
-            "GRUB renderer failed"
-        );
-        menu::verify(&top, &contract.boot_path, recovery.as_deref())?;
-        sync_boot(&dir)
-    };
     plan.execute(
         &dir,
         refresh,
         expected.as_deref(),
+        || menu::Candidate::render(&top, &contract, recovery.as_deref()),
         || {
             sync_boot(&dir)?;
             contract.install(contract.verify(&disk)?)
         },
-        render,
+        menu::Candidate::publish,
     )
 }

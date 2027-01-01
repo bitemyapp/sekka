@@ -149,19 +149,28 @@ fn probe(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn check_boot_dir(dir: &Path, root: u64) -> Result<()> {
-    // Fresh installation can precede the creation of /boot. Check every
-    // existing component, including grub itself, without following symlinks.
-    let mut ancestor = PathBuf::new();
-    for component in dir.components() {
-        ancestor.push(component);
-        match ancestor.symlink_metadata() {
+fn check_boot_dir(grub: &Path, root: u64) -> Result<()> {
+    check_boot_paths(grub, root, &fs::read("/proc/self/mountinfo")?)
+}
+
+fn check_boot_paths(grub: &Path, root: u64, mounts: &[u8]) -> Result<()> {
+    let boot = grub.parent().context("missing boot directory")?;
+    for path in [boot, grub, &boot.join("kernels")] {
+        // A bind mount can hide the real state or payloads without changing
+        // st_dev. Field five is the mount point. Our fixed paths need no
+        // unescaping, and unrelated mount names need not be UTF-8.
+        let mounted = mounts.split(|&b| b == b'\n').any(|line| {
+            line.split(|&b| b == b' ').nth(4) == Some(path.as_os_str().as_encoded_bytes())
+        });
+        ensure!(!mounted, "{} must not be a mount point", path.display());
+        // Fresh installation can precede the creation of these directories.
+        match path.symlink_metadata() {
             Ok(meta) => ensure!(
                 meta.is_dir() && meta.dev() == root,
                 "{} must be a directory on the XFS root",
-                ancestor.display()
+                path.display()
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         }
     }
@@ -281,6 +290,28 @@ pub(crate) fn fixture(device: u64) -> Observation {
         device,
         root: device + 2,
     }
+}
+
+#[test]
+fn same_device_mounts_cannot_hide_boot_state_or_payloads() {
+    let boot = std::env::temp_dir().join(format!("grub-mounts-{}", std::process::id()));
+    let grub = boot.join("grub");
+    let kernels = boot.join("kernels");
+    fs::create_dir(&boot).unwrap();
+    let root = boot.metadata().unwrap().dev();
+    let mounts = "45 1 8:2 / / rw - xfs /dev/sda2 rw\n";
+    check_boot_paths(&grub, root, mounts.as_bytes()).unwrap();
+    fs::create_dir(&grub).unwrap();
+    fs::create_dir(&kernels).unwrap();
+    check_boot_paths(&grub, root, mounts.as_bytes()).unwrap();
+    for path in [&boot, &grub, &kernels] {
+        let bound = format!(
+            "{mounts}54 45 8:2 /old {} rw - xfs /dev/sda2 rw\n",
+            path.display()
+        );
+        assert!(check_boot_paths(&grub, root, bound.as_bytes()).is_err());
+    }
+    fs::remove_dir_all(boot).unwrap();
 }
 
 #[test]

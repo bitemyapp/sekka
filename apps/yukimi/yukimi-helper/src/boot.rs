@@ -29,7 +29,7 @@ fn parse_contract(spec: &Value) -> Result<Option<Provider>> {
     let Some(contract) = fields.get(CONTRACT) else { return Ok(None) };
     match contract["mode"].as_str() {
         Some("native") => return Ok(None),
-        Some("managed" | "legacy") => (),
+        Some("managed" | "legacy" | "specialisation") => (),
         _ => return Err(invalid()),
     }
     let root = contract["rootUuid"].as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
@@ -168,7 +168,11 @@ impl Systems {
                 return Err(Failure("Cannot verify the active and booted system store paths".into()));
             }
             let mut planner = command(&provider.program);
-            planner.arg("plan").arg(target);
+            planner.arg("plan");
+            if rollback.is_none() && victims.is_empty() {
+                planner.arg("--set");
+            }
+            planner.arg(target);
             let result = output(planner, "Planning GRUB activation")?;
             let token = expectation(&serde_json::from_str(&result)?, !victims.is_empty())?;
             Some((provider.program, token))

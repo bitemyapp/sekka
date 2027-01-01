@@ -1814,16 +1814,15 @@ impl Program for Yukimi {
                     match days {
                         Some(d) => {
                             let (numbers, extra) = freeable.as_ref().map_or((&[][..], 0), |f| f.older(d));
-                            let which = if freeable.is_some() && numbers.is_empty() {
-                                " (none is old enough to go)".to_owned()
+                            let action = if freeable.is_some() && numbers.is_empty() {
+                                "keep all generations".to_owned()
                             } else if numbers.is_empty() {
-                                String::new()
+                                format!("delete eligible generations older than {d} days")
                             } else {
-                                format!(" ({})", generation_words(numbers))
+                                format!("delete eligible generations older than {d} days ({})", generation_words(numbers))
                             };
                             format!(
-                                "System generations older than {d} days are deleted{which}, then everything nothing \
-                                 needs is removed.{} This asks for an administrator password.",
+                                "Clean Up will {action} and remove unused store files.{} This asks for an administrator password.",
                                 comes_back(extra)
                             )
                         }

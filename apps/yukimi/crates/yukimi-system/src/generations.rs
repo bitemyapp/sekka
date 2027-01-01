@@ -127,12 +127,10 @@ pub fn generation_number(file: &str, profile: &str) -> Option<u32> {
     file.strip_prefix(profile)?.strip_prefix('-')?.strip_suffix("-link")?.parse().ok()
 }
 
-/// The generations `nix-env --delete-generations <n>d` deletes when
-/// `cutoff` (Unix time) is `n` days ago: those made before it, except the
-/// newest of them, which was the one in use then and so can still be
-/// returned to, and except the profile's current one. As Nix does, a
-/// generation made after the cutoff is kept even if an older-numbered one
-/// is newer.
+/// Generations that Clean Up offers and the helper may delete. As with
+/// `nix-env --delete-generations <n>d`, keep the highest-numbered generation
+/// before the cutoff (Unix time) and every generation made since. Yukimi
+/// also protects the selected, running and booted generations.
 pub fn older_than(generations: &[Generation], cutoff: i64) -> Vec<u32> {
     let mut sorted: Vec<&Generation> = generations.iter().collect();
     sorted.sort_by_key(|g| std::cmp::Reverse(g.number));
@@ -140,7 +138,7 @@ pub fn older_than(generations: &[Generation], cutoff: i64) -> Vec<u32> {
         return Vec::new();
     };
     let mut numbers: Vec<u32> =
-        sorted[first + 1..].iter().filter(|g| g.created < cutoff && !g.current).map(|g| g.number).collect();
+        sorted[first + 1..].iter().filter(|g| g.created < cutoff && g.deletable()).map(|g| g.number).collect();
     numbers.sort_unstable();
     numbers
 }
@@ -165,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn older_than_as_nix_env_deletes() {
+    fn clean_up_keeps_the_cutoff_and_protected_generations() {
         let h = "0123456789abcdfghijklmnpqrsvwxyz";
         let generation = |number: u32, created: i64, current: bool| Generation {
             number,
@@ -192,6 +190,13 @@ mod tests {
         back[4].current = false;
         back[1].current = true;
         assert_eq!(older_than(&back, 1000), vec![1, 3, 4]);
+        // Yukimi also keeps the running and booted generations when
+        // another generation has been chosen for the next start.
+        let mut pending = gens.clone();
+        pending[0].booted = true;
+        pending[1].active = true;
+        assert_eq!(older_than(&pending, 45), vec![3]);
+        assert!(older_than(&pending, 35).is_empty());
         // A clock that was wrong: 2 made "after" the cutoff stays.
         let mut skewed = gens.clone();
         skewed[1].created = 100;

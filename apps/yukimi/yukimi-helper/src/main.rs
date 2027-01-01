@@ -288,6 +288,21 @@ fn output(mut c: Command, what: &str) -> Result<String> {
     }
 }
 
+/// A missing file in a snapshot can cause rollback to remove the local
+/// file. Never interpret a failed read (including a dangling link) that way.
+fn absent(path: &Path, error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::NotFound;
+    error.kind() == NotFound && matches!(path.symlink_metadata(), Err(e) if e.kind() == NotFound)
+}
+
+fn read_choice(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if absent(path, &e) => Ok(None),
+        Err(e) => Err(Failure(format!("Could not read {} ({e})", path.display()))),
+    }
+}
+
 /// Files as they were, to put back if a change fails.
 struct Backup(Vec<(PathBuf, Option<Vec<u8>>)>);
 
@@ -295,12 +310,7 @@ impl Backup {
     fn take(files: &[PathBuf]) -> Result<Backup> {
         let mut contents = Vec::new();
         for path in files {
-            let before = match std::fs::read(path) {
-                Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            contents.push((path.clone(), before));
+            contents.push((path.clone(), read_choice(path)?));
         }
         Ok(Backup(contents))
     }
@@ -372,6 +382,17 @@ fn saved(generation: u32) -> PathBuf {
     yukimi_system::saved_configuration(generation)
 }
 
+/// Some machines have no local configuration, and generations made
+/// outside Yukimi may have no snapshot. A broken directory is an error.
+fn configuration_present(dir: &Path) -> Result<bool> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(Failure(format!("Expected a configuration directory at {}", dir.display()))),
+        Err(e) if absent(dir, &e) => Ok(false),
+        Err(e) => Err(Failure(format!("Could not inspect {} ({e})", dir.display()))),
+    }
+}
+
 /// Copy a configuration directory: its files and folders, not hidden ones
 /// (such as a Git directory), build results or large files. Each file keeps
 /// its permissions, so a file only its owner may read (in a configuration
@@ -415,8 +436,9 @@ impl Snapshot {
         Ok(snapshot)
     }
 
-    fn previous(setup: &Setup, generation: u32) -> Result<Option<Self>> {
-        if saved(generation).is_dir() || !setup.dir.is_dir() {
+    fn previous(setup: Option<&Setup>, generation: u32) -> Result<Option<Self>> {
+        let Some(setup) = setup else { return Ok(None) };
+        if configuration_present(&saved(generation))? {
             return Ok(None);
         }
         Self::prepare(setup, generation).map(Some)
@@ -441,30 +463,35 @@ impl Drop for Snapshot {
 /// configuration file) as a kept configuration has them. A file someone
 /// changed since the running generation was built is left as it is, so
 /// that nothing written by hand is lost. Returns the files left alone.
-fn restore_choices(setup: &Setup, kept: &Path, running: Option<&Path>) -> Vec<PathBuf> {
+fn restore_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<PathBuf>> {
     let mut files = vec![setup.dir.join("flake.nix"), setup.dir.join("flake.lock")];
     files.extend(setup.main.clone());
     files.extend(setup.packages_file());
     let mut left = Vec::new();
+    let mut changes = Vec::new();
     for file in files {
         let Ok(relative) = file.strip_prefix(&setup.dir) else { continue };
-        let now = std::fs::read(&file).ok();
-        let then = std::fs::read(kept.join(relative)).ok();
+        let now = read_choice(&file)?;
+        let then = read_choice(&kept.join(relative))?;
         if now == then {
             continue;
         }
         // Unchanged since the running generation was made from it?
-        let untouched = running.is_some_and(|r| std::fs::read(r.join(relative)).ok() == now);
-        if !untouched {
+        if read_choice(&running.join(relative))? != now {
             left.push(file);
             continue;
         }
-        let _ = match then {
-            Some(bytes) => std::fs::write(&file, bytes),
-            None => std::fs::remove_file(&file),
-        };
+        changes.push((file, then));
     }
-    left
+    // Check all three versions before touching any files. A failed write
+    // or removal must keep the recovery journal and stop activation.
+    for dir in [&setup.dir, kept, running] {
+        if !configuration_present(dir)? {
+            return Err(Failure(format!("Configuration directory {} disappeared during rollback", dir.display())));
+        }
+    }
+    Backup(changes).restore()?;
+    Ok(left)
 }
 
 /// Forget the configurations of generations that no longer exist.
@@ -661,12 +688,16 @@ fn build(setup: &Setup) -> Result<String> {
 /// Make a built system the current generation and start it (`switch`) or
 /// make it the one the next start uses (`boot`), as nixos-rebuild does:
 /// inside the independent system operation, with persistent output files.
-fn activate(setup: &Setup, system: &str, mode: &str, operation: &boot::Operation) -> Result<()> {
+fn activate(setup: Option<&Setup>, system: &str, mode: &str, operation: &boot::Operation) -> Result<()> {
     let mut set = command("nix-env");
     set.args(["-p", PROFILE, "--set", system]);
     run(set, "Setting the system profile")?;
     let generation = operation.switch(mode)?;
-    let _ = Snapshot::prepare(setup, generation).and_then(Snapshot::publish);
+    if let Some(setup) = setup {
+        Snapshot::prepare(setup, generation)
+            .and_then(Snapshot::publish)
+            .map_err(|e| Failure(format!("Could not save the configuration for generation {generation} ({})", e.0)))?;
+    }
     Ok(())
 }
 
@@ -980,7 +1011,8 @@ fn change(args: &[String]) -> Result<String> {
     }
 
     let systems = boot::Systems::read()?;
-    let previous = Snapshot::previous(&setup, systems.selected)?;
+    let local = configuration_present(&setup.dir)?.then_some(&setup);
+    let previous = Snapshot::previous(local, systems.selected)?;
     let lock_file = setup.dir.join("flake.lock");
     let flake_file = setup.dir.join("flake.nix");
     let mut touched = vec![lock_file.clone(), flake_file.clone()];
@@ -1116,7 +1148,7 @@ fn change(args: &[String]) -> Result<String> {
     stage(4, if mode == "switch" { "Switching to the new system" } else { "Setting it up for the next start" });
     // Only for refreshing the launcher afterwards, which never fails an update.
     let before = std::fs::canonicalize("/run/current-system").ok();
-    activate(&setup, &system, mode, &operation)?;
+    activate(local, &system, mode, &operation)?;
     if mode == "switch" && std::fs::canonicalize("/run/current-system").ok().as_deref() != Some(Path::new(&system)) {
         return Err(Failure("Activation returned without making the built system current".into()));
     }
@@ -1159,7 +1191,9 @@ fn rollback(args: &[String]) -> Result<String> {
     );
     let mode = activation_mode("auto", &reasons)?;
     stage(1, &format!("Returning to generation {generation}"));
-    let previous = Snapshot::previous(&setup, systems.selected)?;
+    let local = configuration_present(&setup.dir)?.then_some(&setup);
+    let previous = Snapshot::previous(local, systems.selected)?;
+    let kept = configuration_present(&saved(generation))?;
     let operation = systems.begin_activation(&target, Some(generation))?;
     if let Some(previous) = previous {
         previous.publish()?;
@@ -1172,11 +1206,9 @@ fn rollback(args: &[String]) -> Result<String> {
     save_update(&receipt)?;
     // The configuration follows the system, so the next change builds on
     // what this generation was made from.
-    let kept = saved(generation).is_dir();
     let mut left = Vec::new();
-    if kept {
-        let running = Some(saved(systems.selected)).filter(|dir| dir.is_dir());
-        left = restore_choices(&setup, &saved(generation), running.as_deref());
+    if let Some(setup) = local.filter(|_| kept) {
+        left = restore_choices(setup, &saved(generation), &saved(systems.selected))?;
         for file in &left {
             report(1, &format!("{} was changed by hand since, so it was left as it is", file.display()));
         }
@@ -1218,9 +1250,7 @@ fn clean(args: &[String]) -> Result<String> {
         use yukimi_system::generations;
         let systems = boot::Systems::read()?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
-        let generations = generations::system();
-        let mut numbers = generations::older_than(&generations, now - i64::from(days) * 86400);
-        numbers.retain(|n| generations.iter().any(|g| g.number == *n && g.deletable()));
+        let numbers = generations::older_than(&generations::system(), now - i64::from(days) * 86400);
         if !numbers.is_empty() {
             let victims = deletable(&systems, &numbers)?;
             remove_generations(&systems, &victims, "old generations")?;
@@ -1910,7 +1940,7 @@ mod tests {
         std::fs::write(running.join("yukimi.nix"), "{ }").unwrap();
         std::fs::write(config.join("yukimi.nix"), "{ }").unwrap();
         let setup = Setup::detect_in(&config, Default::default(), "acer");
-        let left = restore_choices(&setup, &older, Some(&running));
+        let left = restore_choices(&setup, &older, &running).unwrap();
         assert_eq!(std::fs::read_to_string(config.join("flake.nix")).unwrap(), "old repositories");
         assert_eq!(std::fs::read_to_string(config.join("flake.lock")).unwrap(), "lock 1");
         assert_eq!(std::fs::read_to_string(config.join("configuration.nix")).unwrap(), "{ a = 3; }");

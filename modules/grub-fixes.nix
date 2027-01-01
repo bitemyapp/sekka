@@ -9,7 +9,7 @@
 }:
 let
   grub = config.boot.loader.grub;
-  # NixOS gives specialisations their own nodev setting in no-clone.nix.
+  # Only the parent may install. Its specialisations are guarded below.
   intent = if config.isSpecialisation then false else config.calamares.grubOnBootDisk;
   components = path: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" path);
   # Use the mount point in fstab, which can differ from the attribute name.
@@ -47,6 +47,13 @@ let
       )
     );
   package = config.system.build.grub;
+  rootUuid = lib.removePrefix uuidPrefix root.device;
+  installer =
+    renderer:
+    pkgs.runCommandLocal "install-sekka-grub" { passthru = { inherit renderer; }; } ''
+      ln -s ${program} "$out"
+    '';
+
   program = lib.getExe (import ../nix/sekka-grub.nix { inherit pkgs; });
 in
 {
@@ -70,9 +77,24 @@ in
         original
       else
         assert lib.hasInfix "-render-grub.pl " original.text;
-        pkgs.runCommandLocal "install-sekka-grub" { passthru.renderer = original; } ''
-          ln -s ${program} "$out"
-        '';
+        installer original;
+  };
+
+  # no-clone.nix sets grub.device to nodev, but inherited devices and
+  # mirrors survive. Bind the child to the parent's policy even when
+  # the child overrides boot options. A menu boot or "test" stays usable.
+  options.specialisation = lib.mkOption {
+    type = lib.types.attrsOf (
+      lib.types.submodule {
+        config.configuration = lib.mkIf managed {
+          system.build.installBootLoader = lib.mkForce (installer null);
+          boot.bootspec.extensions."computer.sekka.boot.v1" = lib.mkForce {
+            mode = "specialisation";
+            inherit rootUuid program;
+          };
+        };
+      }
+    );
   };
 
   config = {
@@ -126,7 +148,7 @@ in
       else
         {
           mode = if intent == true then "managed" else "legacy";
-          rootUuid = lib.removePrefix uuidPrefix root.device;
+          inherit rootUuid;
           bootPath = mirror.path;
           inherit (mirror) devices;
           inherit program;
