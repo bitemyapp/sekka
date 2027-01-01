@@ -8,6 +8,8 @@
 //! frame waiting with an old buffer fails), stopped when the window
 //! closes.
 
+#[path = "common/capture.rs"]
+mod capture;
 mod common;
 
 use std::io::Write;
@@ -15,6 +17,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
+use capture::{GpuCapture, gpu_window, render_node};
 use common::*;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
@@ -110,7 +113,7 @@ impl Capturer {
         let outputs = globals.bind(&qh, 1..=1, ()).expect("output capture sources");
         let toplevels = globals.bind(&qh, 1..=1, ()).expect("toplevel capture sources");
         let list = globals.bind(&qh, 1..=1, ()).expect("ext-foreign-toplevel-list");
-        let dmabuf = globals.bind(&qh, 3..=4, ()).ok();
+        let dmabuf = globals.bind(&qh, 4..=4, ()).ok();
         let mut heard = Heard::default();
         queue.roundtrip(&mut heard).unwrap();
         Capturer { conn, queue, qh, heard, shm, output, manager, outputs, toplevels, _list: list, dmabuf, target: None }
@@ -371,90 +374,42 @@ fn a_second_frame_replaces_the_first() {
 /// and frames rendered into a dmabuf on the GPU, upright, one per change.
 #[test]
 fn dmabuf_stream_under_gles() {
-    use aizome_comp_core::smithay::reexports::gbm;
     use std::os::unix::fs::MetadataExt;
-    let Some(node) = std::fs::read_dir("/dev/dri")
-        .ok()
-        .and_then(|d| d.flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("renderD")).min())
-    else {
-        eprintln!("no render node: skipping");
-        return;
-    };
     let c = start("gles");
-    if !c.log_text().contains("rendering with GLES") {
-        eprintln!("GLES didn't start here: skipping");
-        return;
-    }
-    let (client, r) = window(&c, "org.test.capture");
-    let (x, y) = (r.x + 150, r.y + 100);
+    let Some(client) = gpu_window(&c, BLUE) else { return };
     let mut cap = Capturer::new(&c);
     let session = cap.output_session();
+    let dmabuf = cap.dmabuf.as_ref().expect("linux-dmabuf v4");
+    let node = render_node(&cap.conn, dmabuf);
     let device = cap.heard.device.expect("a dmabuf device under GLES");
     assert_eq!(device, std::fs::metadata(&node).unwrap().rdev(), "the render node's dev_t");
     const XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
     let modifiers = cap.heard.dmabuf.iter().find(|(f, _)| *f == XRGB8888).map(|(_, m)| m.clone());
     let modifiers = modifiers.expect("XRGB8888 dmabufs on offer");
-    if !modifiers.contains(&0) {
-        eprintln!("no linear XRGB8888 here ({modifiers:x?}): skipping");
-        return;
-    }
     let (w, h) = cap.heard.size.unwrap();
-    let file = std::fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
-    let gbm = gbm::Device::new(file).unwrap();
-    let bo = gbm
-        .create_buffer_object::<()>(
-            w,
-            h,
-            gbm::Format::Xrgb8888,
-            gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR,
-        )
-        .unwrap();
-    let params = cap.dmabuf.as_ref().expect("linux-dmabuf").create_params(&cap.qh, ());
-    let modifier: u64 = bo.modifier().into();
-    params.add(
-        bo.fd_for_plane(0).unwrap().as_fd(),
-        0,
-        bo.offset(0),
-        bo.stride_for_plane(0),
-        (modifier >> 32) as u32,
-        modifier as u32,
-    );
+    let mut target = GpuCapture::new(&node, XRGB8888, (w, h), Some(&modifiers));
+    let params = dmabuf.create_params(&cap.qh, ());
+    target.add_planes(&params);
     let buffer =
         params.create_immed(w as i32, h as i32, XRGB8888, zwp_linux_buffer_params_v1::Flags::empty(), &cap.qh, ());
-    let capture = |cap: &mut Capturer, within: Duration| -> Option<([u8; 3], [u8; 3])> {
+    let capture = |cap: &mut Capturer, within: Duration| {
         cap.heard.forget_frame();
         let frame = session.create_frame(&cap.qh, ());
         frame.attach_buffer(&buffer);
         frame.damage_buffer(0, 0, w as i32, h as i32);
         frame.capture();
-        if !cap.wait(within, |h| h.ready || h.failed.is_some()) {
-            frame.destroy();
-            return None;
-        }
-        assert_eq!(cap.heard.failed, None, "the dmabuf capture failed:\n{}", c.log_text());
+        let answered = cap.wait(within, |h| h.ready || h.failed.is_some());
         frame.destroy();
-        Some(
-            bo.map(0, 0, w, h, |m| {
-                let s = m.stride();
-                let px = |x: i32, y: i32| {
-                    let i = (y as u32 * s + x as u32 * 4) as usize;
-                    let b = m.buffer();
-                    [b[i + 2], b[i + 1], b[i]]
-                };
-                // Inside the window, and below it (upright: not mirrored).
-                (px(x, y), px(x, y + 150))
-            })
-            .unwrap(),
-        )
+        assert_eq!(cap.heard.failed, None, "the dmabuf capture failed:\n{}", c.log_text());
+        answered
     };
-    let (at, below) = capture(&mut cap, Duration::from_secs(5)).expect("the first frame at once");
-    assert!(near(at, rgb(BLUE)), "the window in the dmabuf: {at:?}");
-    assert!(!near(below, rgb(BLUE)), "below the window: {below:?}");
-    assert!(capture(&mut cap, Duration::from_millis(300)).is_none(), "a frame without a change");
+    assert!(capture(&mut cap, Duration::from_secs(5)), "the first frame at once");
+    target.assert_upright(BLUE);
+    assert!(!capture(&mut cap, Duration::from_millis(300)), "a frame without a change");
     for color in [ORANGE, GREEN, BLUE] {
         client.send(Cmd::Color(color));
-        let (at, _) = capture(&mut cap, Duration::from_secs(5)).expect("a frame after a change");
-        assert!(near(at, rgb(color)), "{at:?}");
+        assert!(capture(&mut cap, Duration::from_secs(5)), "a frame after a change");
+        target.assert_upright(color);
     }
 }
 

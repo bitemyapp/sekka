@@ -9,7 +9,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::drm::{DrmDeviceFd, DrmNode, NodeType};
-use smithay::backend::egl::{EGLContext, EGLDisplay};
+use smithay::backend::egl::EGLDisplay;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::{GlesRenderbuffer, GlesRenderer};
 use smithay::backend::renderer::pixman::PixmanRenderer;
@@ -382,8 +382,10 @@ fn open_gles(path: &std::path::Path) -> Result<(GlesRenderer, DrmNode), String> 
     let gbm = GbmDevice::new(fd).map_err(|e| e.to_string())?;
     // Safety: the GBM device outlives the display (it's moved into it).
     let display = unsafe { EGLDisplay::new(gbm) }.map_err(|e| e.to_string())?;
-    let context = EGLContext::new(&display).map_err(|e| e.to_string())?;
-    // Safety: the context is current on this thread only.
-    let renderer = unsafe { GlesRenderer::new(context) }.map_err(|e| e.to_string())?;
+    let renderer = super::gles::renderer(&display, None).map_err(|e| e.to_string())?;
     Ok((renderer, node))
 }
+
+#[cfg(test)]
+#[path = "gles_memory.rs"]
+mod gles_memory;

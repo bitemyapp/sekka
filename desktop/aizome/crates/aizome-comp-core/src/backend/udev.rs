@@ -235,7 +235,9 @@ impl Udev {
         info!("primary GPU {primary_gpu}");
         let renderers = match renderer {
             Some(RendererKind::Pixman) => Renderers::Pixman(PixmanRenderer::new().map_err(|e| e.to_string())?),
-            _ => match GpuManager::new(GbmGlesBackend::with_context_priority(ContextPriority::High)) {
+            _ => match GpuManager::new(GbmGlesBackend::with_factory(|display| {
+                super::gles::renderer(display, Some(ContextPriority::High))
+            })) {
                 Ok(g) => Renderers::Gles(Box::new(g)),
                 Err(e) => {
                     warn!("GLES unavailable ({e:?}); rendering with pixman");

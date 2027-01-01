@@ -169,6 +169,15 @@ mod tests {
         }
     }
 
+    // Keep the pre-drop reads nonblocking, but allow a bounded wait for the
+    // peer to observe closure. A concurrent fork/exec can briefly retain a
+    // reference to the close-on-exec socket even after its owner drops it.
+    fn read_after_peer_drop(mut server: &UnixStream) -> io::Result<usize> {
+        server.set_nonblocking(false)?;
+        server.set_read_timeout(Some(Duration::from_secs(5)))?;
+        server.read(&mut [0])
+    }
+
     #[test]
     fn announcement_keeps_the_connection_until_the_app_finishes() {
         let (client, mut server) = UnixStream::pair().unwrap();
@@ -184,7 +193,7 @@ mod tests {
         server.set_nonblocking(true).unwrap();
         assert_eq!(server.read(&mut [0]).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         drop(connection);
-        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        assert_eq!(read_after_peer_drop(&server).unwrap(), 0);
     }
 
     #[test]
@@ -218,7 +227,7 @@ mod tests {
         // The app's end reaches the compositor, which forgets the
         // registration on a read error as on an end. With the late answer
         // still unread on the app's side, Linux reports a reset.
-        match (&server).read(&mut [0]) {
+        match read_after_peer_drop(&server) {
             Ok(0) => {}
             Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
             other => panic!("the connection must end with the app: {other:?}"),

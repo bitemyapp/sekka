@@ -22,7 +22,7 @@ Checked on 2026-11-10 against Smithay's `master` at d09642cc (committed
 | [A toplevel's description replaces its tag](#xdg-toplevel-tag) | Aizome keeps the tag from the handler ([`protocols/toplevel_tag.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_tag.rs)) | Fixed on `master`: [Smithay#2045](https://github.com/Smithay/smithay/pull/2045) |
 | [An input method's keyboard grab keeps its first keymap](#input-method-keymaps) | A documented limitation ([`docs/compositor.md`](../../../desktop/aizome/docs/compositor.md)) | Fixed on `master`: [Smithay#2213](https://github.com/Smithay/smithay/pull/2213) |
 | [Releasing an input method's grab ends a menu's](#input-method-grab-release) | Menus never replace the input method's grab ([`focus.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/focus.rs), from bitemyapp/aizome#77 and bitemyapp/aizome#79) | Reported by a cosmic-comp user, with no reply: [Smithay#2263](https://github.com/Smithay/smithay/issues/2263) |
-| [GPU synchronization](#gpu-synchronization) | #281 and #317, both open | Not sent; [Smithay#2264](https://github.com/Smithay/smithay/pull/2264) was closed |
+| [GPU synchronization](#gpu-synchronization) | Cross-GPU copy wait ([`backend/udev.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/backend/udev.rs), #281); texture fences omitted on private NVIDIA contexts ([`backend/gles.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/backend/gles.rs), #586, following #317) | [Smithay#2264](https://github.com/Smithay/smithay/pull/2264) was closed |
 
 ## Sent from Sekka
 
@@ -183,7 +183,9 @@ so Sekka sent nothing.
 Two problems are on Smithay's `master` as in 0.7.0:
 
 - The GLES renderer puts a GL fence after every texture upload and every draw
-  that reads a texture. NVIDIA 615.78 leaks every sync object (#317).
+  that reads a texture. These calls accelerate growth in NVIDIA's retained
+  timing history, even when the sync handles are deleted
+  ([measurements](../../../desktop/aizome/docs/performance.md#nvidia-memory-growth)).
 - `MultiRenderer` reuses one dmabuf per pair of GPUs for cross-GPU copies and
   doesn't wait for the last copy before drawing into it again, so a second
   output on the other GPU can show the first's pixels (#277, #281).
@@ -192,8 +194,10 @@ Two problems are on Smithay's `master` as in 0.7.0:
 textures only for shared contexts, was closed in favour of one change for both.
 That change is on `upstream/texture-and-multigpu-sync` in
 [bitemyapp/smithay](https://github.com/bitemyapp/smithay), written for 0.7.0. It
-needs porting to `master` before it can be sent. Until then, #281 and #317 are
-Aizome's workarounds.
+needs porting to `master` before it can be sent. Aizome works around the copy
+issue in #281. Following the investigation in [#317](https://github.com/bitemyapp/sekka/pull/317),
+its [renderer factory](../../../desktop/aizome/crates/aizome-comp-core/src/backend/gles.rs)
+omits texture fences only for private NVIDIA contexts (#586).
 
 ## Not Smithay bugs
 

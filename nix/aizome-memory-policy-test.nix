@@ -2,7 +2,7 @@
 # without building the systems: each service's drop-in, and the sums its
 # slices and user managers get, since a service is protected only as far as
 # every ancestor is. The aizome-login VM test reads them back from systemd
-# and the kernel.
+# and the kernel. Also check the scope of the opt-in NVIDIA driver profile.
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
@@ -61,6 +61,22 @@ let
   systemAudio = system [ "aizome" ] { services.pipewire.systemWide = true; };
   withoutAizome = system [ "tatami" ] { };
 
+  profile = "nvidia/nvidia-application-profiles-rc.d/90-aizome-nvidia-memory";
+  nvidia =
+    version: enable:
+    system [ "aizome" ] {
+      services.xserver.videoDrivers = [ "nvidia" ];
+      hardware.nvidia.package = pkgs.linuxPackages.nvidiaPackages.latest // {
+        inherit version;
+      };
+      programs.aizome.nvidiaMemoryWorkaround = enable;
+    };
+  optedIn = nvidia "620.85.02" true;
+  withoutNvidia = system [ "aizome" ] {
+    programs.aizome.nvidiaMemoryWorkaround = true;
+    services.xserver.videoDrivers = [ "modesetting" ];
+  };
+
   defaults = alone.programs.aizome.memoryReserve;
   sums = c: {
     session = c.systemd.user.slices.session.sliceConfig.MemoryLow;
@@ -96,6 +112,25 @@ let
         }
     );
 in
+assert !alone.programs.aizome.nvidiaMemoryWorkaround;
+assert !(builtins.hasAttr profile withoutNvidia.environment.etc);
+assert !(builtins.hasAttr profile (nvidia "620.85.02" false).environment.etc);
+assert !(builtins.hasAttr profile (nvidia "999.0" true).environment.etc);
+assert builtins.hasAttr profile (nvidia "615.78.08" true).environment.etc;
+assert
+  builtins.fromJSON optedIn.environment.etc.${profile}.text == {
+    rules = [
+      {
+        pattern = "aizome";
+        profile = [
+          "GL4718a5"
+          0
+        ];
+      }
+    ];
+  };
+assert !(lib.hasInfix "__GL_4718a5" optedIn.environment.etc."xdg/aizome/environment".text);
+assert !(optedIn.environment.sessionVariables ? __GL_4718a5);
 assert defaults.session."aizome.service" == 1024;
 assert defaults.session."pipewire.service" == 32;
 assert defaults.session."pipewire-pulse.service" == 48;
