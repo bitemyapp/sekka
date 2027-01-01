@@ -653,6 +653,13 @@ pub trait CompositorHandler {
     /// using a pre-commit hook (see [`add_pre_commit_hook`]).
     fn commit(&mut self, surface: &WlSurface);
 
+    /// A synchronized update applied as part of another surface's commit.
+    /// Compositors processing the entire tree from the root can defer
+    /// rendering until the root's [Self::commit] callback.
+    fn commit_synchronized(&mut self, surface: &WlSurface) {
+        self.commit(surface);
+    }
+
     /// The surface was destroyed.
     ///
     /// This allows the compositor to clean up any uses of the surface.

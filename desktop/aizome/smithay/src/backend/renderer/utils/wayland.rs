@@ -532,10 +532,12 @@ impl RendererSurfaceState {
 /// become usable for surfaces handled this way.
 #[profiling::function]
 pub fn on_commit_buffer_handler<D: 'static>(surface: &WlSurface) {
-    on_commit_buffer_handler_with_shm::<D>(surface, |_| {});
+    if !is_sync_subsurface(surface) {
+        on_commit_buffer_handler_with_shm::<D>(surface, |_| {});
+    }
 }
 
-/// Like [on_commit_buffer_handler], offering mapped SHM reads to a single
+/// Call once for the transaction root, offering mapped SHM reads to a single
 /// drawing context. The callback runs under the surface lock and must not
 /// re-enter the surface tree. Within this traversal, unmapped ancestors keep their
 /// descendants' reads until a later commit maps the tree or replaces their
@@ -544,47 +546,45 @@ pub fn on_commit_buffer_handler_with_shm<D: 'static>(
     surface: &WlSurface,
     mut upload: impl FnMut(ShmUpload<'_>),
 ) {
-    if !is_sync_subsurface(surface) {
-        let mut new_surfaces = Vec::new();
-        with_surface_tree_upward(
-            surface,
-            true,
-            |surf, states, visible| {
-                if states
-                    .data_map
-                    .insert_if_missing_threadsafe(|| Mutex::new(RendererSurfaceState::default()))
-                {
-                    new_surfaces.push(surf.clone());
-                }
-                let mut data = states
+    let mut new_surfaces = Vec::new();
+    with_surface_tree_upward(
+        surface,
+        true,
+        |surf, states, visible| {
+            if states
+                .data_map
+                .insert_if_missing_threadsafe(|| Mutex::new(RendererSurfaceState::default()))
+            {
+                new_surfaces.push(surf.clone());
+            }
+            let mut data = states
+                .data_map
+                .get::<RendererSurfaceStateUserData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            data.update_buffer(states, *visible, &mut upload);
+            TraversalAction::DoChildren(*visible && data.is_mapped())
+        },
+        |_, _, _| {},
+        |_, _, _| true,
+    );
+    for surf in &new_surfaces {
+        add_destruction_hook(surf, |_: &mut D, surface| {
+            // We reset the state on destruction before the user_data is dropped
+            // to prevent a deadlock which can happen if we try to send a buffer
+            // release during drop. This also enables us to free resources earlier
+            // like the stored textures
+            compositor::with_states(surface, |data| {
+                if let Some(mut state) = data
                     .data_map
                     .get::<RendererSurfaceStateUserData>()
-                    .unwrap()
-                    .lock()
-                    .unwrap();
-                data.update_buffer(states, *visible, &mut upload);
-                TraversalAction::DoChildren(*visible && data.is_mapped())
-            },
-            |_, _, _| {},
-            |_, _, _| true,
-        );
-        for surf in &new_surfaces {
-            add_destruction_hook(surf, |_: &mut D, surface| {
-                // We reset the state on destruction before the user_data is dropped
-                // to prevent a deadlock which can happen if we try to send a buffer
-                // release during drop. This also enables us to free resources earlier
-                // like the stored textures
-                compositor::with_states(surface, |data| {
-                    if let Some(mut state) = data
-                        .data_map
-                        .get::<RendererSurfaceStateUserData>()
-                        .map(|s| s.lock().unwrap())
-                    {
-                        state.reset();
-                    }
-                });
+                    .map(|s| s.lock().unwrap())
+                {
+                    state.reset();
+                }
             });
-        }
+        });
     }
 }
 

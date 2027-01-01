@@ -348,6 +348,58 @@ fn sync_subsurface_buffer_released_once_pixman() {
     sync_subsurface_release("pixman");
 }
 
+/// A synchronized parent takes its children's updates when it commits.
+/// Applying that transaction at the root must leave later child commits queued.
+fn synchronized_grandchild(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let mid = a.compositor.create_surface(&a.qh, ());
+    let _parent = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let _sub = sc.get_subsurface(&child, &mid, &a.qh, ());
+    let backing = a.buffer(100, 80, 0x333333);
+    let b = a.buffer(60, 40, 0x22aa44);
+
+    mid.attach(Some(&backing), 0, 0);
+    mid.commit();
+    child.attach(Some(&b), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x333333), "parent committed before the child");
+    a.roundtrip();
+    assert_eq!(releases(&backing), current);
+    assert_eq!(releases(&b), 0, "the root cannot consume a later grandchild commit");
+
+    mid.commit();
+    a.roundtrip();
+    assert_eq!(releases(&b), 0, "the new parent transaction still waits for the root");
+    a.surface.commit();
+    a.roundtrip();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the next parent commit includes the child");
+    a.roundtrip();
+    assert_eq!(releases(&b), current);
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&b), 1);
+}
+
+#[test]
+fn synchronized_grandchild_waits_for_direct_parent_gles() {
+    synchronized_grandchild("gles");
+}
+
+#[test]
+fn synchronized_grandchild_waits_for_direct_parent_pixman() {
+    synchronized_grandchild("pixman");
+}
+
 /// Becoming effectively desynchronized makes an already committed buffer
 /// current. A later pending attach still needs the child's own commit.
 fn desynchronize_cached_child(renderer: &str) {
@@ -365,6 +417,7 @@ fn desynchronize_cached_child(renderer: &str) {
     mid.commit();
     a.surface.commit();
     let first = a.buffer(60, 40, 0x22aa44);
+    sub.set_position(0, 40);
     child.attach(Some(&first), 0, 0);
     child.damage_buffer(0, 0, 60, 40);
     child.commit();
@@ -379,10 +432,33 @@ fn desynchronize_cached_child(renderer: &str) {
     assert_eq!(releases(&first), current);
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "desync applies the cached child");
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 60, rgb(0x333333), "desync cannot move the child");
+    assert_eq!(releases(&pending), 0);
+
+    // The child now commits independently. Its position still belongs to
+    // the direct parent, so even a root commit leaves the child in place.
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0xaa2244), "new pixels at the old position");
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 60, rgb(0x333333), "the root cannot move a grandchild");
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&pending), current);
+
+    let uncommitted = a.buffer(60, 40, 0x44aa22);
+    child.attach(Some(&uncommitted), 0, 0);
+    mid.commit();
+    a.roundtrip();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x333333), "the old position is clear");
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 60, rgb(0xaa2244), "the direct parent moved the child");
     child.destroy();
     a.roundtrip();
     assert_eq!(releases(&first), 1);
-    assert_eq!(releases(&pending), 0);
+    assert_eq!(releases(&pending), 1);
+    assert_eq!(releases(&uncommitted), 0);
 }
 
 #[test]
@@ -442,13 +518,13 @@ fn cached_subsurface_reuse_release(renderer: &str) {
         let mid_sub = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
         let backing = a.buffer(100, 80, 0x333333);
         mid.attach(Some(&backing), 0, 0);
-        mid.commit();
         let child = a.compositor.create_surface(&a.qh, ());
         let sub = sc.get_subsurface(&child, &mid, &a.qh, ());
         let b = a.buffer(60, 40, 0x22aa44);
         child.attach(Some(&b), 0, 0);
         child.damage_buffer(0, 0, 60, 40);
         child.commit();
+        mid.commit();
         a.surface.commit();
         a.roundtrip();
         assert_eq!(releases(&b), current, "first use");
@@ -497,11 +573,79 @@ fn cached_reuse_released_on_subsurface_destruction_pixman() {
     cached_subsurface_reuse_release("pixman");
 }
 
+fn delay_commit(timer: &wp_commit_timer_v1::WpCommitTimerV1, delay: Duration) {
+    use aizome_comp_core::smithay::reexports::rustix::time::{ClockId, clock_gettime};
+
+    let now = clock_gettime(ClockId::Monotonic);
+    let at = Duration::new(now.tv_sec as u64, now.tv_nsec as u32) + delay;
+    timer.set_timestamp((at.as_secs() >> 32) as u32, at.as_secs() as u32, at.subsec_nanos());
+}
+
+/// Desync submits the cached transaction. Switching back to sync while
+/// its timer is running affects only subsequent commits.
+fn resynchronize_timed_child(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&child, &a.qh, ());
+    let first = a.buffer(60, 40, 0x22aa44);
+    let timed = a.buffer(60, 40, 0xaa2244);
+    child.attach(Some(&first), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&first), current);
+
+    let delay = Duration::from_millis(500);
+    let sent = Instant::now();
+    delay_commit(&timer, delay);
+    child.attach(Some(&timed), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    sub.set_desync();
+    sub.set_sync();
+    a.roundtrip();
+    assert_eq!(releases(&first), current, "replacement still blocked");
+    assert_eq!(releases(&timed), 0, "upload still blocked");
+
+    // No parent commit. Pixman releases the old buffer on replacement,
+    // GLES releases the new one on upload. Allow a frame of vblank lead.
+    a.wait("the independent timed commit", |_| releases(&first) == 1 && releases(&timed) == current);
+    assert!(sent.elapsed() >= delay - Duration::from_millis(20), "timestamp ignored");
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0xaa2244), "the timed child updated independently");
+
+    child.attach(None, 0, 0);
+    child.commit();
+    a.roundtrip();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0xaa2244), "the next child commit waits for its parent");
+    assert_eq!(releases(&timed), current);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&timed), 1);
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x2266cc), "the parent applied the detach");
+}
+
+#[test]
+fn resynchronize_timed_child_gles() {
+    resynchronize_timed_child("gles");
+}
+
+#[test]
+fn resynchronize_timed_child_pixman() {
+    resynchronize_timed_child("pixman");
+}
+
 /// A timer delays a toplevel commit. Cover both reuse of the current
 /// buffer and a buffer seen only by the blocked transaction.
 fn timed_reuse_release(renderer: &str) {
-    use aizome_comp_core::smithay::reexports::rustix::time::{ClockId, clock_gettime};
-
     let (c, current) = start_with_renderer(renderer);
     for (reuse, pending) in [(true, false), (true, true), (false, false)] {
         let mut a = Client::new(&c, "org.example.probe");
@@ -517,9 +661,7 @@ fn timed_reuse_release(renderer: &str) {
         }
 
         // Keep the commit queued even if a busy host delays the round trip.
-        let now = clock_gettime(ClockId::Monotonic);
-        let secs = (now.tv_sec + 60) as u64;
-        timer.set_timestamp((secs >> 32) as u32, secs as u32, now.tv_nsec as u32);
+        delay_commit(&timer, Duration::from_secs(60));
         a.surface.attach(Some(&b), 0, 0);
         a.surface.damage_buffer(0, 0, 300, 200);
         a.surface.commit();
@@ -731,7 +873,6 @@ fn synchronized_children(c: &Compositor, current: usize) {
     let _mid_sub = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
     let backing = a.buffer(80, 80, 0x333333);
     mid.attach(Some(&backing), 0, 0);
-    mid.commit();
     let left = a.compositor.create_surface(&a.qh, ());
     let _left_sub = sc.get_subsurface(&left, &mid, &a.qh, ());
     let right = a.compositor.create_surface(&a.qh, ());
@@ -746,17 +887,18 @@ fn synchronized_children(c: &Compositor, current: usize) {
     }
     a.roundtrip();
     assert_eq!(releases(&shared), 0, "both uses are cached");
+    mid.commit();
     a.surface.commit();
     a.roundtrip();
     assert_eq!(releases(&shared), current, "one release for two overlapping uses");
 
     // Hide the left child while the right replaces the shared buffer.
     mid.attach(None, 0, 0);
-    mid.commit();
     left.attach(Some(&shared), 0, 0);
     left.commit();
     right.attach(Some(&other), 0, 0);
     right.commit();
+    mid.commit();
     a.surface.commit();
     a.roundtrip();
     assert_eq!(releases(&shared), current, "the hidden child still needs the buffer");
@@ -765,6 +907,7 @@ fn synchronized_children(c: &Compositor, current: usize) {
         child.attach(Some(&shared), 0, 0);
         child.commit();
     }
+    mid.commit();
     a.surface.commit();
     a.roundtrip();
     assert_eq!(releases(&shared), current, "copying the right child cannot release the left child's pixels");

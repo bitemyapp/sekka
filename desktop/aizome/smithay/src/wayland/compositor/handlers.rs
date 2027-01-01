@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Mutex,
@@ -12,7 +13,7 @@ use wayland_server::{
         wl_subsurface::{self, WlSubsurface},
         wl_surface::{self, WlSurface},
     },
-    DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+    DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
 };
 
 use crate::utils::{
@@ -533,6 +534,32 @@ impl Cacheable for SubsurfaceCachedState {
     }
 }
 
+// Positions belong to the parent's commit, independently of the child's
+// synchronization mode. Key by the role object so a destroyed/recreated
+// subsurface cannot inherit an old position from a delayed parent commit.
+#[derive(Default)]
+struct ChildPositions(HashMap<Weak<WlSubsurface>, Point<i32, Logical>>);
+
+impl Cacheable for ChildPositions {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
+    fn merge_into(self, _into: &mut Self, _dh: &DisplayHandle) {
+        for (role, location) in self.0 {
+            let Ok(role) = role.upgrade() else { continue };
+            let child = role.data::<SubsurfaceUserData>().unwrap().surface();
+            PrivateSurfaceData::with_states(child, |state| {
+                state
+                    .cached_state
+                    .get::<SubsurfaceCachedState>()
+                    .current()
+                    .location = location;
+            });
+        }
+    }
+}
+
 pub(crate) struct SubsurfaceState {
     pub(crate) sync: AtomicBool,
 }
@@ -582,15 +609,20 @@ where
         match request {
             wl_subsurface::Request::SetPosition { x, y } => {
                 let client_scale = state.client_compositor_state(client).client_scale();
-                PrivateSurfaceData::with_states(&data.surface, |state| {
+                let Some(parent) = PrivateSurfaceData::get_parent(&data.surface) else {
+                    return;
+                };
+                let location = Point::<i32, Client>::from((x, y))
+                    .to_f64()
+                    .to_logical(client_scale)
+                    .to_i32_round();
+                PrivateSurfaceData::with_states(&parent, |state| {
                     state
                         .cached_state
-                        .get::<SubsurfaceCachedState>()
+                        .get::<ChildPositions>()
                         .pending()
-                        .location = Point::<i32, Client>::from((x, y))
-                        .to_f64()
-                        .to_logical(client_scale)
-                        .to_i32_round();
+                        .0
+                        .insert(subsurface.downgrade(), location);
                 })
             }
             wl_subsurface::Request::PlaceAbove { sibling } => {
@@ -640,9 +672,21 @@ where
     fn destroyed(
         _state: &mut D,
         _client_id: wayland_server::backend::ClientId,
-        _object: &WlSubsurface,
+        object: &WlSubsurface,
         data: &SubsurfaceUserData,
     ) {
+        if let Some(parent) = PrivateSurfaceData::get_parent(&data.surface) {
+            PrivateSurfaceData::with_states(&parent, |state| {
+                if state.cached_state.has::<ChildPositions>() {
+                    state
+                        .cached_state
+                        .get::<ChildPositions>()
+                        .pending()
+                        .0
+                        .remove(&object.downgrade());
+                }
+            });
+        }
         PrivateSurfaceData::unset_parent(&data.surface);
         PrivateSurfaceData::with_states(&data.surface, |state| {
             state

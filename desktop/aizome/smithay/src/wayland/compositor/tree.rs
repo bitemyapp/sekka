@@ -9,7 +9,7 @@ use crate::{
 use super::{
     cache::MultiCache,
     handlers::{is_effectively_sync, SurfaceUserData},
-    transaction::{Blocker, PendingTransaction, TransactionQueue},
+    transaction::{Blocker, Transaction, TransactionQueue},
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
 };
 use std::{
@@ -42,7 +42,7 @@ pub struct PrivateSurfaceData {
     parent: Option<WlSurface>,
     children: Vec<WlSurface>,
     public_data: SurfaceData,
-    pending_transaction: PendingTransaction,
+    pending_transaction: Transaction,
     current_txid: Serial,
     pre_commit_hooks: Vec<Hook<CommitHook>>,
     post_commit_hooks: Vec<Hook<CommitHook>>,
@@ -255,30 +255,11 @@ impl PrivateSurfaceData {
         }
     }
 
-    fn commit_sync_surface_tree(
-        surface: &WlSurface,
-        parent_transaction: &PendingTransaction,
-        dh: &DisplayHandle,
-    ) {
-        let children = PrivateSurfaceData::get_children(surface);
-        let mut my_data = Self::lock_user_data(surface);
-
-        for child in children {
-            Self::commit_sync_surface_tree(&child, &my_data.pending_transaction, dh);
-        }
-
-        let current_txid = my_data.current_txid;
-        my_data
-            .public_data
-            .cached_state
-            .commit_subsurface_position(current_txid, dh);
-        my_data
-            .pending_transaction
-            .insert_state(surface.clone(), current_txid);
-
-        let child_tx = std::mem::take(&mut my_data.pending_transaction);
-        child_tx.merge_into(parent_transaction);
-        my_data.current_txid.0 = my_data.current_txid.0.wrapping_add(1);
+    fn directly_synchronized(&self) -> bool {
+        self.public_data
+            .data_map
+            .get::<super::handlers::SubsurfaceState>()
+            .is_some_and(|s| s.sync.load(Ordering::Acquire))
     }
 
     pub fn commit<C: CompositorHandler + 'static>(surface: &WlSurface, dh: &DisplayHandle, state: &mut C) {
@@ -288,31 +269,17 @@ impl PrivateSurfaceData {
         // commit our state
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
-        // take all our children state into our pending transaction
+        // Each direct child already captured its own dependencies at its
+        // commit. Descending again could take a later grandchild commit.
         for child in children {
-            // if the child is effectively sync, take its state
-            // this is the case if either we are effectively sync, or the child is explicitly sync
             let mut child_data = Self::lock_user_data(&child);
-            let is_child_sync = child_data
-                .public_data
-                .data_map
-                .get::<super::handlers::SubsurfaceState>()
-                .map(|s| s.sync.load(Ordering::Acquire))
-                .unwrap_or(false);
-
-            // if we are not sync, but the child is we also have to commit the complete child surface tree
-            if !is_sync && is_child_sync {
-                std::mem::drop(child_data);
-                Self::commit_sync_surface_tree(&child, &my_data.pending_transaction, dh);
-            } else if is_sync || is_child_sync {
-                let child_tx = std::mem::take(&mut child_data.pending_transaction);
-                child_tx.merge_into(&my_data.pending_transaction);
-                child_data.current_txid.0 = child_data.current_txid.0.wrapping_add(1);
+            if is_sync || child_data.directly_synchronized() {
+                my_data
+                    .pending_transaction
+                    .take_child(&mut child_data.pending_transaction);
             }
         }
-        my_data
-            .pending_transaction
-            .insert_state(surface.clone(), current_txid);
+        my_data.pending_transaction.commit(surface, current_txid);
         my_data.current_txid.0 = my_data.current_txid.0.wrapping_add(1);
         if !is_sync {
             let tx = std::mem::take(&mut my_data.pending_transaction);
@@ -338,20 +305,14 @@ impl PrivateSurfaceData {
             drop(data);
         }
         for child in Self::get_children(surface) {
-            let sync = Self::with_states(&child, |states| {
-                states
-                    .data_map
-                    .get::<super::handlers::SubsurfaceState>()
-                    .is_some_and(|s| s.sync.load(Ordering::Acquire))
-            });
-            if !sync {
+            if !Self::lock_user_data(&child).directly_synchronized() {
                 Self::desynchronize(&child, dh, state);
             }
         }
     }
 
     fn submit<C: CompositorHandler + 'static>(
-        tx: PendingTransaction,
+        tx: Transaction,
         surface: &WlSurface,
         dh: &DisplayHandle,
         state: &mut C,
@@ -360,7 +321,7 @@ impl PrivateSurfaceData {
         let transactions = {
             let mut guard = state.client_compositor_state(&client).queue.lock().unwrap();
             let queue = guard.get_or_insert_with(TransactionQueue::default);
-            queue.append(tx.finalize());
+            queue.append(tx);
             queue.take_ready()
         };
         // Applying a transaction may re-enter the queue via blocker_cleared.

@@ -106,6 +106,11 @@ impl_downcast!(Cache);
 
 impl<T: Cacheable + 'static> Cache for Mutex<CachedState<T>> {
     fn commit(&self, commit_id: Option<Serial>, dh: &DisplayHandle) {
+        // A child's position is read here but its snapshots belong to
+        // ChildPositions on the parent. This check is constant per T.
+        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::SubsurfaceCachedState>() {
+            return;
+        }
         let mut guard = self.lock().unwrap();
         let me = &mut *guard;
         let new_state = me.pending.commit(dh);
@@ -196,13 +201,6 @@ impl MultiCache {
         self.caches
             .iter()
             .any(|c| (**c).as_any().is::<Mutex<CachedState<T>>>())
-    }
-
-    /// Only the subsurface position is double-buffered on the parent.
-    /// A parent commit must not promote a child's pending wl_surface state.
-    pub(super) fn commit_subsurface_position(&self, id: Serial, dh: &DisplayHandle) {
-        self.find_or_insert::<super::SubsurfaceCachedState>()
-            .commit(Some(id), dh);
     }
 
     /// Commits the pending state, invoking Cacheable::commit()

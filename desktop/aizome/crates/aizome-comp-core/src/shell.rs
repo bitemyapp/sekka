@@ -28,7 +28,7 @@ use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
     BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, add_blocker,
-    add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, with_states,
+    add_pre_commit_hook, get_parent, get_role, with_states,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::input_method::InputMethodSeat;
@@ -111,6 +111,10 @@ impl CompositorHandler for State {
         self.az.popup_surfaces.remove(&surface.id());
     }
 
+    // Smithay applies all synchronized children before delivering the
+    // transaction root. One traversal there processes the entire tree.
+    fn commit_synchronized(&mut self, _surface: &WlSurface) {}
+
     fn commit(&mut self, surface: &WlSurface) {
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
@@ -119,19 +123,17 @@ impl CompositorHandler for State {
         self.backend.early_import(surface);
 
         let mut root = surface.clone();
-        if !is_sync_subsurface(surface) {
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(i) =
+            self.az.unmapped.iter().position(|u| u.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
+        {
+            if &root == surface {
+                self.commit_unmapped(i);
             }
-            if let Some(i) =
-                self.az.unmapped.iter().position(|u| u.window.toplevel().is_some_and(|t| t.wl_surface() == &root))
-            {
-                if &root == surface {
-                    self.commit_unmapped(i);
-                }
-            } else if let Some(id) = self.az.window_for_surface(&root) {
-                self.commit_mapped(id, &root == surface);
-            }
+        } else if let Some(id) = self.az.window_for_surface(&root) {
+            self.commit_mapped(id, &root == surface);
         }
 
         self.az.popups.commit(surface);
