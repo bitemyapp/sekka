@@ -4,3 +4,6 @@
 docs/test-results/*.log -whitespace
 installer/genkan/LICENSES/* -whitespace
 *.tsv -whitespace
+
+# Collapse the in-tree Smithay import in code reviews.
+desktop/aizome/smithay/** linguist-vendored
