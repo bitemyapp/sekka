@@ -142,6 +142,10 @@ aizome-dev env                        # how the session was built, and the cargo
 
 - a file of the logic → rebuild it (about 6 s for a one-line change
   here) and swap it in;
+- a Smithay source file, manifest, build script or GBM probe, or a file
+  in `aizome-typestate` → rebuild the compositor and check the new logic
+  against the running core. If the core's fingerprint changes, the
+  reload is refused and the change takes effect at the next login.
 - a file of the shell → rebuild it and restart the shell beside the old
   one;
 - a file of an app → rebuild it and, if it's running, close it and start
