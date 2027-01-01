@@ -117,6 +117,8 @@ elif name == 'sekka-grub':
         sys.exit(0)
     if a[-1] == '/nix/store/system-old':
         assert a == ['plan', '/nix/store/system-old'], a
+        if p('/state/edit-during-plan').exists():
+            p('/etc/nixos/flake.lock').write_text('# changed while planning')
     else:
         assert a == ['plan', '--set', '/nix/store/system-new'], a
     print(json.dumps({'action': 'menu', 'expectation': 'a' * 64}))
@@ -272,21 +274,30 @@ class Update(unittest.TestCase):
         lock = self.root / 'var/lib/yukimi/configurations/generation-1/flake.lock'
         lock.unlink()
         lock.mkdir()
+        receipt = self.root / 'var/lib/yukimi/update.json'
+        before = receipt.read_bytes()
         result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1', ok=False)
         self.assertIn('generation-1/flake.lock', result.stderr)
         self.assertEqual((self.config / 'flake.nix').read_text(), flake)
         self.assertEqual((self.config / 'flake.lock').read_text(), UPDATED)
         self.assertFalse((self.root / 'state/activation').exists())
-        self.assert_recovery()
+        self.assertEqual(receipt.read_bytes(), before)
+        self.assertEqual((self.root / 'nix/var/nix/profiles/system').readlink(), Path('system-2-link'))
+        self.assertFalse((self.root / 'nix/var/nix/gcroots/yukimi-recovery').exists())
 
     def test_native_rollback_failure_keeps_recovery(self):
         self.run_cmd('/bin/sekka-update')
-        lock = self.root / 'var/lib/yukimi/configurations/generation-1/flake.lock'
-        lock.unlink()
-        lock.mkdir()
-        result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1', ok=False)
-        self.assertIn('generation-1/flake.lock', result.stderr)
+        result = self.run_cmd('--ro-bind', str(self.config), '/etc/nixos',
+                              '/bin/yukimi-helper', 'rollback', '1', ok=False)
+        self.assertIn('/etc/nixos/flake.nix', result.stderr)
         self.assert_recovery()
+
+    def test_rollback_rechecks_edits_during_planning(self):
+        self.prepare_rollback()
+        (self.root / 'state/edit-during-plan').touch()
+        result = self.run_cmd('/bin/yukimi-helper', 'rollback', '1')
+        self.assertIn('/etc/nixos/flake.lock', json.loads(result.stdout)['left'])
+        self.assertEqual((self.config / 'flake.lock').read_text(), '# changed while planning')
 
     def test_rollback_preserves_edits_made_during_switch(self):
         self.compatible_live_system()

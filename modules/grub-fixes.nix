@@ -1,5 +1,5 @@
-# Genkan's BIOS installations on XFS. Scope the reader backport and
-# installer together. Only sekka-grub decides whether to write the disk.
+# Genkan's BIOS installations on XFS. Only sekka-grub decides whether to
+# write a managed disk. An explicit native handoff still needs the XFS fix.
 {
   config,
   options,
@@ -31,14 +31,16 @@ let
     && (root.fsType or null) == "xfs"
     && builtins.isString (root.device or null)
     && lib.hasPrefix uuidPrefix root.device;
-  legacy = intent == null && (options.calamares.installUser.isDefined or false);
+  genkan = options.calamares.installUser.isDefined or false;
+  legacy = intent == null && genkan;
   supported =
     biosRoot && builtins.length grub.mirroredBoots == 1 && !(builtins.any containsBoot mounts);
   # Preserve the literal device list. Rust checks all constraints, including
   # aliases. Several devices on one boot path require explicit native intent
   # if they really are distinct disks.
-  managed =
-    supported && (intent == true || (legacy && builtins.any (dev: dev != "nodev") mirror.devices));
+  configured = genkan && builtins.any (dev: dev != "nodev") mirror.devices;
+  needsReader = supported && (intent == true || (!config.isSpecialisation && configured));
+  managed = needsReader && intent != false;
   package = config.system.build.grub;
   rootUuid = lib.removePrefix uuidPrefix root.device;
   installer =
@@ -60,6 +62,7 @@ in
       Install BIOS GRUB on the disk containing Genkan's UUID-pinned XFS
       root. Leave unset to verify existing Genkan device settings, or set
       false to delegate a custom layout to the native NixOS installer.
+      The XFS reader fix remains active on the same Genkan boot layout.
     '';
   };
 
@@ -94,7 +97,7 @@ in
     # Delay the condition until grub2 is used to avoid a package-set cycle.
     nixpkgs.overlays = [
       (final: prev: {
-        grub2 = if managed then (import ../nix/overlays/grub.nix final prev).grub2 else prev.grub2;
+        grub2 = if needsReader then (import ../nix/overlays/grub.nix final prev).grub2 else prev.grub2;
       })
     ];
     # A top-level devices = [ "nodev" ] would null out system.build.grub.
@@ -138,8 +141,8 @@ in
       }
       {
         assertion =
-          !managed || builtins.elem ../nix/patches/grub-xfs-btree-bounds.patch (package.patches or [ ]);
-        message = "The managed BIOS loader requires the XFS reader fix.";
+          !needsReader || builtins.elem ../nix/patches/grub-xfs-btree-bounds.patch (package.patches or [ ]);
+        message = "The Genkan BIOS loader on XFS requires the XFS reader fix.";
       }
     ];
     boot.bootspec.extensions."computer.sekka.boot.v1" =

@@ -58,11 +58,13 @@ something you edit and hope.
   input's address in `flake.nix` and moves to that branch's newest commit.
   So working on a project your system is built from comes down to: push to
   the branch your system follows, open Updates, press Update.
-- **History.** Every generation you can go back to, each older one with the
-  disk space deleting it would give back. Open one to see what changed from
-  the one before: upgrades, downgrades, additions and removals, with sizes.
-  Going back to one also brings back the choices it was built from, so your
-  next change starts from there. You can also delete generations you no
+- **History.** See what changed in each generation and how much disk
+  space deleting it would give back. Returning to a compatible generation
+  also restores its saved choices when available, preserving manual edits.
+  On BIOS systems with Sekka's managed GRUB, Yukimi can only make another
+  compatible generation the default. To start an older system that predates
+  managed GRUB, choose it once from the boot menu. This keeps the working
+  bootloader in place. You can also delete generations you no
   longer need, except the running one, the one the computer started with and
   the one selected for the next start: delete one from its row, or tick
   several (Shift-click ticks a run, **Select All** every one you can) and
@@ -122,10 +124,9 @@ wouldn't see it; files it creates belong to whoever owns the directory.
 
 Every change is built first and switched to only if the build succeeds, so a
 failed build leaves the running system as it was, and the files Yukimi
-touched are put back. The helper keeps a copy of the configuration behind
-each generation in `/var/lib/yukimi/configurations`, which is how going back
-restores your choices too. A file you have changed by hand since then is
-left as it is.
+touched are put back. Yukimi keeps a copy of the configuration for the
+generations it creates. It can restore those choices when you go back,
+leaving files you have edited by hand as they are.
 
 ## Updates, quickly
 

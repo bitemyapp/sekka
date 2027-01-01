@@ -462,35 +462,49 @@ impl Drop for Snapshot {
     }
 }
 
-/// Put back the files Yukimi changes (the lock file, its own file, the main
-/// configuration file) as a kept configuration has them. A file someone
-/// changed since the running generation was built is left as it is, so
-/// that nothing written by hand is lost. Returns the files left alone.
-fn restore_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<PathBuf>> {
+/// Read both snapshots before committing. A missing file represents a
+/// deliberate absence, so a read failure must never become a deletion.
+struct SavedChoice {
+    path: PathBuf,
+    previous: Option<Vec<u8>>,
+    requested: Option<Vec<u8>>,
+}
+
+fn plan_choices(setup: &Setup, kept: &Path, running: &Path) -> Result<Vec<SavedChoice>> {
     let mut files = vec![setup.dir.join("flake.nix"), setup.dir.join("flake.lock")];
     files.extend(setup.main.clone());
     files.extend(setup.packages_file());
-    let mut left = Vec::new();
-    let mut changes = Vec::new();
-    for file in files {
-        let Ok(relative) = file.strip_prefix(&setup.dir) else { continue };
-        let now = read_choice(&file)?;
-        let then = read_choice(&kept.join(relative))?;
-        if now == then {
-            continue;
-        }
-        // Unchanged since the running generation was made from it?
-        if read_choice(&running.join(relative))? != now {
-            left.push(file);
-            continue;
-        }
-        changes.push((file, then));
+    let mut choices = Vec::new();
+    for path in files {
+        let Ok(relative) = path.strip_prefix(&setup.dir) else { continue };
+        choices.push(SavedChoice {
+            previous: read_choice(&running.join(relative))?,
+            requested: read_choice(&kept.join(relative))?,
+            path,
+        });
     }
-    // Check all three versions before touching any files. A failed write
-    // or removal must keep the recovery journal and stop activation.
-    for dir in [&setup.dir, kept, running] {
+    for dir in [kept, running] {
         if !configuration_present(dir)? {
             return Err(Failure(format!("Configuration directory {} disappeared during rollback", dir.display())));
+        }
+    }
+    Ok(choices)
+}
+
+/// Compare the live files after planning so manual edits made during
+/// planning are preserved too. Finish all reads before writing anything.
+fn restore_choices(choices: Vec<SavedChoice>) -> Result<Vec<PathBuf>> {
+    let mut left = Vec::new();
+    let mut changes = Vec::new();
+    for SavedChoice { path, previous, requested } in choices {
+        let now = read_choice(&path)?;
+        if now == requested {
+            continue;
+        }
+        if now == previous {
+            changes.push((path, requested));
+        } else {
+            left.push(path);
         }
     }
     Backup(changes).restore()?;
@@ -1207,6 +1221,13 @@ fn rollback(args: &[String]) -> Result<String> {
     let local = configuration_present(&setup.dir)?.then_some(&setup);
     let previous = Snapshot::previous(local, systems.selected)?;
     let kept = configuration_present(&saved(generation))?;
+    let choices = if let Some(setup) = local.filter(|_| kept) {
+        let running = saved(systems.selected);
+        let source = previous.as_ref().map(|s| &s.staged).unwrap_or(&running);
+        plan_choices(setup, &saved(generation), source)?
+    } else {
+        Vec::new()
+    };
     let operation = systems.begin_activation(&target, Some(generation))?;
     if let Some(previous) = previous {
         previous.publish()?;
@@ -1219,12 +1240,12 @@ fn rollback(args: &[String]) -> Result<String> {
     save_update(&receipt)?;
     // The configuration follows the system, so the next change builds on
     // what this generation was made from.
-    let mut left = Vec::new();
-    if let Some(setup) = local.filter(|_| kept) {
-        left = restore_choices(setup, &saved(generation), &saved(systems.selected))?;
-        for file in &left {
-            report(1, &format!("{} was changed by hand since, so it was left as it is", file.display()));
-        }
+    if local.is_some() && !configuration_present(&setup.dir)? {
+        return Err(Failure("Local configuration disappeared during rollback".into()));
+    }
+    let left = restore_choices(choices)?;
+    for file in &left {
+        report(1, &format!("{} was changed by hand since, so it was left as it is", file.display()));
     }
     operation.switch(mode)?;
     if mode == "switch" && std::fs::canonicalize("/run/current-system").ok().as_ref() != Some(&receipt.system) {
@@ -1961,7 +1982,8 @@ mod tests {
         std::fs::write(running.join("yukimi.nix"), "{ }").unwrap();
         std::fs::write(config.join("yukimi.nix"), "{ }").unwrap();
         let setup = Setup::detect_in(&config, Default::default(), "acer");
-        let left = restore_choices(&setup, &older, &running).unwrap();
+        let choices = plan_choices(&setup, &older, &running).unwrap();
+        let left = restore_choices(choices).unwrap();
         assert_eq!(std::fs::read_to_string(config.join("flake.nix")).unwrap(), "old repositories");
         assert_eq!(std::fs::read_to_string(config.join("flake.lock")).unwrap(), "lock 1");
         assert_eq!(std::fs::read_to_string(config.join("configuration.nix")).unwrap(), "{ a = 3; }");

@@ -33,13 +33,27 @@ Part of the [implicit state machine catalog](../implicit-state-machines.md), whi
 <a id="yuk-08"></a>
 
 ### YUK-08 — Helper cancellation phase (Working / Stopping / Committed)
-- **Where:** `apps/yukimi/yukimi-helper/src/main.rs:83` (`STATE: (Phase, Option<u32>)`), `:74` (`enum Phase`), `:84` (`INTERRUPTED`)
-- **Encoding:** process-global mutex of phase and current child pid (partially explicit); an async-signal flag polled every 50 ms; a stdin-EOF thread; the low-space watcher's `done`/`low` flags
-- **States:** `Working` → `Stopping` | `Committed`; Committed defers stops until the critical section finishes; pid is Some only while `wait()` runs a child
-- **Transitions:** `stop()` Working→Stopping and SIGTERM to the child (`apps/yukimi/yukimi-helper/src/main.rs:90-100`), called from the signal poll (`:116-123`), stdin EOF (`:132-136`) and low space (`:454-457`); `commit()` Working→Committed or Err when Stopping (`:145-152`), called at `:969`, `:1030`, `:1106`; `wait()` refuses when Stopping, records the pid, checks again after (`:155-169`); the client process reuses the same static to remember a cancel (`apps/yukimi/yukimi-helper/src/transaction.rs:91`)
-- **Hazards:** a stop is only observed at `wait()` boundaries, so in-process steps (file writes, `copy_configuration`) carry on after it; the pid is cleared after `wait_with_output` (`apps/yukimi/yukimi-helper/src/main.rs:165-166`), leaving a recycled-pid window; one static means "phase" in the worker and "cancel requested" in the client; the low-space stop is reported as "Nothing was changed" although `Backup::restore` ignores write errors
-- **Reify:** High — privileged process, three threads and a signal handler mutate it, and it decides whether the configuration is restored
-- **Related:** GUI stop `desktop/aizome/apps/yukimi/src/job.rs:349`; client forwarding `apps/yukimi/yukimi-helper/src/transaction.rs:91-95`
+
+The [helper](../../apps/yukimi/yukimi-helper/src/main.rs) protects the
+phase and current child PID with a mutex. A signal sets an atomic flag.
+The signal watcher, a closed client pipe or low disk space can request a stop.
+
+- While working, `stop()` changes the phase to `Stopping` and sends SIGTERM
+  to the current child. The worker checks before starting a child and after
+  waiting for it. A failed `Backup::restore` reports the files it could
+  not restore.
+- [Systems::begin](../../apps/yukimi/yukimi-helper/src/boot.rs) calls
+  `commit()` after protecting the affected closures and checking links.
+  It refuses if already stopping. Once committed the worker finishes the
+  critical section and remembers any stop request.
+- After deletion, menu refresh and recovery cleanup, `settle()` returns to
+  `Working` or enters `Stopping` if a stop arrived. In the latter case GC
+  never starts. The [client](../../apps/yukimi/yukimi-helper/src/transaction.rs)
+  forwards the request once.
+
+In-process copies and writes can continue until the next stop check.
+The PID remains recorded briefly after the child exits, leaving a window
+for PID reuse.
 
 <a id="yuk-09"></a>
 
@@ -66,13 +80,14 @@ The [root channel update hazard](reproductions.md#yuk-09) remains open.
 ### YUK-10 — Saved per-generation configuration snapshots
 The helper stages snapshots as `generation-N.new` under
 `/var/lib/yukimi/configurations`. `Snapshot::publish` renames the staged
-directory into place. `restore_choices` compares the current choices with
-the saved running and requested generations. Manual edits are preserved
-when they diverge. Deletion and age-based cleanup prune saved choices after
-the menu refresh. Age cleanup with no eligible generations still prunes
+directory into place. `plan_choices` reads the saved and requested versions
+before committing. `restore_choices` compares the live choices with these
+versions after selection, preserving manual edits made during planning.
+Deletion and age-based cleanup prune saved choices after the menu refresh.
+Age cleanup with no eligible generations still prunes
 orphan snapshots. Pruning requires a confirmed missing profile link and
-propagates errors before releasing recovery roots. A snapshot still excludes hidden files and files over
-1 MiB. Replacing a snapshot takes a remove and a rename, and an external
+propagates errors before releasing recovery roots. A snapshot still
+excludes hidden files and files over 1 MiB. Replacing a snapshot takes a remove and a rename, and an external
 cleanup can still lead to [reused generation numbers](reproductions.md#yuk-10).
 
 <a id="yuk-11"></a>

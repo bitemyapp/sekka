@@ -298,8 +298,10 @@ after your next one. An update that changes how the login screen starts a
 desktop still waits, since until then the login screen would start its
 previous version.
 Your account, installed applications, hardware configuration,
-and desktop choices stay in place. Previous generations remain available in
-Yukimi's History and the boot menu.
+and desktop choices stay in place. You can return to compatible generations
+in Yukimi's History. On BIOS systems using Sekka's managed GRUB, choose
+older generations that predate it from the boot menu instead. This starts
+the older system once and keeps the working bootloader.
 
 If your installation predates this command (including the original graphical
 installer builds), run this once:

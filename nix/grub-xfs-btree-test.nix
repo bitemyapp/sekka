@@ -32,6 +32,7 @@ let
       extra
     ];
   legacy = genkan { };
+  native = genkan { calamares.grubOnBootDisk = false; };
   package = extra: (genkan extra).pkgs.grub2.outPath;
   contract = system: system.config.boot.bootspec.extensions."computer.sekka.boot.v1";
   fresh = eval [
@@ -210,7 +211,10 @@ assert loader { boot.loader.grub.device = pkgs.lib.mkForce "nodev"; } == "instal
 assert loader { boot.loader.grub.devices = [ "nodev" ]; } == "install-sekka-grub";
 # Do not assume two spellings are distinct disks. The writer rejects conflicts.
 assert loader { boot.loader.grub.devices = [ "/dev/vdb" ]; } == "install-sekka-grub";
-assert loader { calamares.grubOnBootDisk = false; } == "install-grub.sh";
+# Opting out of the managed writer still needs the XFS reader fix.
+assert (contract native).mode == "native";
+assert native.config.system.build.installBootLoader.name == "install-grub.sh";
+assert native.config.system.build.grub.outPath == grub.outPath;
 assert
   loader {
     boot.loader.grub.mirroredBoots = [

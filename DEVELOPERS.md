@@ -1897,7 +1897,11 @@ updating `/boot/grub/state`, force a verified reinstall with
 
 ### Installation and menu ownership
 
-`modules/grub-fixes.nix` selects the reader and activation program together.
+`modules/grub-fixes.nix` retains the patched XFS reader on the same Genkan
+BIOS/XFS layout even when an administrator explicitly selects the native
+installer. Native installation does not verify the target disk. Verify
+the device and the reader independently before moving to a different
+layout, especially if GRUB will still need to read XFS.
 The `computer.sekka.boot.v1` extension in each generation's `boot.json`
 records its mode and, for managed and legacy layouts, the package variant,
 boot path, constraints, install inputs, renderer and program. The standalone
