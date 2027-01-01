@@ -1,0 +1,144 @@
+# Genkan's BIOS installations on XFS. Scope the reader backport and
+# installer together. Only sekka-grub decides whether to write the disk.
+{
+  config,
+  options,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  grub = config.boot.loader.grub;
+  # NixOS gives specialisations their own nodev setting in no-clone.nix.
+  intent = if config.isSpecialisation then false else config.calamares.grubOnBootDisk;
+  components = path: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" path);
+  # Use the mount point in fstab, which can differ from the attribute name.
+  mounts = builtins.attrValues config.fileSystems;
+  root = lib.findFirst (fs: components fs.mountPoint == [ ]) { } mounts;
+  uuidPrefix = "/dev/disk/by-uuid/";
+  mirror = builtins.head grub.mirroredBoots;
+  path = components mirror.path;
+  containsBoot =
+    fs:
+    let
+      parts = components fs.mountPoint;
+    in
+    parts != [ ] && lib.take (builtins.length parts) path == parts;
+  supported =
+    grub.enable
+    && !grub.efiSupport
+    && !grub.enableCryptodisk
+    && (root.fsType or null) == "xfs"
+    && builtins.isString (root.device or null)
+    && lib.hasPrefix uuidPrefix root.device
+    && builtins.length grub.mirroredBoots == 1
+    && !(builtins.any containsBoot mounts);
+  # Preserve the literal device list. Rust checks all constraints, including
+  # aliases. Several devices on one boot path require explicit native intent
+  # if they really are distinct disks.
+  managed =
+    supported
+    && (
+      intent == true
+      || (
+        intent == null
+        && (options.calamares.installUser.isDefined or false)
+        && builtins.any (dev: dev != "nodev") mirror.devices
+      )
+    );
+  package = config.system.build.grub;
+  program = lib.getExe (import ../nix/sekka-grub.nix { inherit pkgs; });
+in
+{
+  disabledModules = [ "system/boot/loader/grub/grub.nix" ];
+  imports = [ (import ./grub-renderer.nix managed) ];
+
+  options.calamares.grubOnBootDisk = lib.mkOption {
+    type = lib.types.nullOr lib.types.bool;
+    default = null;
+    description = ''
+      Install BIOS GRUB on the disk containing Genkan's UUID-pinned XFS
+      root. Leave unset to verify existing Genkan device settings, or set
+      false to delegate a custom layout to the native NixOS installer.
+    '';
+  };
+
+  options.system.build.installBootLoader = lib.mkOption {
+    apply =
+      original:
+      if !managed then
+        original
+      else
+        assert lib.hasInfix "-render-grub.pl " original.text;
+        pkgs.runCommandLocal "install-sekka-grub" { passthru.renderer = original; } ''
+          ln -s ${program} "$out"
+        '';
+  };
+
+  config = {
+    # Delay the condition until grub2 is used to avoid a package-set cycle.
+    nixpkgs.overlays = [
+      (final: prev: {
+        grub2 = if managed then (import ../nix/overlays/grub.nix final prev).grub2 else prev.grub2;
+      })
+    ];
+    # A top-level devices = [ "nodev" ] would null out system.build.grub.
+    boot.loader.grub.mirroredBoots = lib.mkIf (intent == true) [
+      {
+        path = "/boot";
+        devices = [ "nodev" ];
+      }
+    ];
+    assertions = [
+      {
+        assertion =
+          intent != true
+          || (supported && grub.devices == [ ] && mirror.devices == [ "nodev" ] && mirror.path == "/boot");
+        message = "calamares.grubOnBootDisk requires BIOS GRUB on the XFS root. Remove conflicting device or mirror settings.";
+      }
+      {
+        assertion =
+          !managed || (grub.extraInstallCommands == "" && grub.extraPrepareConfig == "" && !grub.forcei686);
+        message = "Managed GRUB cannot use custom install hooks or forcei686. Review the layout before opting into native GRUB.";
+      }
+      {
+        assertion =
+          !managed
+          || (
+            toString grub.default == "0"
+            && !grub.extraEntriesBeforeNixOS
+            && !config.virtualisation.xen.enable
+            && grub.configurationLimit > 0
+            && grub.fsIdentifier != "label"
+            && grub.storePath == "/nix/store"
+          );
+        message = "Managed GRUB requires the default NixOS Linux entry first, UUID-based store access and room for recovery entries.";
+      }
+      {
+        assertion =
+          !managed || builtins.elem ../nix/patches/grub-xfs-btree-bounds.patch (package.patches or [ ]);
+        message = "The managed BIOS loader requires the XFS reader fix.";
+      }
+    ];
+    boot.bootspec.extensions."computer.sekka.boot.v1" =
+      if !managed then
+        { mode = "native"; }
+      else
+        {
+          mode = if intent == true then "managed" else "legacy";
+          rootUuid = lib.removePrefix uuidPrefix root.device;
+          bootPath = mirror.path;
+          inherit (mirror) devices;
+          inherit program;
+          grub = toString package;
+          grubName = lib.getName package;
+          grubVersion = lib.getVersion package;
+          target = package.grubTarget;
+          args = grub.extraGrubInstallArgs;
+          inherit (grub) forceInstall configurationLimit;
+          efiMountPoint = if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint;
+          renderer = toString config.system.build.installBootLoader.renderer;
+          utilLinux = "${lib.getBin pkgs.util-linux}/bin";
+        };
+  };
+}

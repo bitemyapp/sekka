@@ -78,6 +78,7 @@
       cargoGeigerOverlay = import ./nix/overlays/cargo-geiger.nix;
       cargoGeigerPkgs = pkgs.extend cargoGeigerOverlay;
       discordOverlay = import ./nix/overlays/discord.nix;
+      biosGrub = (pkgs.extend (import ./nix/overlays/grub.nix)).grub2;
       tools = import ./nix/tools.nix { inherit pkgs; };
       pushCache = import ./nix/push-cache.nix { inherit pkgs; };
       publishNightly = import ./nix/publish-nightly.nix { inherit pkgs; };
@@ -261,6 +262,7 @@
         inherit (hyprlandPkgs) aquamarine hyprland;
         inherit (cargoGeigerPkgs) cargo-geiger;
         genkan = calamares;
+        sekka-grub = import ./nix/sekka-grub.nix { inherit pkgs; };
         vm-fixture = fixture;
         # The catalog installs these same packages (nix/components.nix).
         inherit (inputs.catalog.packages.${system}) kakehashi uta;
@@ -357,6 +359,16 @@
                 name = "applications";
                 path = applications.systems.plasma.config.system.build.toplevel;
               }
+              # The reference systems use systemd-boot. Include the BIOS
+              # loader in the same cache publication and coverage check.
+              {
+                name = "grub2";
+                path = biosGrub;
+              }
+              {
+                name = "sekka-grub";
+                path = self.packages.${system}.sekka-grub;
+              }
             ]
             ++
               map
@@ -389,6 +401,17 @@
       };
       checks.${system} = {
         cargo-geiger = self.packages.${system}.cargo-geiger;
+        grub-xfs-btree = import ./nix/grub-xfs-btree-test.nix {
+          inherit pkgs;
+          grub = biosGrub;
+          installed = installedDefault;
+          inherit installer;
+        };
+        grub-xfs-btree-vm = import ./nix/grub-xfs-btree-vm-test.nix {
+          inherit pkgs;
+          patchedGrub = biosGrub;
+          yukimiHelper = self.packages.${system}.yukimi.helper;
+        };
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;
         };
@@ -993,10 +1016,12 @@
                 pkgs.bash
                 pkgs.git
               ];
+              YUKIMI_TEST_LEGACY_FLAKE = ./apps/yukimi/crates/yukimi-config/tests/legacy-flake.nix;
               YUKIMI_TEST_RUNTIME = "${
                 pkgs.closureInfo {
                   rootPaths = [
                     self.packages.${system}.yukimi.helper
+                    pkgs.python3
                     pkgs.nix
                     pkgs.bash
                     pkgs.git
@@ -1005,6 +1030,7 @@
               }/store-paths";
             }
             ''
+              python3 ${./tests/test_sekka_update.py} ${self.packages.${system}.yukimi.helper}/bin -v
               python3 ${./tests/test_yukimi_preflight.py} ${self.packages.${system}.yukimi.helper}/bin -v
               touch $out
             '';

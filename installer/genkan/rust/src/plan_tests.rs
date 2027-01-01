@@ -415,6 +415,12 @@ fn configuration_requires_identities_for_the_reviewed_firmware_and_swap() {
                 let plan = raw.parse(&settings).unwrap();
                 let good = ids(&plan);
                 let text = config::configuration(&plan, &good).unwrap();
+                let managed = firmware == Firmware::Bios && filesystem == Filesystem::Xfs;
+                assert_eq!(text.contains("calamares.grubOnBootDisk = true;"), managed);
+                assert_eq!(
+                    text.contains("boot.loader.grub.device"),
+                    firmware == Firmware::Bios && !managed
+                );
                 assert!(text.contains(&format!(
                     "device = lib.mkForce \"/dev/disk/by-uuid/{ROOT}\""
                 )));
@@ -593,6 +599,7 @@ fn encryption_is_opt_in_and_secrets_survive_only_the_private_request() {
                 let plan = raw.parse(&settings).unwrap();
                 let identities = Identities::generate_for(firmware, swap, true).unwrap();
                 let config = config::configuration(&plan, &identities).unwrap();
+                assert!(!config.contains("calamares.grubOnBootDisk"));
                 assert!(config.contains("boot.initrd.luks.devices.cryptroot"));
                 assert_eq!(config.contains("boot.initrd.luks.devices.cryptswap"), swap);
                 assert_eq!(
