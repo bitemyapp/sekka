@@ -198,10 +198,38 @@ impl State {
         if pointer.current_focus().is_some() || pointer.is_grabbed() {
             return;
         }
-        let pos = self.az.pointer_pos;
-        if crate::fallback::surface_at(self, pos).is_none() {
+        if crate::fallback::surface_at(self, self.az.pointer_pos).is_none() {
             return;
         }
+        self.refresh_pointer_focus();
+    }
+
+    /// The browser or its menu can close under a stationary pointer.
+    /// The exposed client needs a fresh enter to set or hide its cursor.
+    /// Leave other targets alone: a motion on the same surface would
+    /// bring a hidden cursor back.
+    fn point_after_unmap(&mut self, surface: &WlSurface) {
+        let Some(pointer) = self.az.seat.get_pointer() else { return };
+        if pointer.is_grabbed() {
+            return;
+        }
+        let Some(Focus(mut root)) = pointer.current_focus() else { return };
+        // On disconnect even the link from a subsurface to its parent
+        // can already be gone. A dead target always needs replacing.
+        if root.is_alive() {
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            if &root != surface {
+                return;
+            }
+        }
+        self.refresh_pointer_focus();
+    }
+
+    /// Hit-test without counting a change of surface as user activity.
+    fn refresh_pointer_focus(&mut self) {
+        let pos = self.az.pointer_pos;
         let time = self.az.start.elapsed().as_millis() as u32;
         if self.lg.healthy() {
             self.lg_call((), |vt, st| (vt.pointer_motion)(st, pos, time));
@@ -319,6 +347,7 @@ impl State {
         } else {
             crate::fallback::window_unmapped(self, id);
         }
+        self.point_after_unmap(m.surface());
         self.az.window_outputs_dirty = true;
     }
 
@@ -857,6 +886,7 @@ impl WlrLayerShellHandler for State {
                 }
             }
             self.update_keyboard_focus();
+            self.point_after_unmap(surface.wl_surface());
             self.az.queue_redraw(&output);
         }
     }
