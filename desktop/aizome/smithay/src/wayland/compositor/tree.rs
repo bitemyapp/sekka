@@ -157,9 +157,9 @@ impl PrivateSurfaceData {
         // No wl_surface.commit, no wl_buffer.release.
         guard.pending().buffer = None;
 
-        let hooks = my_data.destruction_hooks.clone();
-        // don't hold the mutex while the hooks are invoked
+        // Don't hold the mutex while the hooks are invoked.
         drop(guard);
+        let hooks = std::mem::take(&mut my_data.destruction_hooks);
         drop(my_data);
         for hook in hooks {
             (hook.cb)(state, surface)

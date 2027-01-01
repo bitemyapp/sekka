@@ -108,6 +108,7 @@ impl CompositorHandler for State {
     fn destroyed(&mut self, surface: &WlSurface) {
         // Also when its client goes: an idle inhibitor on it stops counting.
         self.drop_idle_inhibitor(surface);
+        self.az.pacing.forget_timer(surface);
         self.az.popup_surfaces.remove(&surface.id());
     }
 

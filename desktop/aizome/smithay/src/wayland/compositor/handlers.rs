@@ -339,7 +339,27 @@ where
                 });
             }
             wl_surface::Request::Destroy => {
-                // All is already handled by our destructor
+                // Once the destructor has detached this surface, other
+                // members of a delayed transaction can proceed without
+                // waiting for its blockers. Capture the client here while
+                // the object id still resolves.
+                let queued = state
+                    .client_compositor_state(client)
+                    .queue
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|q| !q.is_empty());
+                if queued {
+                    let client = client.clone();
+                    super::add_destruction_hook::<D, _>(surface, move |state, surface| {
+                        if let Some(handle) = surface.handle().upgrade() {
+                            state
+                                .client_compositor_state(&client)
+                                .blocker_cleared(state, &handle.into());
+                        }
+                    });
+                }
             }
             _ => unreachable!(),
         }

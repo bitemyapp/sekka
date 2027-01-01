@@ -11,7 +11,7 @@ use std::{
 use indexmap::IndexMap;
 use wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource, Weak};
 
-use crate::utils::Serial;
+use crate::utils::{IsAlive, Serial};
 
 use super::{tree::PrivateSurfaceData, CompositorHandler};
 
@@ -96,6 +96,12 @@ impl fmt::Debug for Box<dyn Blocker + Send> {
     }
 }
 
+// The Rust Wayland backend still resolves the object id during its
+// destruction callbacks. Smithay has already marked that surface dead.
+fn live(surface: &Weak<WlSurface>) -> Option<WlSurface> {
+    surface.upgrade().ok().filter(IsAlive::alive)
+}
+
 impl Transaction {
     fn ready(root: (Weak<WlSurface>, Serial), children: &mut Vec<(Weak<WlSurface>, Update)>) -> Self {
         // Applying the newest selected snapshot merges its predecessors
@@ -115,7 +121,7 @@ impl Transaction {
         // cannot change which commit makes the whole tree visible.
         let mut detached = Vec::new();
         for (surface, id) in &self.descendants {
-            let Ok(child) = surface.upgrade() else { continue };
+            let Some(child) = live(surface) else { continue };
             // A delayed commit can outlive the child's role or parent.
             // Only defer rendering if the submitted tree still covers it.
             let covered = PrivateSurfaceData::apply_state(&child, *id, dh, |parent| {
@@ -132,7 +138,7 @@ impl Transaction {
             state.commit(&child);
         }
         let (surface, id) = self.root;
-        if let Ok(root) = surface.upgrade() {
+        if let Some(root) = live(&surface) {
             PrivateSurfaceData::with_states(&root, |states| states.cached_state.apply_state(id, dh));
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &root);
             state.commit(&root);
@@ -158,6 +164,10 @@ pub(crate) struct TransactionQueue {
 }
 
 impl TransactionQueue {
+    pub(super) fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
     pub(super) fn submit(&mut self, surface: &WlSurface, updates: impl IntoIterator<Item = Update>) {
         self.roots
             .extend(updates.into_iter().map(|u| (surface.downgrade(), u)));
@@ -168,7 +178,7 @@ impl TransactionQueue {
     // is held while following an edge to another surface.
     fn collect(&mut self, child: &Weak<WlSurface>, through: Serial) {
         let start = self.children.len();
-        if let Ok(surface) = child.upgrade() {
+        if let Some(surface) = live(child) {
             PrivateSurfaceData::take_synchronized(&surface, through, |update| {
                 self.children.push((child.clone(), update));
             });
@@ -220,6 +230,11 @@ impl TransactionQueue {
             if self.blocked_by_root(s, update.id) {
                 state = Pending;
             }
+            // Timers and fences on a destroyed surface may never fire.
+            // Its surviving dependencies still have their own constraints.
+            if !update.blockers.is_empty() && live(s).is_none() {
+                continue;
+            }
             for blocker in &update.blockers {
                 match blocker.state() {
                     Cancelled => return Cancelled,
@@ -238,13 +253,15 @@ impl TransactionQueue {
             let before = self.roots.len();
             for _ in 0..before {
                 let (surface, root) = self.roots.pop_front().unwrap();
-                self.collect_children(&root);
-                // A root cannot consume a previously submitted synchronized
-                // update on its own surface. Its candidate must go first.
+                // Check before collecting. Reversing parent and child
+                // roles can make the root's own previous synchronized
+                // update reachable through one of its current children.
+                // Only an earlier candidate can apply that predecessor.
                 let predecessor = !self.synchronized.is_empty()
                     && self
                         .synchronized
                         .contains_key(&(surface.clone(), root.id.0.wrapping_sub(1)));
+                self.collect_children(&root);
                 let state = self.state(&surface, &root);
                 if state == BlockerState::Pending || (predecessor && state == BlockerState::Released) {
                     waiting_on_child |= predecessor;

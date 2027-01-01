@@ -16,6 +16,7 @@
 //!   drawn), and a timer wakes for the vblank before that time. A surface
 //!   no output shows gets its commit at the time itself.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use smithay::desktop::layer_map_for_output;
@@ -49,8 +50,20 @@ pub struct Pacing {
     fifo_waiters: Vec<(Weak<WlSurface>, Barrier)>,
     /// Wakes for the earliest timestamped commit, and when (monotonic).
     timed: Option<(RegistrationToken, Duration)>,
+    /// A timed surface can leave its parent's tree before the deadline.
+    /// It can still hold back another surface's commit.
+    timed_waiters: HashSet<Weak<WlSurface>>,
     /// Clients with barriers the last frame cleared.
     released: Vec<Client>,
+}
+
+impl Pacing {
+    pub(crate) fn forget_timer(&mut self, surface: &WlSurface) {
+        // The next wake may be arbitrarily far in the future.
+        if !self.timed_waiters.is_empty() {
+            self.timed_waiters.remove(&surface.downgrade());
+        }
+    }
 }
 
 /// Whose frames a surface goes with.
@@ -105,6 +118,7 @@ pub fn commit_requested(state: &mut State, surface: &WlSurface) {
         arm_backstop(state);
     }
     if let Some(at) = at {
+        state.az.pacing.timed_waiters.insert(surface.downgrade());
         let at = monotonic(at);
         let wake = match &output {
             Some(o) => release_time(&state.az, o, at),
@@ -181,43 +195,39 @@ impl State {
         }
     }
 
-    /// The timestamped commits' timer: a surface an output is drawing gets
-    /// a frame, which lets its due commits through; another gets them now.
+    /// Wake the output for the preceding vblank. At the deadline
+    /// itself, unblock even a surface that no longer belongs to any
+    /// visible tree. Only a new timestamp adds a surface to this set.
     fn timed_due(&mut self) {
         let now = self.az.now();
         let mut clients = Vec::new();
         let mut frames: Vec<Output> = Vec::new();
         let mut wake: Option<Duration> = None;
-        let mut wake_at = |t: Duration| wake = Some(wake.map_or(t, |w| w.min(t)));
-        let az = &self.az;
-        each_surface(az, &mut |surface, states, shown| {
-            let Some(timers) = states.data_map.get::<CommitTimerBarrierStateUserData>() else { return };
-            let mut timers = timers.lock().unwrap();
-            match drawn_by(az, &shown) {
-                Some(o) => {
-                    let Some(at) = timers.next_deadline() else { return };
-                    let release = release_time(az, &o, monotonic(at));
-                    if release <= now {
-                        if !frames.contains(&o) {
-                            frames.push(o);
-                        }
-                        // In case that frame doesn't come (the display
-                        // went off): by then the output isn't drawing.
-                        wake_at(now + BACKSTOP);
-                    } else {
-                        wake_at(release);
+        let mut waiting = std::mem::take(&mut self.az.pacing.timed_waiters);
+        waiting.retain(|weak| {
+            let Ok(surface) = weak.upgrade() else { return false };
+            with_states(&surface, |states| {
+                let Some(timers) = states.data_map.get::<CommitTimerBarrierStateUserData>() else { return false };
+                let mut timers = timers.lock().unwrap();
+                if timers.signal_until(Time::<Monotonic>::from(now)) {
+                    add(&mut clients, &surface);
+                }
+                let Some(deadline) = timers.next_deadline() else { return false };
+                let at = monotonic(deadline);
+                let mut next = at;
+                if let Some(o) = surface_primary_scanout_output(&surface, states).filter(|o| drawing(&self.az, o)) {
+                    let release = release_time(&self.az, &o, at);
+                    if release > now {
+                        next = release;
+                    } else if !frames.contains(&o) {
+                        frames.push(o);
                     }
                 }
-                None => {
-                    if timers.signal_until(Time::<Monotonic>::from(now)) {
-                        add(&mut clients, surface);
-                    }
-                    if let Some(at) = timers.next_deadline() {
-                        wake_at(monotonic(at));
-                    }
-                }
-            }
+                wake = Some(wake.map_or(next, |earlier| earlier.min(next)));
+                true
+            })
         });
+        self.az.pacing.timed_waiters = waiting;
         for o in &frames {
             self.az.queue_redraw(o);
         }
