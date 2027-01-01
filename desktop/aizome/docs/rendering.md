@@ -30,12 +30,13 @@ To force one:
 
 ## What each mode does
 
-Under GLES, client buffers are uploaded to textures when they are committed
-and released straight away (so Sidestep draws the next frame into the same
-buffer), damage tracking repaints only what changed, and window moves are
-pure composition. Under pixman, the compositor composites client memory
-directly, damage-tracked the same way; a buffer is released when the next one
-replaces it.
+On a single GPU, GLES uploads shared-memory pixels during commit. As
+soon as every reader has finished, the client can draw the next frame
+into that buffer. Sidestep can animate with one buffer this way. Pixman
+reads the client's memory directly and usually needs it until the next
+buffer replaces it. Both renderers track damage. Moving a window needs
+only composition. See [buffer lifetime](compositor.md#shared-memory-buffer-lifetime)
+for shared buffers and deferred uploads.
 
 Both scan out through KMS on real displays (udev backend, with libseat), and
 both render offscreen for the headless backend that tests and screenshots

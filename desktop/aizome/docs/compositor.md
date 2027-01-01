@@ -190,18 +190,8 @@ Notes for client authors:
   surfaces and lock surfaces). `tests/scales.rs` checks an open window
   follows its output from 1× to 2×, 1.5× and back.
 - wl_shm takes every format the renderer reads (ABGR8888 and XBGR8888
-  besides ARGB and XRGB). Under GLES a shm buffer is released as soon as
-  its commit has been uploaded into a texture, not at the next commit, so
-  a client can draw into one buffer again at once (smithay adds a second
-  release when the next commit replaces it); under pixman, which draws
-  from the client's memory, it is kept until then. A sync subsurface's
-  buffer goes back once, with the parent commit that applies it: GTK
-  takes a release as the buffer to draw into next and frees it on another,
-  so a second release there crashed GTK apps (Firefox's panels and
-  tooltips are such subsurfaces). A buffer its commit didn't copy (with
-  several GPUs, or a subsurface's under a toplevel that has no buffer
-  yet) is kept as under pixman: a client may draw into a released buffer
-  at once, so on every backend the copy comes first.
+  besides ARGB and XRGB). Clients can reuse a buffer as soon as its last
+  reader finishes. See [shared-memory buffer lifetime](#shared-memory-buffer-lifetime).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
@@ -375,6 +365,30 @@ Notes for client authors:
   drop-in for its user service starts it with
   `/etc/xdg/aizome/xdg-desktop-portal-wlr/config` in Aizome sessions,
   unless the person has a config of their own.
+
+### Shared-memory buffer lifetime
+
+Smithay counts reads on the `wl_buffer` itself. An attach alone creates
+no read. A surface commit creates one even when a synchronized child or a
+timestamp delays application. Replacing a cached attachment or destroying
+the surface drops that read. A parent commit applies the child's committed
+state and leaves its next pending attachment alone.
+
+When GLES copies a mapped surface into the context used for drawing and
+capture, the surface keeps its texture and geometry. It gives up all
+access to the client's pixels, including for scanout or a later import.
+The client can overwrite the buffer immediately. If the drawing context
+is lost, a new context needs fresh client content. Pixman textures alias
+the client's pixels and keep a read until their last clone goes away.
+With multiple GPUs Aizome declines the early copy. A skipped or failed
+upload retains its read and can retry on a later commit.
+
+The last reader of a live buffer sends one `wl_buffer.release`. A later
+commit of the same buffer starts a new interval. For overlapping uses
+across surfaces, Wayland leaves legacy release delivery unspecified. We
+wait for all readers, since even one release permits overwriting the
+storage. This also avoids a second release at replacement, which could
+free GTK's next drawing buffer (#355 and #599).
 
 ## Displays
 
@@ -636,9 +650,10 @@ nix develop .#aizome --command cargo test -p aizome-comp
 - `tests/input_method.rs`: an input method counting its serial as IBus
   does types into a text input that checks serials as foot does, across a
   display turned off and on.
-- `tests/protocols.rs`: wl_shm formats, shm buffers released once after
-  upload (GLES) or kept (pixman), a sync subsurface's too, one nothing
-  has read yet kept, drag and drop with an icon and actions.
+- `tests/protocols.rs` covers formats, drag and drop, and the SHM
+  [regressions](../crates/aizome-comp/tests/protocols/shm.rs) on GLES
+  and Pixman. These count releases through reuse and teardown, check
+  post-release pixels, and check that SHM pool mappings and FDs go away.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron
   open theirs (an xdg-toplevel-icon set and destroyed before its buffer,
   either decoration mode, activation with their own token), and the icon

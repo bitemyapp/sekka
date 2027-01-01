@@ -1,12 +1,10 @@
 # Smithay
 
-Aizome's compositor (`desktop/aizome/crates/aizome-comp-core`) is built on
-Smithay 0.7.0 from crates.io (`desktop/aizome/Cargo.toml`). Sekka carries no
-patched copy of Smithay: there's no `[patch]`, vendored source or Nix patch for
-it. Where Smithay has a bug, Aizome works around it in its own code. This page
-lists those bugs, where each stands upstream, and what Aizome can drop once
-Smithay has the fix in a release that Aizome uses. Smithay hasn't released
-since 0.7.0, so "fixed upstream" here means fixed on `master` only.
+Aizome builds the [in-tree Smithay fork](../../../desktop/aizome/smithay/SEKKA.md)
+based on the 0.7.0 crate. It owns [SHM buffer release](../../../desktop/aizome/docs/compositor.md#shared-memory-buffer-lifetime).
+The table below records the upstream status of other issues at the time
+of the survey. A fix on upstream `master` only retires a workaround once
+it is also present in the fork.
 
 Checked on 2026-11-10 against Smithay's `master` at d09642cc (committed
 2026-11-09), 515 commits after 0.7.0. The patches here were made on 65aa86fa

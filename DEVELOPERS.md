@@ -2354,6 +2354,21 @@ status-item watcher names only when free or from the shell they replace.
 Service readiness remains independent: headless `Type=notify` services can
 report ready, and `--no-session` suppresses readiness on every backend.
 
+Aizome's [Smithay fork](desktop/aizome/smithay/SEKKA.md) and
+`aizome-typestate` build from the tree under Aizome's lockfile. Changes to
+either affect the core and logic ABI. Keep the workspace stubs and the
+package's source filter in sync with their build inputs. The SHM
+[protocol tests](desktop/aizome/crates/aizome-comp/tests/protocols/shm.rs)
+need a working render node for the GLES cases. They check the selected
+renderer and also run against Pixman. Run both with
+
+```sh
+nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp --test protocols
+```
+
+See [SHM measurements](docs/performance/shm.md) for the optimized
+comparison against main and #600.
+
 The package check phase runs `aizome-comp-process-tests`'s
 `session_environment` against the headless compositor the package installs,
 as built, using pixman, private directories, disconnected buses and recording
