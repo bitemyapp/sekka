@@ -576,7 +576,7 @@ where
         subsurface: &WlSubsurface,
         request: wl_subsurface::Request,
         data: &SubsurfaceUserData,
-        _dh: &DisplayHandle,
+        dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
         match request {
@@ -617,14 +617,19 @@ where
                     .sync
                     .store(true, Ordering::Release);
             }),
-            wl_subsurface::Request::SetDesync => PrivateSurfaceData::with_states(&data.surface, |state| {
-                state
-                    .data_map
-                    .get::<SubsurfaceState>()
-                    .unwrap()
-                    .sync
-                    .store(false, Ordering::Release);
-            }),
+            wl_subsurface::Request::SetDesync => {
+                let was_sync = PrivateSurfaceData::with_states(&data.surface, |state| {
+                    state
+                        .data_map
+                        .get::<SubsurfaceState>()
+                        .unwrap()
+                        .sync
+                        .swap(false, Ordering::AcqRel)
+                });
+                if was_sync && !is_effectively_sync(&data.surface) {
+                    PrivateSurfaceData::desynchronize(&data.surface, dh, state);
+                }
+            }
             wl_subsurface::Request::Destroy => {
                 // Our destructor already handles it
             }

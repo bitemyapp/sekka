@@ -60,7 +60,12 @@ unsafe impl Sync for RendererSurfaceState {}
 enum SurfaceBuffer {
     #[default]
     Unmapped,
-    Retained(Buffer),
+    Retained {
+        buffer: Buffer,
+        // After a transient upload failure, only this exact copying
+        // context may finish the transfer during a later draw.
+        retry: Option<ErasedContextId>,
+    },
     // The renderer owns all pixels. Never offer the old wl_buffer for
     // reimport, direct scanout, or a software cursor-plane copy.
     CopiedShm,
@@ -180,6 +185,7 @@ impl<R: sealed::CopiesShm + crate::backend::renderer::ImportMemWl> CopyShm for R
 #[derive(Debug)]
 pub struct ShmUpload<'a> {
     buffer: &'a WlBuffer,
+    retry: &'a mut Option<ErasedContextId>,
     states: &'a SurfaceData,
     damage: &'a DamageBag<i32, BufferCoord>,
     renderer_seen: &'a mut HashMap<ErasedContextId, CommitCounter>,
@@ -198,8 +204,17 @@ impl ShmUpload<'_> {
             .damage
             .damage_since(self.renderer_seen.get(&context).copied());
         // Empty damage requests a full upload from the GLES SHM importer.
-        let texture =
-            renderer.import_shm_buffer(self.buffer, Some(self.states), damage.as_deref().unwrap_or(&[]))?;
+        let texture = match renderer.import_shm_buffer(
+            self.buffer,
+            Some(self.states),
+            damage.as_deref().unwrap_or(&[]),
+        ) {
+            Ok(texture) => texture,
+            Err(error) => {
+                *self.retry = Some(context);
+                return Err(error);
+            }
+        };
         self.textures.insert(context.clone(), Box::new(texture));
         self.renderer_seen.insert(context, self.damage.current_commit());
         Ok(())
@@ -221,7 +236,16 @@ impl RendererSurfaceState {
         let new_buffer = matches!(attrs.buffer, Some(BufferAssignment::NewBuffer(_)));
         match attrs.buffer.take() {
             Some(BufferAssignment::NewBuffer(buffer)) => {
-                self.buffer_dimensions = buffer_dimensions(&buffer);
+                let dimensions = buffer_dimensions(&buffer);
+                // A size change invalidates the coordinate space of old
+                // damage. A non-SHM import can advance renderer_seen without
+                // updating the context's cached SHM texture.
+                if self.is_mapped()
+                    && (self.buffer_dimensions != dimensions || self.is_shm() != buffer.is_shm())
+                {
+                    self.damage.reset();
+                }
+                self.buffer_dimensions = dimensions;
                 if self.buffer_dimensions.is_none() {
                     // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
                     // but it is better than crashing the compositor for a bad buffer
@@ -235,15 +259,18 @@ impl RendererSurfaceState {
                 if buffer.is_shm() {
                     new_shm = Some(buffer);
                 } else if !self.buffer().is_some_and(|b| b == *buffer) {
-                    self.buffer = SurfaceBuffer::Retained(Buffer {
-                        inner: Arc::new(InnerBuffer {
-                            buffer,
-                            #[cfg(feature = "backend_drm")]
-                            acquire_point: syncobj_state.acquire_point.take(),
-                            #[cfg(feature = "backend_drm")]
-                            release_point: syncobj_state.release_point.take(),
-                        }),
-                    });
+                    self.buffer = SurfaceBuffer::Retained {
+                        retry: None,
+                        buffer: Buffer {
+                            inner: Arc::new(InnerBuffer {
+                                buffer,
+                                #[cfg(feature = "backend_drm")]
+                                acquire_point: syncobj_state.acquire_point.take(),
+                                #[cfg(feature = "backend_drm")]
+                                release_point: syncobj_state.release_point.take(),
+                            }),
+                        },
+                    };
                 }
 
                 self.textures.clear();
@@ -335,13 +362,17 @@ impl RendererSurfaceState {
 
         // Try the new attachment on the stack before allocating a shared
         // renderer buffer. Also offer a previously hidden child on remap.
+        let mut retry = None;
         let candidate = new_shm.as_ref().or_else(|| match &self.buffer {
-            SurfaceBuffer::Retained(buffer) if buffer.inner.buffer.is_shm() => Some(&buffer.inner.buffer),
+            SurfaceBuffer::Retained { buffer, .. } if buffer.inner.buffer.is_shm() => {
+                Some(&buffer.inner.buffer)
+            }
             _ => None,
         });
         if let Some(buffer) = candidate.filter(|_| visible && self.textures.is_empty()) {
             upload(ShmUpload {
                 buffer,
+                retry: &mut retry,
                 states,
                 damage: &self.damage,
                 renderer_seen: &mut self.renderer_seen,
@@ -357,8 +388,15 @@ impl RendererSurfaceState {
             // Overlapping reads of the same client storage can share the
             // existing renderer handle. Dropping this read leaves it busy.
             if !self.buffer().is_some_and(|held| held == *buffer) {
-                self.buffer = SurfaceBuffer::Retained(Buffer::from_attachment(buffer));
+                self.buffer = SurfaceBuffer::Retained {
+                    buffer: Buffer::from_attachment(buffer),
+                    retry,
+                };
+                return;
             }
+        }
+        if let SurfaceBuffer::Retained { retry: previous, .. } = &mut self.buffer {
+            *previous = retry;
         }
     }
 
@@ -375,8 +413,16 @@ impl RendererSurfaceState {
     /// If either the commit is `None` or the commit is too old
     /// the whole buffer will be returned as damage.
     pub fn damage_since(&self, commit: Option<CommitCounter>) -> DamageSet<i32, BufferCoord> {
-        self.damage.damage_since(commit).unwrap_or_else(|| {
-            self.buffer_dimensions
+        Self::buffer_damage(&self.damage, self.buffer_dimensions, commit)
+    }
+
+    fn buffer_damage(
+        damage: &DamageBag<i32, BufferCoord>,
+        dimensions: Option<Size<i32, BufferCoord>>,
+        commit: Option<CommitCounter>,
+    ) -> DamageSet<i32, BufferCoord> {
+        damage.damage_since(commit).unwrap_or_else(|| {
+            dimensions
                 .as_ref()
                 .map(|size| DamageSet::from_slice(&[Rectangle::from_size(*size)]))
                 .unwrap_or_default()
@@ -423,7 +469,7 @@ impl RendererSurfaceState {
         match &self.buffer {
             SurfaceBuffer::Unmapped => false,
             SurfaceBuffer::CopiedShm => true,
-            SurfaceBuffer::Retained(buffer) => buffer.inner.buffer.is_shm(),
+            SurfaceBuffer::Retained { buffer, .. } => buffer.inner.buffer.is_shm(),
         }
     }
 
@@ -431,7 +477,7 @@ impl RendererSurfaceState {
     /// to check for surface content.
     pub fn buffer(&self) -> Option<&Buffer> {
         match &self.buffer {
-            SurfaceBuffer::Retained(buffer) => Some(buffer),
+            SurfaceBuffer::Retained { buffer, .. } => Some(buffer),
             _ => None,
         }
     }
@@ -491,8 +537,9 @@ pub fn on_commit_buffer_handler<D: 'static>(surface: &WlSurface) {
 
 /// Like [on_commit_buffer_handler], offering mapped SHM reads to a single
 /// drawing context. The callback runs under the surface lock and must not
-/// re-enter the surface tree. Descendants of unmapped surfaces keep their
-/// reads until a later commit maps the tree or replaces their content.
+/// re-enter the surface tree. Within this traversal, unmapped ancestors keep their
+/// descendants' reads until a later commit maps the tree or replaces their
+/// content. A desynchronized child's own commit starts a separate traversal.
 pub fn on_commit_buffer_handler_with_shm<D: 'static>(
     surface: &WlSurface,
     mut upload: impl FnMut(ShmUpload<'_>),
@@ -626,38 +673,45 @@ where
     R: Renderer + ImportAll,
     R::TextureId: 'static,
 {
-    if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
-        let context_id = renderer.context_id().erased();
-        let mut data_ref = data.lock().unwrap();
-        let data = &mut *data_ref;
+    let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() else {
+        return Ok(());
+    };
+    let mut guard = data.lock().unwrap();
+    let data = &mut *guard;
+    let SurfaceBuffer::Retained { buffer, retry } = &mut data.buffer else {
+        return Ok(());
+    };
+    let context = renderer.context_id().erased();
+    let Entry::Vacant(slot) = data.textures.entry(context.clone()) else {
+        return Ok(());
+    };
+    if matches!(
+        crate::backend::renderer::buffer_type(buffer),
+        Some(crate::backend::renderer::BufferType::SinglePixel)
+    ) {
+        return Ok(());
+    }
 
-        let last_commit = data.renderer_seen.get(&context_id);
-        let buffer_damage = data.damage_since(last_commit.copied());
-        if let Entry::Vacant(e) = data.textures.entry(context_id.clone()) {
-            if let SurfaceBuffer::Retained(buffer) = &data.buffer {
-                // There is no point in importing a single pixel buffer
-                if matches!(
-                    crate::backend::renderer::buffer_type(buffer),
-                    Some(crate::backend::renderer::BufferType::SinglePixel)
-                ) {
-                    return Ok(());
-                }
-
-                match renderer.import_buffer(buffer, Some(states), &buffer_damage) {
-                    Some(Ok(m)) => {
-                        e.insert(Box::new(m));
-                        data.renderer_seen.insert(context_id, data.current_commit());
-                    }
-                    Some(Err(err)) => {
-                        warn!("Error loading buffer: {}", err);
-                        return Err(err);
-                    }
-                    None => {
-                        error!("Unknown buffer format for: {:?}", buffer);
-                    }
-                }
+    let damage = RendererSurfaceState::buffer_damage(
+        &data.damage,
+        data.buffer_dimensions,
+        data.renderer_seen.get(&context).copied(),
+    );
+    match renderer.import_buffer(buffer, Some(states), &damage) {
+        Some(Ok(texture)) => {
+            slot.insert(Box::new(texture));
+            // ImportAll dispatches SHM to the same ImportMemWl implementation.
+            // A different context cancels the single-context permission.
+            if retry.take().as_ref() == Some(&context) {
+                data.buffer = SurfaceBuffer::CopiedShm;
             }
+            data.renderer_seen.insert(context, data.current_commit());
         }
+        Some(Err(err)) => {
+            warn!("Error loading buffer: {}", err);
+            return Err(err);
+        }
+        None => error!("Unknown buffer format for: {:?}", buffer),
     }
 
     Ok(())

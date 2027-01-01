@@ -24,6 +24,28 @@ fn destroy_released(c: &Compositor, a: &mut Client, buffer: wl_buffer::WlBuffer)
     assert_eq!(count(), before, "no spurious wire release when destroying wl_buffer {id}");
 }
 
+/// This valid one-row buffer exceeds the render node's maximum texture
+/// width. A failed GL call must leave the committed read in Smithay.
+#[test]
+fn failed_upload_keeps_the_buffer_until_replacement_gles() {
+    let (c, _) = start_with_renderer("gles");
+    let mut a = Client::new(&c, "org.example.probe");
+    let wide = a.buffer(1 << 20, 1, 0x22aa44);
+    a.surface.attach(Some(&wide), 0, 0);
+    a.surface.damage_buffer(0, 0, 1 << 20, 1);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&wide), 0, "failed upload still owns its read");
+
+    let replacement = a.buffer(300, 200, 0xcc6622);
+    a.surface.attach(Some(&replacement), 0, 0);
+    a.surface.damage_buffer(0, 0, 300, 200);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&wide), 1);
+    assert_eq!(releases(&replacement), 1, "a later upload still succeeds");
+}
+
 fn shm_formats_and_release(renderer_name: &str) {
     let (c, current) = start_with_renderer_env(renderer_name, &[("WAYLAND_DEBUG", "server")]);
     let mut a = Client::new(&c, "org.example.probe");
@@ -326,6 +348,53 @@ fn sync_subsurface_buffer_released_once_pixman() {
     sync_subsurface_release("pixman");
 }
 
+/// Becoming effectively desynchronized makes an already committed buffer
+/// current. A later pending attach still needs the child's own commit.
+fn desynchronize_cached_child(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let mid = a.compositor.create_surface(&a.qh, ());
+    let parent = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = sc.get_subsurface(&child, &mid, &a.qh, ());
+    let backing = a.buffer(100, 80, 0x333333);
+    mid.attach(Some(&backing), 0, 0);
+    mid.damage_buffer(0, 0, 100, 80);
+    mid.commit();
+    a.surface.commit();
+    let first = a.buffer(60, 40, 0x22aa44);
+    child.attach(Some(&first), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    let pending = a.buffer(60, 40, 0xaa2244);
+    child.attach(Some(&pending), 0, 0);
+    sub.set_desync();
+    a.roundtrip();
+    assert_eq!(releases(&first), 0, "the ancestor still synchronizes this child");
+    parent.set_desync();
+    a.roundtrip();
+    c.settle();
+    assert_eq!(releases(&first), current);
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "desync applies the cached child");
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&pending), 0);
+}
+
+#[test]
+fn desynchronize_cached_child_gles() {
+    desynchronize_cached_child("gles");
+}
+
+#[test]
+fn desynchronize_cached_child_pixman() {
+    desynchronize_cached_child("pixman");
+}
+
 /// The child has never had a renderer buffer. Its only committed use is
 /// still waiting for the parent when the client destroys the child.
 fn cached_first_use_on_destroy(renderer: &str) {
@@ -551,12 +620,14 @@ fn reused_subsurface_buffer_copied_again(renderer_name: &str, between: bool) {
     let child = a.compositor.create_surface(&a.qh, ());
     let _child_sub = subcompositor.get_subsurface(&child, &mid, &a.qh, ());
     let b = a.buffer(60, 40, 0x22aa44);
-    let other = a.buffer(60, 40, 0xaa2244);
+    // Include a different size to exercise stale damage from a hidden
+    // commit when the original texture size comes back.
+    let other = a.buffer(80, 50, 0xaa2244);
     // Commits `buffer` on `child`, copied or skipped by `mid`'s buffer,
     // and returns `b`'s releases so far.
     let mut step = |buffer: &wl_buffer::WlBuffer, copied: bool| {
         child.attach(Some(buffer), 0, 0);
-        child.damage_buffer(0, 0, 60, 40);
+        child.damage_buffer(0, 0, 80, 50);
         child.commit();
         if copied {
             let backing = a.buffer(100, 80, 0x333333);
@@ -576,7 +647,7 @@ fn reused_subsurface_buffer_copied_again(renderer_name: &str, between: bool) {
     let mut before = step(&b, true);
     assert_eq!(before, current, "the first use's release after upload");
     if between {
-        before = step(&other, true);
+        before = step(&other, false);
         assert_eq!(before, 1, "one release for the first use after another buffer replaces it");
     }
     assert_eq!(step(&b, false), before, "the skipped reuse stays in use");

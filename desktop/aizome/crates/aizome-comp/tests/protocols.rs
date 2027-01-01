@@ -940,10 +940,11 @@ fn frames_keep_their_colours(renderer_name: &str) {
     let (x0, y0) = (w.geometry.x, w.geometry.y);
     // (format, colour, patch: x, y, width, height)
     type Patch = Option<(i32, i32, i32, i32)>;
-    let steps: [(wl_shm::Format, u32, Patch); 6] = [
+    let steps: [(wl_shm::Format, u32, Patch); 7] = [
         (Xbgr8888, 0xd02010, None),
         (Xbgr8888, 0x1040e0, Some((20, 20, 60, 40))),
         (Abgr8888, 0x20b040, Some((100, 20, 60, 40))),
+        (Xbgr8888, 0xe090a0, Some((180, 100, 60, 40))),
         (Argb8888, 0xe0a020, Some((180, 20, 60, 40))),
         (Abgr8888, 0x9030c0, Some((20, 100, 60, 40))),
         (Xrgb8888, 0x30c0c0, Some((100, 100, 60, 40))),
@@ -968,7 +969,11 @@ fn frames_keep_their_colours(renderer_name: &str) {
                     }
                     let (r, g, b) = ((c >> 16) as u8, (c >> 8) as u8, c as u8);
                     data.extend_from_slice(&match format {
-                        Abgr8888 | Xbgr8888 => [r, g, b, 0xff],
+                        // An X channel must stay opaque even if the last
+                        // texture of this size used that byte for alpha.
+                        Xbgr8888 => [r, g, b, 0],
+                        Xrgb8888 => [b, g, r, 0],
+                        Abgr8888 => [r, g, b, 0xff],
                         _ => [b, g, r, 0xff],
                     });
                 }

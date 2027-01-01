@@ -157,6 +157,10 @@ impl PendingTransaction {
         }
     }
 
+    pub(crate) fn has_commits(&self) -> bool {
+        self.with_inner_state(|state| !state.surfaces.is_empty())
+    }
+
     pub(crate) fn insert_state(&self, surface: WlSurface, id: Serial) {
         self.with_inner_state(|state| state.insert(surface, id))
     }

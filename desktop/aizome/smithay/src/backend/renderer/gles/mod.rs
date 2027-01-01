@@ -820,6 +820,13 @@ impl ImportMemWl for GlesRenderer {
 
             unsafe {
                 self.egl.make_current()?;
+                // There can be multiple prior GL errors. Bound the drain
+                // so a lost context cannot stall the dispatch thread.
+                for _ in 0..8 {
+                    if self.gl.GetError() == ffi::NO_ERROR {
+                        break;
+                    }
+                }
             }
 
             let id = self.context_id();
@@ -912,6 +919,17 @@ impl ImportMemWl for GlesRenderer {
                 }
             }
             std::mem::drop(sync_lock);
+
+            // TexImage2D and TexSubImage2D have no return value. A rejected
+            // write (e.g. a row wider than GL_MAX_TEXTURE_SIZE) cannot
+            // authorize release or serve as the base of a partial update.
+            let error = unsafe { self.gl.GetError() };
+            if error != ffi::NO_ERROR {
+                if let Some(cache) = surface_lock.as_mut() {
+                    cache.remove(&self.context_id());
+                }
+                return Err(GlesError::ShmUploadError(error));
+            }
 
             Ok(texture)
         })

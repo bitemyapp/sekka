@@ -49,6 +49,10 @@ pub enum GlesError {
     #[error("Unsupported wl_shm format: {0:?}")]
     #[cfg(feature = "wayland_frontend")]
     UnsupportedWlPixelFormat(wl_shm::Format),
+    /// GLES rejected a shared-memory texture upload.
+    #[error("SHM texture upload failed with GL error {0:#x}")]
+    #[cfg(feature = "wayland_frontend")]
+    ShmUploadError(u32),
     /// The given buffer was not accessible
     #[error("Error accessing the buffer ({0:?})")]
     #[cfg(feature = "wayland_frontend")]
@@ -106,6 +110,7 @@ impl From<GlesError> for SwapBuffersError {
             | x @ GlesError::UnsupportedPixelFormat(_)
             | x @ GlesError::UnsupportedWlPixelFormat(_)
             | x @ GlesError::UnsupportedPixelLayout
+            | x @ GlesError::ShmUploadError(_)
             | x @ GlesError::BufferAccessError(_)
             | x @ GlesError::MappingError
             | x @ GlesError::UnexpectedSize

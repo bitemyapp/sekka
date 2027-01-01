@@ -315,25 +315,57 @@ impl PrivateSurfaceData {
             .insert_state(surface.clone(), current_txid);
         my_data.current_txid.0 = my_data.current_txid.0.wrapping_add(1);
         if !is_sync {
-            let client = match surface.client() {
-                Some(client) => client,
-                None => return,
-            };
-            // if we are not sync, add the transaction to the queue
             let tx = std::mem::take(&mut my_data.pending_transaction);
-            let mut queue_guard = state.client_compositor_state(&client).queue.lock().unwrap();
-            let queue = queue_guard.get_or_insert_with(TransactionQueue::default);
-            queue.append(tx.finalize());
-            // release the mutex, as applying the transaction will try to lock it
-            std::mem::drop(my_data);
-            // trigger the queue
-            let transactions = queue.take_ready();
-            // release the queue lock
-            std::mem::drop(queue_guard);
-            // apply might call commit, which might call blocker_cleared, so we need to free the queue before applying
-            for transaction in transactions {
-                transaction.apply(dh, state)
+            drop(my_data);
+            Self::submit(tx, surface, dh, state);
+        }
+    }
+
+    // wl_surface.commit: on becoming effectively desynchronized, submit
+    // committed updates that no parent transaction has taken. Never snapshot
+    // pending attributes here. The same transition reaches desync children.
+    pub(super) fn desynchronize<C: CompositorHandler + 'static>(
+        surface: &WlSurface,
+        dh: &DisplayHandle,
+        state: &mut C,
+    ) {
+        let mut data = Self::lock_user_data(surface);
+        if data.pending_transaction.has_commits() {
+            let tx = std::mem::take(&mut data.pending_transaction);
+            drop(data);
+            Self::submit(tx, surface, dh, state);
+        } else {
+            drop(data);
+        }
+        for child in Self::get_children(surface) {
+            let sync = Self::with_states(&child, |states| {
+                states
+                    .data_map
+                    .get::<super::handlers::SubsurfaceState>()
+                    .is_some_and(|s| s.sync.load(Ordering::Acquire))
+            });
+            if !sync {
+                Self::desynchronize(&child, dh, state);
             }
+        }
+    }
+
+    fn submit<C: CompositorHandler + 'static>(
+        tx: PendingTransaction,
+        surface: &WlSurface,
+        dh: &DisplayHandle,
+        state: &mut C,
+    ) {
+        let Some(client) = surface.client() else { return };
+        let transactions = {
+            let mut guard = state.client_compositor_state(&client).queue.lock().unwrap();
+            let queue = guard.get_or_insert_with(TransactionQueue::default);
+            queue.append(tx.finalize());
+            queue.take_ready()
+        };
+        // Applying a transaction may re-enter the queue via blocker_cleared.
+        for transaction in transactions {
+            transaction.apply(dh, state)
         }
     }
 
