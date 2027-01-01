@@ -600,8 +600,17 @@ the desktop.
 
 ## Tests
 
+Run from the repository root. The protocol tests check that the requested
+renderer started. On a host without a usable GLES render node, append
+`-- --skip _gles` to the first command to run the CPU-compatible tests.
+The second command measures the parent commit and round trip for 16 to
+512 synchronized children sharing a single 4×4 buffer. It checks the
+release count after every commit and prints the median of nine samples.
+
 ```sh
-nix develop .#aizome --command cargo test -p aizome-comp
+nix develop .#aizome --command cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp
+nix develop .#aizome --command cargo test --locked --release --manifest-path desktop/aizome/Cargo.toml \
+  -p aizome-comp --test protocols -- shared_buffer_commit_times_gles --ignored --nocapture
 ```
 
 - Unit tests: the model (placement, focus order, stacks, Desks), tab

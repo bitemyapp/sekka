@@ -218,15 +218,12 @@ fn synth(c: &Compositor, events: Vec<Synthetic>) {
 
 /// Starts a headless compositor with `renderer_name` and returns it along
 /// with the releases a commit's buffer gets while current (1 on GLES, 0 on
-/// pixman), logging to stderr if the requested renderer fell back.
+/// pixman). A pixman fallback cannot verify the GLES release path.
 fn start_with_renderer_env(renderer_name: &str, env: &[(&str, &str)]) -> (Compositor, usize) {
     let c = Compositor::start(Options { renderer: Some(renderer_name), env, ..Default::default() });
     let Response::Stats { stats } = c.request(Request::Stats { reset: false }) else { panic!() };
-    if stats.renderer != renderer_name {
-        eprintln!("protocols: requested renderer {renderer_name} unavailable; fell back to {}", stats.renderer);
-    }
-    let current = usize::from(stats.renderer == "gles");
-    (c, current)
+    assert_eq!(stats.renderer, renderer_name, "requested renderer unavailable\n{}", c.log_text());
+    (c, usize::from(renderer_name == "gles"))
 }
 
 fn start_with_renderer(renderer_name: &str) -> (Compositor, usize) {
@@ -984,6 +981,48 @@ fn shared_buffer_across_surfaces_released_once_per_commit_gles() {
 #[test]
 fn shared_buffer_across_surfaces_released_once_per_commit_pixman() {
     shared_buffer_across_surfaces_release("pixman");
+}
+
+/// Time the parent commit and its round trip after flushing the child
+/// commits. Use the same small buffer everywhere to isolate the cost of
+/// tracking its attachments. Check release counts, not machine-specific times.
+#[test]
+#[ignore = "manual timing with an optimized build and a GLES render node"]
+fn shared_buffer_commit_times_gles() {
+    let (c, _) = start_with_renderer("gles");
+    let mut a = Client::new(&c, "org.example.probe");
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let buffer = a.buffer(4, 4, 0x00aa33, Some(releases.clone()));
+    let mut children = Vec::new();
+    let mut expected = 0;
+    for n in [16, 64, 128, 256, 512] {
+        while children.len() < n {
+            let child = a.compositor.create_surface(&a.qh, ());
+            let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+            let i = children.len() as i32;
+            sub.set_position(i % 60 * 4, i / 60 * 4);
+            children.push((child, sub));
+        }
+        a.roundtrip();
+        let mut samples = [Duration::ZERO; 9];
+        for elapsed in &mut samples {
+            for (child, _) in &children {
+                child.attach(Some(&buffer), 0, 0);
+                child.damage_buffer(0, 0, 4, 4);
+                child.commit();
+            }
+            a.roundtrip();
+            let start = Instant::now();
+            a.surface.commit();
+            a.roundtrip();
+            *elapsed = start.elapsed();
+            expected += n;
+            assert_eq!(releases.load(Ordering::SeqCst), expected);
+        }
+        samples.sort_unstable();
+        eprintln!("{n} synchronized children, median {:?}", samples[samples.len() / 2]);
+    }
 }
 
 /// Only the test client's pools have this name. Count both open pool FDs
