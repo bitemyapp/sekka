@@ -424,14 +424,11 @@ fn copy_configuration(from: &Path, to: &Path) -> Result<()> {
 /// commit, so a refusal leaves no new saved configuration behind.
 struct Snapshot {
     staged: PathBuf,
-    destination: PathBuf,
 }
 
 impl Snapshot {
-    fn prepare(setup: &Setup, generation: u32) -> Result<Self> {
-        let destination = saved(generation);
-        let staged = destination.with_extension("new");
-        let snapshot = Self { staged, destination };
+    fn prepare(setup: &Setup, staged: PathBuf) -> Result<Self> {
+        let snapshot = Self { staged };
         if snapshot.staged.try_exists()? {
             std::fs::remove_dir_all(&snapshot.staged)?;
         }
@@ -444,14 +441,15 @@ impl Snapshot {
         if configuration_present(&saved(generation))? {
             return Ok(None);
         }
-        Self::prepare(setup, generation).map(Some)
+        Self::prepare(setup, saved(generation).with_extension("new")).map(Some)
     }
 
-    fn publish(self) -> Result<()> {
-        if self.destination.is_dir() {
-            std::fs::remove_dir_all(&self.destination)?;
+    fn publish(self, generation: u32) -> Result<()> {
+        let destination = saved(generation);
+        if destination.is_dir() {
+            std::fs::remove_dir_all(&destination)?;
         }
-        std::fs::rename(&self.staged, &self.destination)?;
+        std::fs::rename(&self.staged, &destination)?;
         Ok(())
     }
 }
@@ -713,18 +711,16 @@ fn build(setup: &Setup) -> Result<String> {
 /// Make a built system the current generation and start it (`switch`) or
 /// make it the one the next start uses (`boot`), as nixos-rebuild does:
 /// inside the independent system operation, with persistent output files.
-fn activate(setup: Option<&Setup>, system: &str, mode: &str, operation: &mut boot::Operation) -> Result<()> {
+fn activate(proposed: Option<Snapshot>, system: &str, mode: &str, operation: &mut boot::Operation) -> Result<()> {
     let mut set = command("nix-env");
     set.args(["-p", PROFILE, "--set", system]);
     run(set, "Setting the system profile")?;
-    // Edits during activation must not become the baseline for a later rollback.
     let generation = operation.bind_selection()?;
-    let failed =
-        |e: Failure| Failure(format!("Could not save the configuration for generation {generation} ({})", e.0));
-    let snapshot = setup.map(|s| Snapshot::prepare(s, generation)).transpose().map_err(failed)?;
     operation.switch(mode)?;
-    if let Some(snapshot) = snapshot {
-        snapshot.publish().map_err(failed)?;
+    if let Some(snapshot) = proposed {
+        snapshot
+            .publish(generation)
+            .map_err(|e| Failure(format!("Could not save the configuration for generation {generation} ({})", e.0)))?;
     }
     Ok(())
 }
@@ -1150,7 +1146,7 @@ fn change(args: &[String]) -> Result<String> {
         stage_done(3);
         Ok(system)
     };
-    let (system, reasons, mode, mut operation) = match attempt().and_then(|system| {
+    let (system, reasons, mode, proposed, mut operation) = match attempt().and_then(|system| {
         let target = Path::new(&system);
         let reasons = completion::plan(
             systems.booted.as_deref().unwrap_or(Path::new("/run/booted-system")),
@@ -1158,8 +1154,11 @@ fn change(args: &[String]) -> Result<String> {
             target,
         );
         let mode = activation_mode(&change.mode, &reasons)?;
+        // The worker lock gives this staging path a single owner. A failed
+        // copy must still allow restoring the edits without moving the profile.
+        let proposed = local.map(|s| Snapshot::prepare(s, Path::new(SAVED).join("proposed.new"))).transpose()?;
         let operation = systems.begin_activation(target, None)?;
-        Ok((system, reasons, mode, operation))
+        Ok((system, reasons, mode, proposed, operation))
     }) {
         Ok(prepared) => prepared,
         Err(e) => {
@@ -1168,7 +1167,7 @@ fn change(args: &[String]) -> Result<String> {
         }
     };
     if let Some(previous) = previous {
-        previous.publish()?;
+        previous.publish(systems.selected)?;
     }
     let mut receipt =
         Receipt { system: PathBuf::from(&system), boot_id: completion::boot_id(), state: "activating".into(), reasons };
@@ -1176,7 +1175,7 @@ fn change(args: &[String]) -> Result<String> {
     stage(4, if mode == "switch" { "Switching to the new system" } else { "Setting it up for the next start" });
     // Only for refreshing the launcher afterwards, which never fails an update.
     let before = std::fs::canonicalize("/run/current-system").ok();
-    activate(local, &system, mode, &mut operation)?;
+    activate(proposed, &system, mode, &mut operation)?;
     if mode == "switch" && std::fs::canonicalize("/run/current-system").ok().as_deref() != Some(Path::new(&system)) {
         return Err(Failure("Activation returned without making the built system current".into()));
     }
@@ -1231,7 +1230,7 @@ fn rollback(args: &[String]) -> Result<String> {
     };
     let operation = systems.begin_activation(&target, Some(generation))?;
     if let Some(previous) = previous {
-        previous.publish()?;
+        previous.publish(systems.selected)?;
     }
     let mut set = command("nix-env");
     set.args(["-p", PROFILE, "--switch-generation", &generation.to_string()]);

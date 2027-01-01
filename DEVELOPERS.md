@@ -1884,9 +1884,9 @@ then **replace** the old GRUB device setting in the installed configuration
 with `calamares.grubOnBootDisk = true;` or the verified whole-disk by-id
 path. Do not append another target. Rebuild with the corrected settings.
 A custom boot directory on XFS, a separate GRUB disk, several distinct
-targets for one boot path, or custom installation hooks need a reviewed
-native configuration
-(`calamares.grubOnBootDisk = false;`). Yukimi blocks switching a managed
+targets for one boot path, or custom installation hooks require a review
+before enabling native installation with
+`calamares.grubOnBootDisk = false;`. Yukimi blocks switching a managed
 machine to an unguarded installer. Changing that policy is an administrator
 migration. Repeated mirror paths cannot share one state directory. To keep
 the verified default, managed `extraConfig` supports plain serial and
@@ -1946,9 +1946,9 @@ managed providers. Install from the parent generation. A specialisation
 can be booted from the menu or activated temporarily with
 `switch-to-configuration test`. Its persistent installer refuses, even
 when the child inherits a GRUB device list. Use GRUB's **All configurations**
-menu to boot an older
-pre-contract kernel, initrd and userspace once. The selected profile and
-saved configuration stay unchanged. If its entry is missing, check that
+menu to boot an older pre-contract kernel, initrd and userspace once.
+The selected profile and saved configuration stay unchanged. If the entry
+is missing, check that
 the generation link still exists, raise `boot.loader.grub.configurationLimit`
 in the working managed configuration if needed, rebuild and verify the
 entry in `/boot/grub/grub.cfg` before rebooting. Keep the working generation.

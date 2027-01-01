@@ -246,6 +246,27 @@ class Update(unittest.TestCase):
         self.assertEqual((self.root / 'nix/var/nix/profiles/system').readlink(), Path('system-2-link'))
         self.assertFalse((self.root / 'state/activation').exists())
 
+    def test_snapshot_staging_failure_precedes_commit_and_profile_selection(self):
+        self.managed('system-new')
+        blocked = self.root / 'var/lib/yukimi/configurations/proposed.new'
+        blocked.parent.mkdir(parents=True)
+        blocked.write_text('occupied')
+        self.run_cmd('/bin/sekka-update', ok=False)
+        self.unchanged()
+        self.assertEqual((self.root / 'nix/var/nix/profiles/system').readlink(), Path('system-1-link'))
+        self.assertFalse((self.root / 'nix/var/nix/gcroots/yukimi-recovery').exists())
+        self.assertFalse((self.root / 'var/lib/yukimi/update.json').exists())
+
+    def test_pending_recovery_blocks_empty_age_cleanup(self):
+        journal = self.root / 'nix/var/nix/gcroots/yukimi-recovery'
+        journal.mkdir(parents=True)
+        orphan = self.root / 'var/lib/yukimi/configurations/generation-3'
+        orphan.mkdir(parents=True)
+        result = self.run_cmd('/bin/yukimi-helper', 'clean', '--older-than-days', '7', '--confirmed', ok=False)
+        self.assertIn('operation is incomplete', result.stderr)
+        self.assertTrue(orphan.exists())
+        self.assertFalse((self.root / 'state/gc').exists())
+
     def test_failed_snapshot_publication_keeps_recovery_after_activation(self):
         self.managed('system-new')
         destination = self.root / 'var/lib/yukimi/configurations/generation-2'

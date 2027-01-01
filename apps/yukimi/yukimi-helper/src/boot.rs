@@ -276,7 +276,7 @@ impl Operation {
         Ok(selected.selected)
     }
 
-    /// Bind the generation number assigned by nix-env --set before staging its snapshot.
+    /// Bind the generation number assigned by nix-env --set before activation.
     pub fn bind_selection(&mut self) -> Result<u32> {
         let generation = self.verify_selection()?;
         self.generation = Some(generation);

@@ -66,21 +66,22 @@ and builds the target before calling `Systems::begin_activation` in
 refusal restores staged edits and leaves the profile, snapshots and receipt
 intact. Backup and restoration errors are reported.
 
-After commit the helper publishes the previous snapshot and writes an
-activating receipt. Native and managed operations retain a recovery journal
-and GC roots across profile selection, activation and verification. The
-worker stages the selected snapshot before switching so later edits stay
-distinguishable, publishes it after success, and releases
-them after writing the final receipt. Pre-commit file changes still live
-outside that journal. Power loss during staging can leave edits behind.
+The worker stages the proposed snapshot before committing so a failed
+copy can still unwind the edits. After commit it publishes the previous
+snapshot and writes an activating receipt. It publishes the new snapshot
+under the assigned generation number after a successful switch. Native
+and managed operations retain the journal and recovery roots until the
+final receipt is written. Pre-commit file changes still live outside
+that journal. Power loss during staging can leave edits behind.
 The [root channel update hazard](reproductions.md#yuk-09) remains open.
 
 <a id="yuk-10"></a>
 
 ### YUK-10 — Saved per-generation configuration snapshots
-The helper stages snapshots as `generation-N.new` under
-`/var/lib/yukimi/configurations`. `Snapshot::publish` renames the staged
-directory into place. `plan_choices` reads the saved and requested versions
+The helper stages the previous choices as `generation-N.new` and the
+proposed ones as `proposed.new` under `/var/lib/yukimi/configurations`.
+`Snapshot::publish` renames each staged directory into place.
+`plan_choices` reads the saved and requested versions
 before committing. `restore_choices` compares the live choices with these
 versions after selection, preserving manual edits made during planning.
 Deletion and age-based cleanup prune saved choices after the menu refresh.
