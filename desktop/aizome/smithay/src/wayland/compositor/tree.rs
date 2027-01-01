@@ -42,7 +42,10 @@ pub struct PrivateSurfaceData {
     parent: Option<WlSurface>,
     children: Vec<WlSurface>,
     public_data: SurfaceData,
-    pending_transaction: Transaction,
+    // One entry per synchronized commit until a parent claims it or
+    // set_desync submits it independently. Keep the usual single entry inline.
+    synchronized: smallvec::SmallVec<[Transaction; 1]>,
+    blockers: Vec<Box<dyn Blocker + Send>>,
     current_txid: Serial,
     pre_commit_hooks: Vec<Hook<CommitHook>>,
     post_commit_hooks: Vec<Hook<CommitHook>>,
@@ -55,7 +58,7 @@ impl fmt::Debug for PrivateSurfaceData {
             .field("parent", &self.parent)
             .field("children", &self.children)
             .field("public_data", &self.public_data)
-            .field("pending_transaction", &"...")
+            .field("synchronized", &self.synchronized.len())
             .field("current_txid", &self.current_txid)
             .field("commit_hooks", &"...")
             .field("pre_commit_hooks.len", &self.pre_commit_hooks.len())
@@ -107,7 +110,8 @@ impl PrivateSurfaceData {
                 data_map: Default::default(),
                 cached_state: MultiCache::new(),
             },
-            pending_transaction: Default::default(),
+            synchronized: Default::default(),
+            blockers: Vec::new(),
             current_txid: Serial(0),
             pre_commit_hooks: Vec::new(),
             post_commit_hooks: Vec::new(),
@@ -185,10 +189,21 @@ impl PrivateSurfaceData {
         f(&guard.public_data)
     }
 
+    // Apply a snapshot and inspect its live parent while holding the
+    // same surface lock. A client may have moved it while blocked.
+    pub(super) fn apply_state(
+        surface: &WlSurface,
+        id: Serial,
+        dh: &DisplayHandle,
+        covered_by: impl FnOnce(&WlSurface) -> bool,
+    ) -> bool {
+        let data = Self::lock_user_data(surface);
+        data.public_data.cached_state.apply_state(id, dh);
+        data.parent.as_ref().is_some_and(covered_by)
+    }
+
     pub fn add_blocker(surface: &WlSurface, blocker: impl Blocker + Send + 'static) {
-        Self::lock_user_data(surface)
-            .pending_transaction
-            .add_blocker(blocker)
+        Self::lock_user_data(surface).blockers.push(Box::new(blocker))
     }
 
     pub fn remove_pre_commit_hook(surface: &WlSurface, hook_id: HookId) {
@@ -269,20 +284,21 @@ impl PrivateSurfaceData {
         // commit our state
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
+        let mut tx = Transaction::new(surface, current_txid, std::mem::take(&mut my_data.blockers));
         // Each direct child already captured its own dependencies at its
         // commit. Descending again could take a later grandchild commit.
         for child in children {
             let mut child_data = Self::lock_user_data(&child);
             if is_sync || child_data.directly_synchronized() {
-                my_data
-                    .pending_transaction
-                    .take_child(&mut child_data.pending_transaction);
+                for update in std::mem::take(&mut child_data.synchronized) {
+                    tx.take_child(update);
+                }
             }
         }
-        my_data.pending_transaction.commit(surface, current_txid);
         my_data.current_txid.0 = my_data.current_txid.0.wrapping_add(1);
-        if !is_sync {
-            let tx = std::mem::take(&mut my_data.pending_transaction);
+        if is_sync {
+            my_data.synchronized.push(tx);
+        } else {
             drop(my_data);
             Self::submit(tx, surface, dh, state);
         }
@@ -296,13 +312,9 @@ impl PrivateSurfaceData {
         dh: &DisplayHandle,
         state: &mut C,
     ) {
-        let mut data = Self::lock_user_data(surface);
-        if data.pending_transaction.has_commits() {
-            let tx = std::mem::take(&mut data.pending_transaction);
-            drop(data);
+        let updates = std::mem::take(&mut Self::lock_user_data(surface).synchronized);
+        for tx in updates {
             Self::submit(tx, surface, dh, state);
-        } else {
-            drop(data);
         }
         for child in Self::get_children(surface) {
             if !Self::lock_user_data(&child).directly_synchronized() {

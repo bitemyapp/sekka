@@ -523,6 +523,8 @@ impl Default for SubsurfaceCachedState {
 }
 
 impl Cacheable for SubsurfaceCachedState {
+    const COMMIT_ON_PARENT: bool = true;
+
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         Self {
             location: self.location,

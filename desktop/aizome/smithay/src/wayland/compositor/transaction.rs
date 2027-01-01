@@ -75,10 +75,10 @@ impl Blocker for Barrier {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub(crate) struct Transaction {
     // The common one-surface transaction needs no collection allocation.
-    root: Option<(Weak<WlSurface>, Serial)>,
+    root: (Weak<WlSurface>, Serial),
     descendants: IndexMap<Weak<WlSurface>, Serial>,
     blockers: Vec<Box<dyn Blocker + Send>>,
 }
@@ -90,33 +90,41 @@ impl fmt::Debug for Box<dyn Blocker + Send> {
 }
 
 impl Transaction {
-    pub(super) fn has_commits(&self) -> bool {
-        self.root.is_some()
+    pub(super) fn new(surface: &WlSurface, id: Serial, blockers: Vec<Box<dyn Blocker + Send>>) -> Self {
+        Self {
+            root: (surface.downgrade(), id),
+            descendants: IndexMap::new(),
+            blockers,
+        }
     }
 
-    pub(super) fn add_blocker(&mut self, blocker: impl Blocker + Send + 'static) {
-        self.blockers.push(Box::new(blocker));
-    }
-
-    pub(super) fn commit(&mut self, surface: &WlSurface, id: Serial) {
-        self.root = Some((surface.downgrade(), id));
-    }
-
-    pub(super) fn take_child(&mut self, child: &mut Self) {
-        let Some(root) = child.root.take() else { return };
-        // A child can commit repeatedly before its ancestor. Keep only
-        // the latest serial per surface, in dependency order.
-        for (surface, id) in child.descendants.drain(..).chain([root]) {
-            let latest = self.descendants.entry(surface).or_insert(id);
-            if *latest < id {
-                *latest = id;
+    pub(super) fn take_child(&mut self, mut child: Self) {
+        // Move a whole chain in constant time. Draining into a new map
+        // at every level would retain quadratic capacity on deep trees.
+        if self.descendants.is_empty() {
+            self.descendants = child.descendants;
+        } else {
+            for (surface, id) in child.descendants {
+                self.include(surface, id);
             }
         }
-        self.blockers.append(&mut child.blockers);
+        self.include(child.root.0, child.root.1);
+        if self.blockers.is_empty() {
+            self.blockers = child.blockers;
+        } else {
+            self.blockers.append(&mut child.blockers);
+        }
+    }
+
+    fn include(&mut self, surface: Weak<WlSurface>, id: Serial) {
+        let latest = self.descendants.entry(surface).or_insert(id);
+        if *latest < id {
+            *latest = id;
+        }
     }
 
     fn surfaces(&self) -> impl Iterator<Item = &Weak<WlSurface>> {
-        self.descendants.keys().chain(self.root.iter().map(|(s, _)| s))
+        std::iter::once(&self.root.0).chain(self.descendants.keys())
     }
 
     /// Computes the global state of the transaction with regard to its blockers
@@ -146,23 +154,29 @@ impl Transaction {
     pub(crate) fn apply<C: CompositorHandler + 'static>(self, dh: &DisplayHandle, state: &mut C) {
         // The root was fixed at submission. A later set_sync/set_desync
         // cannot change which commit makes the whole tree visible.
-        let apply = |surface: Weak<WlSurface>, id: Serial, state: &mut C| {
-            let surface = surface.upgrade().ok()?;
-            PrivateSurfaceData::with_states(&surface, |states| {
-                states.cached_state.apply_state(id, dh);
+        let mut detached = Vec::new();
+        for (surface, id) in &self.descendants {
+            let Ok(child) = surface.upgrade() else { continue };
+            // A delayed commit can outlive the child's role or parent.
+            // Only defer rendering if the submitted tree still covers it.
+            let covered = PrivateSurfaceData::apply_state(&child, *id, dh, |parent| {
+                self.root.0 == *parent || self.descendants.contains_key(&parent.downgrade())
             });
-            PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &surface);
-            Some(surface)
-        };
-        for (surface, id) in self.descendants {
-            if let Some(child) = apply(surface, id, state) {
+            PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &child);
+            if covered {
                 state.commit_synchronized(&child);
+            } else {
+                detached.push(child);
             }
         }
-        if let Some((surface, id)) = self.root {
-            if let Some(root) = apply(surface, id, state) {
-                state.commit(&root);
-            }
+        for child in detached {
+            state.commit(&child);
+        }
+        let (surface, id) = self.root;
+        if let Ok(root) = surface.upgrade() {
+            PrivateSurfaceData::with_states(&root, |states| states.cached_state.apply_state(id, dh));
+            PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &root);
+            state.commit(&root);
         }
     }
 }

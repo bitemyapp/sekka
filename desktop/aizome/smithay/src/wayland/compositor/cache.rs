@@ -56,6 +56,9 @@ use crate::utils::Serial;
 /// be to copy `self` into the current state, but more complex cases require
 /// additional logic.
 pub trait Cacheable: Default {
+    /// The parent snapshots and applies this state on its own commit.
+    const COMMIT_ON_PARENT: bool = false;
+
     /// Produce a new state to be cached from the pending state
     fn commit(&mut self, dh: &DisplayHandle) -> Self;
     /// Merge a state update into the current state
@@ -106,9 +109,7 @@ impl_downcast!(Cache);
 
 impl<T: Cacheable + 'static> Cache for Mutex<CachedState<T>> {
     fn commit(&self, commit_id: Option<Serial>, dh: &DisplayHandle) {
-        // A child's position is read here but its snapshots belong to
-        // ChildPositions on the parent. This check is constant per T.
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<super::SubsurfaceCachedState>() {
+        if T::COMMIT_ON_PARENT {
             return;
         }
         let mut guard = self.lock().unwrap();
