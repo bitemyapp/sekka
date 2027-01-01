@@ -71,7 +71,7 @@ impl State {
             return;
         }
         // Taken down already (a client unmaps before it destroys).
-        if !with_renderer_surface_state(layer.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false) {
+        if !with_renderer_surface_state(layer.wl_surface(), |s| s.is_mapped()).unwrap_or(false) {
             return;
         }
         let map = smithay::desktop::layer_map_for_output(output);

@@ -442,7 +442,7 @@ impl Aizome {
 
 /// A layer surface is mapped once it has a buffer (a null one unmaps it).
 pub fn layer_mapped(l: &LayerSurface) -> bool {
-    with_renderer_surface_state(l.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false)
+    with_renderer_surface_state(l.wl_surface(), |s| s.is_mapped()).unwrap_or(false)
 }
 
 /// A pointer grab of the logic's, run under `catch_unwind`: smithay holds

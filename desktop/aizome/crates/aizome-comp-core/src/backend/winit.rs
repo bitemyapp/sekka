@@ -101,14 +101,10 @@ impl WinitBackend {
         self.backend.renderer().import_dmabuf(dmabuf, None).is_ok()
     }
 
-    /// Imports a surface tree (GLES copies wl_shm pixels), and says whether
-    /// `fresh` were copied.
-    pub fn import_shm_copies(
-        &mut self,
-        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-        fresh: &[smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer],
-    ) -> bool {
-        super::import_fresh(self.backend.renderer(), surface, fresh)
+    pub(super) fn copy_shm(&mut self, upload: super::ShmUpload<'_>) {
+        if let Err(e) = upload.copy(self.backend.renderer()) {
+            tracing::debug!("copying wl_shm: {e:?}");
+        }
     }
 
     pub fn redraw(

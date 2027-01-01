@@ -105,7 +105,7 @@ pub struct SavedSlide {
 
 /// Whether a layer surface has a buffer up.
 fn shows(surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface) -> bool {
-    with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false)
+    with_renderer_surface_state(surface, |s| s.is_mapped()).unwrap_or(false)
 }
 
 /// What a reload carries.

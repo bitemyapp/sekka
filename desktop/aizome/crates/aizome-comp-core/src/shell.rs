@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use aizome_ipc::Event;
-use smithay::backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state};
+use smithay::backend::renderer::utils::{on_commit_buffer_handler_with_shm, with_renderer_surface_state};
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
     WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
@@ -112,22 +112,11 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        // A sync subsurface's state is applied with its parent's commit,
-        // which calls this for the child first and then for the parent.
-        // smithay takes the child's buffer only in the parent's call (its
-        // handler skips sync subsurfaces), and the parent's tree holds it
-        // then, so releasing it here too would release one commit twice:
-        // GTK frees a buffer it is about to draw into on the second.
-        let fresh_shm =
-            if is_sync_subsurface(surface) { Vec::new() } else { crate::backend::fresh_shm_buffers(surface) };
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);
-        on_commit_buffer_handler::<Self>(surface);
+        on_commit_buffer_handler_with_shm::<Self>(surface, |upload| self.backend.copy_shm(upload));
         self.backend.early_import(surface);
-        if !fresh_shm.is_empty() {
-            self.backend.release_shm_after_import(surface, &fresh_shm);
-        }
 
         let mut root = surface.clone();
         if !is_sync_subsurface(surface) {
@@ -220,7 +209,7 @@ impl State {
             toplevel.send_configure();
             return;
         }
-        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
+        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.is_mapped()).unwrap_or(false);
         if !has_buffer {
             return;
         }
@@ -278,7 +267,7 @@ impl State {
         }
         let window = m.window.clone();
         let toplevel = m.toplevel().clone();
-        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
+        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.is_mapped()).unwrap_or(false);
         if !has_buffer {
             // Unmapped: back to waiting for a first frame, and without the
             // tag it had, which was that mapping's.
@@ -385,7 +374,7 @@ impl State {
         });
         // A restarted shell's surface, drawn, replaces the old shell's.
         if self.az.children.handover.is_some()
-            && with_renderer_surface_state(surface, |s| s.buffer().is_some()).unwrap_or(false)
+            && with_renderer_surface_state(surface, |s| s.is_mapped()).unwrap_or(false)
         {
             self.shell_handover_layer(&output, surface);
         }
