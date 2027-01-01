@@ -870,6 +870,7 @@ impl SessionLockHandler for State {
     fn lock(&mut self, confirmation: SessionLocker) {
         info!("locking the session");
         self.az.lock = LockState::Locking(confirmation, Instant::now());
+        self.release_input_for_lock();
         self.az.queue_redraw_all();
         self.update_keyboard_focus();
         self.az.ipc.emit(&Event::LockStateChanged { locked: true });
@@ -883,6 +884,28 @@ impl SessionLockHandler for State {
         }
         self.az.queue_redraw_all();
         self.update_keyboard_focus();
+        if !self.az.recovery.open {
+            let time = self.az.start.elapsed().as_millis() as u32;
+            if self.az.pointer_resting {
+                if let Some(pointer) = self.az.seat.get_pointer()
+                    && pointer.current_focus().is_some()
+                {
+                    let location = pointer.current_location();
+                    pointer.motion(
+                        self,
+                        None,
+                        &smithay::input::pointer::MotionEvent {
+                            location,
+                            serial: smithay::utils::SERIAL_COUNTER.next_serial(),
+                            time,
+                        },
+                    );
+                    pointer.frame(self);
+                }
+            } else {
+                self.move_pointer_to(self.az.pointer_pos, time);
+            }
+        }
         self.az.ipc.emit(&Event::LockStateChanged { locked: false });
     }
 

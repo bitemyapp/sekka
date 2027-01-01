@@ -669,6 +669,7 @@ impl State {
         }
         self.lg_call((), |vt, st| (vt.loop_iteration)(st));
         self.lg_call((), |vt, st| (vt.publish)(st));
+        self.reconcile_pointer_constraint();
         self.az.refresh_window_outputs();
         self.az.ipc.flush();
         crate::protocols::foreign_toplevel::refresh(self);
