@@ -90,7 +90,11 @@ pkgs.testers.runNixOSTest {
     with subtest("the next Wayland session has its own environment and working portals"):
         choose("aizome")
         machine.wait_until_succeeds("pgrep -u demo -x aizome-shell", timeout=120)
-        active("aizome-session.target", "graphical-session.target")
+        # The shell is running before its session target is reached.
+        for unit in ("aizome-session.target", "graphical-session.target"):
+            machine.wait_until_succeeds("su demo -c " + shlex.quote(
+                "XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "
+                "systemctl --user is-active " + unit), timeout=60)
         user("busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.FileChooser version")
         active("xdg-desktop-portal.service", "xdg-desktop-portal-gtk.service")
         env = user("systemctl --user show-environment")

@@ -97,7 +97,13 @@ polkit = machine.succeed("systemctl show polkit -p MainPID --value").strip()
 propose("first")
 authenticate()
 machine.wait_until_succeeds("test -x /run/current-system/sw/bin/qa-first-package")
-until("polkit restarted by the system package change", lambda:
+# Let switch-to-configuration finish reloading polkit before restarting it.
+until("first activation finishes and its sheet closes", lambda: not find("Stop") and not find("Close"))
+# NixOS restarted polkit for a system package change until Nixpkgs 39b5f66
+# (December 2026) and reloads it since. Restart it here, with no prompt open:
+# the second install must still follow a daemon restart.
+machine.succeed("systemctl restart polkit")
+until("polkit restarted", lambda:
       machine.succeed("systemctl show polkit -p MainPID --value").strip() not in ["0", polkit])
 assert machine.succeed("pgrep -u alice -x aizome-shell").strip() == shell
 # A GUI launch must not have acquired a terminal for authentication. The
