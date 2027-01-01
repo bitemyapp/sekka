@@ -23,6 +23,34 @@ with the unpacked crate, ignoring trailing whitespace. The fork keeps
 the upstream package name and version, disables publication and requires
 Rust 1.90 for `aizome-typestate`.
 
+## Reviewing the local changes
+
+The first import commit contains the published crate. Start a review
+after the subsequent whitespace-only normalization and typestate import.
+The local behavior changes are concentrated in three places.
+
+- [SHM usage](src/wayland/shm/usage.rs) keeps one machine on each
+  Wayland resource. Only the reading state carries a count, which is
+  nonzero. The last guard sends the release while the same mutex
+  excludes a new commit or destruction. No event is sent after destroy.
+- [Compositor transactions](src/wayland/compositor/transaction.rs)
+  take the committed updates of direct children by value. The
+  [surface tree](src/wayland/compositor/tree.rs) keeps each update
+  separate until the parent takes it or desynchronization submits it.
+  Delayed updates keep their original root. A child that moved out of
+  that tree needs its own rendering callback.
+- [Renderer surface state](src/backend/renderer/utils/wayland.rs)
+  distinguishes unmapped, retained and copied content. The single
+  drawing context gets a scoped upload request. Only a successful
+  independent copy, including a retry in that context, can replace
+  client storage. A [Pixman image](src/backend/renderer/pixman/mod.rs)
+  keeps a read alive across clones.
+
+Changes to the public interface include the non-cloneable attachment in
+`BufferAssignment::NewBuffer`, the distinction between `is_mapped()` and
+`buffer()`, and the synchronized commit callback. Keep these in mind when
+porting compositor code from upstream.
+
 ## Integrating changes
 
 The location and packaging follow Aidan Coyne's

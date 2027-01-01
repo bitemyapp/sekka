@@ -372,7 +372,9 @@ Smithay counts reads on the `wl_buffer` itself. An attach alone creates
 no read. A surface commit creates one even when a synchronized child or a
 timestamp delays application. Replacing a cached attachment or destroying
 the surface drops that read. A parent commit applies the child's committed
-state and leaves its next pending attachment alone.
+state and leaves its next pending attachment alone. A grandchild's
+commit waits for the intervening parent to commit. If synchronization
+ends first, each unclaimed update keeps its own timing constraints.
 
 When GLES copies a mapped surface into the context used for drawing and
 capture, the surface keeps its texture and geometry. It gives up all
@@ -381,7 +383,8 @@ The client can overwrite the buffer immediately. If the drawing context
 is lost, a new context needs fresh client content. Pixman textures alias
 the client's pixels and keep a read until their last clone goes away.
 With multiple GPUs Aizome declines the early copy. A skipped or failed
-upload retains its read and can retry on a later commit.
+upload retains its read. The same copying context can finish a failed
+upload during a later draw.
 
 The last reader of a live buffer sends one `wl_buffer.release`. A later
 commit of the same buffer starts a new interval. For overlapping uses
