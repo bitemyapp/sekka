@@ -734,6 +734,133 @@ fn reparent_timed_child_pixman() {
     reparent_timed_child("pixman");
 }
 
+/// Reversing the tree makes the child's first commit reachable through
+/// its new descendant. Its independent commit must still wait behind it.
+fn reparent_reversed_roles(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    let child_sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&a.surface, &a.qh, ());
+    let first = a.buffer(60, 40, 0xaa2244);
+    let next = a.buffer(60, 40, 0x22aa44);
+    c.settle();
+    child.attach(Some(&first), 0, 0);
+    child.commit();
+    parent.commit();
+    let delay = Duration::from_secs(1);
+    let sent = Instant::now();
+    delay_commit(&timer, delay);
+    a.surface.commit();
+
+    child_sub.destroy();
+    parent_sub.destroy();
+    let outer = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    outer.set_desync();
+    let inner = sc.get_subsurface(&parent, &child, &a.qh, ());
+    parent.commit();
+    child.attach(Some(&next), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.roundtrip();
+    assert_eq!(releases(&first), 0, "the timed toplevel still holds the first commit");
+    assert_eq!(releases(&next), 0);
+
+    a.wait("both commits after role reversal", |_| releases(&first) == 1 && releases(&next) == current);
+    assert!(sent.elapsed() >= delay - Duration::from_millis(20), "the independent commit bypassed the timer");
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the second commit is visible");
+    timer.destroy();
+    inner.destroy();
+    parent.destroy();
+    outer.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&next), 1);
+}
+
+#[test]
+fn reparent_reversed_roles_gles() {
+    reparent_reversed_roles("gles");
+}
+
+#[test]
+fn reparent_reversed_roles_pixman() {
+    reparent_reversed_roles("pixman");
+}
+
+/// The parent's independent commit has already taken the child. Its
+/// timer must not strand a surviving child when the parent goes away.
+fn reparent_timed_parent(renderer: &str, destroy: bool) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&parent, &a.qh, ());
+    let first = a.buffer(60, 40, 0xaa2244);
+    let next = a.buffer(60, 40, 0x22aa44);
+    c.settle();
+    child.attach(Some(&first), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    let delay = Duration::from_secs(if destroy { 60 } else { 1 });
+    let sent = Instant::now();
+    delay_commit(&timer, delay);
+    parent.commit();
+    parent_sub.set_desync();
+    old_sub.destroy();
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    sub.set_desync();
+    timer.destroy();
+    parent_sub.destroy();
+    // Submit the replacement before destruction. There will be no
+    // subsequent surface commit to wake the client's queue.
+    child.attach(Some(&next), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.roundtrip();
+    assert_eq!(releases(&first), 0);
+    assert_eq!(releases(&next), 0);
+    if destroy {
+        parent.destroy();
+    }
+    a.wait("the surviving child", |_| releases(&first) == 1 && releases(&next) == current);
+    if !destroy {
+        assert!(sent.elapsed() >= delay - Duration::from_millis(20), "a live parent's timer still applies");
+        parent.destroy();
+    }
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the child made progress");
+    sub.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&next), 1);
+}
+
+#[test]
+fn reparent_timed_parent_gles() {
+    reparent_timed_parent("gles", true);
+    reparent_timed_parent("gles", false);
+}
+
+#[test]
+fn reparent_timed_parent_pixman() {
+    reparent_timed_parent("pixman", true);
+    reparent_timed_parent("pixman", false);
+}
+
 /// A synchronized parent took the child's commit but died before the
 /// toplevel committed. The new parent can pick up that same update.
 fn reparent_after_parent_destroy(renderer: &str) {
