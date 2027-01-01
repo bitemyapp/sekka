@@ -849,6 +849,114 @@ fn reparent_before_parent_submission_pixman() {
     reparent_before_parent_submission("pixman");
 }
 
+/// Both parents depend on the child's first commit. The new parent
+/// submits first and also depends on the second commit. Only one of
+/// those child commits has a timer.
+fn reparent_shared_dependency(renderer: &str, delay_first: bool) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let original = a.compositor.create_surface(&a.qh, ());
+    let original_sub = sc.get_subsurface(&original, &a.surface, &a.qh, ());
+    let sibling = a.compositor.create_surface(&a.qh, ());
+    let sibling_sub = sc.get_subsurface(&sibling, &a.surface, &a.qh, ());
+    sibling_sub.set_desync();
+    sibling_sub.set_position(120, 0);
+    let background = a.buffer(100, 80, 0x605030);
+    sibling.attach(Some(&background), 0, 0);
+    sibling.damage_buffer(0, 0, 100, 80);
+    sibling.commit();
+    a.surface.commit();
+    a.roundtrip();
+    c.settle();
+
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_sub = sc.get_subsurface(&child, &original, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&child, &a.qh, ());
+    let backing = a.buffer(100, 80, 0x333333);
+    let first = a.buffer(60, 40, 0xaa2244);
+    let second = a.buffer(60, 40, 0x22aa44);
+    let delay = Duration::from_secs(1);
+    let sent = Instant::now();
+    if delay_first {
+        delay_commit(&timer, delay);
+    }
+    child.attach(Some(&first), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    original.attach(Some(&backing), 0, 0);
+    original.damage_buffer(0, 0, 100, 80);
+    original.commit();
+
+    // The child stays synchronized, so the original parent still needs
+    // its first commit when the toplevel submits it below.
+    old_sub.destroy();
+    let new_sub = sc.get_subsurface(&child, &sibling, &a.qh, ());
+    if !delay_first {
+        delay_commit(&timer, delay);
+    }
+    child.attach(Some(&second), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    sibling.commit();
+    a.surface.commit();
+    a.roundtrip();
+
+    let (x, y) = (w.geometry.x + 30, w.geometry.y + 20);
+    let img = c.screenshot();
+    if delay_first {
+        assert_px(&img, x, y, rgb(0x2266cc), "the original parent still waits for the shared commit");
+        assert_px(&img, x + 120, y, rgb(0x605030), "the new parent also waits");
+        assert_eq!(releases(&backing), 0);
+        assert_eq!(releases(&first), 0);
+    } else {
+        assert_px(&img, x, y, rgb(0x333333), "the later timer cannot block the original parent");
+        assert_px(&img, x + 120, y, rgb(0xaa2244), "the first child commit applied with its original parent");
+        assert_eq!(releases(&backing), current);
+        assert_eq!(releases(&first), current);
+    }
+    assert_eq!(releases(&second), 0);
+
+    a.wait("the second child commit", |_| releases(&first) == 1 && releases(&second) == current);
+    assert!(sent.elapsed() >= delay - Duration::from_millis(20), "timestamp ignored");
+    let img = c.screenshot();
+    assert_px(&img, x, y, rgb(0x333333), "the original parent is visible");
+    assert_px(&img, x + 120, y, rgb(0x22aa44), "the new parent shows the second child commit");
+    timer.destroy();
+    new_sub.destroy();
+    child.destroy();
+    original_sub.destroy();
+    original.destroy();
+    sibling_sub.destroy();
+    sibling.destroy();
+    a.roundtrip();
+    for buffer in [&first, &second, &backing, &background] {
+        assert_eq!(releases(buffer), 1, "one release per buffer after teardown");
+    }
+}
+
+#[test]
+fn reparent_shared_first_commit_delayed_gles() {
+    reparent_shared_dependency("gles", true);
+}
+
+#[test]
+fn reparent_shared_first_commit_delayed_pixman() {
+    reparent_shared_dependency("pixman", true);
+}
+
+#[test]
+fn reparent_shared_second_commit_delayed_gles() {
+    reparent_shared_dependency("gles", false);
+}
+
+#[test]
+fn reparent_shared_second_commit_delayed_pixman() {
+    reparent_shared_dependency("pixman", false);
+}
+
 /// A timer delays a toplevel commit. Cover both reuse of the current
 /// buffer and a buffer seen only by the blocked transaction.
 fn timed_reuse_release(renderer: &str) {
