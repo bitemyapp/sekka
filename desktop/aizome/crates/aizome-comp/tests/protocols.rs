@@ -28,6 +28,11 @@ use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zw
 
 use wl_data_device_manager::DndAction;
 
+fn memfd(name: &std::ffi::CStr) -> std::fs::File {
+    use aizome_comp_core::smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+    memfd_create(name, MemfdFlags::CLOEXEC).expect("create test SHM file").into()
+}
+
 /// A bare client: one toplevel, its pointer and data device, and what it
 /// heard.
 #[derive(Default)]
@@ -144,9 +149,7 @@ impl Client {
         patch: Option<(i32, i32, i32, i32)>,
         releases: Option<Arc<AtomicUsize>>,
     ) -> wl_buffer::WlBuffer {
-        // Safety: memfd_create with a static name.
-        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-probe".as_ptr(), 0)) };
-        let mut file = std::fs::File::from(fd);
+        let mut file = memfd(c"aizome-probe");
         let bytes = |c: u32| -> [u8; 4] {
             let (r, g, b) = ((c >> 16) as u8, (c >> 8) as u8, c as u8);
             match format {
@@ -188,9 +191,7 @@ impl Client {
         assert_eq!(format, wl_shm::Format::Xrgb8888);
 
         let len = (stride * h) as usize;
-        // Safety: memfd_create with a static name.
-        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-cursor-copy".as_ptr(), 0)) };
-        let mut file = std::fs::File::from(fd);
+        let mut file = memfd(c"aizome-cursor-copy");
         file.write_all(&vec![0u8; len]).unwrap();
         let pool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
         let buf = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &self.qh, Arc::default());
@@ -1724,8 +1725,7 @@ fn frames_keep_their_colours(renderer_name: &str) {
         let b = {
             // Draw the history into one buffer of this format.
             let (w, h) = (300, 200);
-            let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-formats".as_ptr(), 0)) };
-            let mut file = std::fs::File::from(fd);
+            let mut file = memfd(c"aizome-formats");
             let mut layers = drawn.clone();
             layers.push((color, patch));
             let mut data = Vec::with_capacity((w * h * 4) as usize);

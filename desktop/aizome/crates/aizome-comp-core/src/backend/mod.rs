@@ -106,7 +106,7 @@ impl Backend {
     /// Under GLES (on a single GPU), uploads a commit's `wl_shm` pixels
     /// into textures ahead of the next frame so redraws don't pay the copy
     /// cost, and returns the `(surface, Buffer)` pairs of `fresh` it copied,
-    /// for [`Aizome::release_copied`]. Pixman draws directly from client
+    /// for early release. Pixman draws directly from client
     /// memory, and multi-GPU udev leaves `wl_shm` for the draw renderer, so
     /// there it returns none and Smithay releases them when they are replaced.
     pub fn import_shm(&mut self, surface: &WlSurface, fresh: &[WlSurface]) -> Vec<(WlSurface, Buffer)> {

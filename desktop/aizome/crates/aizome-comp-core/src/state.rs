@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use aizome_config::Settings;
 use aizome_theme::Palette;
-use smithay::backend::renderer::utils::Buffer;
 use smithay::desktop::utils::output_update;
 use smithay::desktop::{PopupManager, Window, layer_map_for_output};
 use smithay::input::keyboard::{Keycode, XkbConfig};
@@ -25,7 +24,7 @@ use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::calloop::{Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason, ObjectId};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource, Weak};
+use smithay::reexports::wayland_server::{Display, DisplayHandle, Resource};
 use smithay::utils::{Clock, IsAlive, Logical, Monotonic, Physical, Point, Rectangle, Size};
 use smithay::wayland::alpha_modifier::AlphaModifierState;
 use smithay::wayland::commit_timing::CommitTimingManagerState;
@@ -341,16 +340,7 @@ pub struct Aizome {
     /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
     /// still gets `wl_surface.leave`.
     pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
-    /// By `wl_buffer`, each `(surface, Buffer)` pair whose early release
-    /// suppresses Smithay's ([`Aizome::release_copied`]). Multiple entries
-    /// coexist when a `wl_buffer` is attached to more than one surface at
-    /// once; an entry whose surface no longer holds that `Buffer` is orphaned
-    /// and can be dropped to emit the release of a later copied commit.
-    pub released_shm: HashMap<ObjectId, Vec<(Weak<WlSurface>, Buffer)>>,
-    /// `Buffer` clones removed in `buffer_destroyed`, dropped once
-    /// `dispatch_clients` has sent `wl_display.delete_id` and removed their
-    /// IDs so `InnerBuffer::drop` does not write a spurious `wl_buffer.release`.
-    pub retired_shm: Vec<Buffer>,
+    pub(crate) shm_releases: crate::shell::ShmReleases,
     /// Outputs came, went or changed: the logic hears it before the next
     /// frame.
     pub outputs_dirty: bool,
@@ -458,7 +448,7 @@ impl State {
             unsafe {
                 display.get_mut().dispatch_clients(state).unwrap();
             }
-            state.az.retired_shm.clear();
+            state.az.shm_releases.finish_dispatch();
             Ok(PostAction::Continue)
         })
         .expect("dispatch Wayland clients");
@@ -617,8 +607,7 @@ impl State {
             window_outputs_dirty: false,
             dirty_output_windows: HashSet::new(),
             popup_surfaces: HashMap::new(),
-            released_shm: HashMap::new(),
-            retired_shm: Vec::new(),
+            shm_releases: Default::default(),
             outputs_dirty: false,
             recovery: Default::default(),
             labels: {

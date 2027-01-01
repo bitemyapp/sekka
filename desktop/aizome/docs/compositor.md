@@ -200,17 +200,19 @@ Notes for client authors:
   uploaded is kept until it is replaced, detached (`attach(None)`), or its
   surface is destroyed; attached several times in a row, it gets one
   release for them all. Smithay's own release on replacement would be a
-  second one for an uploaded commit, so `Aizome::release_copied` holds it
-  back per surface attachment (allowing one `wl_buffer` to be shared across
-  multiple surfaces at once). Reattaching a still-current buffer clears its
-  previous hold while Smithay still owns it, so a commit that cannot upload
-  it, such as a child under an unmapped parent, gets Smithay's release when
-  its use ends. If the next reattachment is uploaded, the upload sends that
-  owed release with its own, since the new hold would swallow Smithay's. A
-  buffer destroyed before a synchronized parent applies its commit can still
-  be uploaded, but is never retained in the release bookkeeping. Two releases
-  crashed GTK 3 apps that drop a Cairo reference on each (Firefox
-  tooltips/panels in #355, Remmina custom RDP cursors in #599).
+  second one for an uploaded commit, so `ShmReleases` holds it back for
+  each attachment, even when surfaces share a buffer. Reattaching a
+  still-current buffer clears its previous hold while Smithay still owns
+  it. Smithay can then release the new use when it ends, even if the
+  parent is unmapped or a GPU change switched the renderer to pixman.
+  If the next reattachment is uploaded, Aizome sends any outstanding
+  release along with the new one.
+  A buffer destroyed before a synchronized parent applies its commit can
+  still be uploaded, but never gets a hold. During dispatch only the most
+  recently destroyed buffer's holds wait for Wayland to remove its ID.
+  Duplicate releases crashed GTK 3 apps that drop a Cairo reference on
+  each release (Firefox tooltips/panels in #355, Remmina custom RDP
+  cursors in #599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
