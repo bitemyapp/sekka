@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,53 @@ class WorkloadPolicyTest(unittest.TestCase):
             ("app-sekka-agent-13-13.scope", "agent"): {13},
             ("app-sekka-work-14-14.scope", "work"): {14},
         })
+
+    def snapshot(self, *processes):
+        """Read (pid, parent, comm, argv) records through a stand-in /proc."""
+        with tempfile.TemporaryDirectory() as root:
+            for pid, parent, comm, argv in processes:
+                path = Path(root, str(pid))
+                path.mkdir()
+                # Fields 3 to 22 of proc_pid_stat(5): state, parent, ..., start.
+                fields = ["S", str(parent), *["0"] * 17, str(pid)]
+                (path / "stat").write_text(f"{pid} ({comm}) {' '.join(fields)}\n")
+                (path / "cmdline").write_bytes("".join(a + "\0" for a in argv).encode())
+            with patch.object(policy, "Path", return_value=Path(root)):
+                return policy.snapshot()
+
+    def test_antigravity_agent_commands_are_jobs_and_its_windows_are_not(self):
+        # The tree of antigravity-hub 2.42.0 while its agent runs a command.
+        share = "/nix/store/package/share/antigravity"
+        app = share + "/antigravity-app"
+        sdk = "file:///home/demo/.gemini/antigravity/lib/node_modules/sidecar_sdk"
+        processes = self.snapshot(
+            (10, 1, "antigravity-app", [app]),
+            (11, 10, "antigravity-app", [app, "--type=zygote", "--no-zygote-sandbox"]),
+            (12, 11, "antigravity-app", [app, "--type=gpu-process", "--ozone-platform=wayland"]),
+            (13, 10, "antigravity-app", [app, "--type=zygote"]),
+            (14, 13, "antigravity-app", [app, "--type=renderer"]),
+            (20, 10, "language_server", [share + "/resources/bin/language_server", "--standalone",
+                                         "--override_ide_name", "antigravity", "--subclient_type", "hub"]),
+            (21, 20, "antigravity-app", [app, f"--import={sdk}/register_loader.js", "main.mjs"]),
+            (30, 20, "bash", ["bash", "-c", "nix build | tail"]),
+            (31, 30, "nix", ["nix", "build"]),
+            (40, 20, "cargo", ["cargo", "test"]),
+        )
+        self.assertEqual({p.pid for p in processes.values() if p.agent}, {20, 21})
+        self.assertEqual(self.groups(*processes.values()), {
+            ("app-sekka-agent-20-20.scope", "agent"): {20},
+            ("app-sekka-agent-21-21.scope", "agent"): {21},
+            ("app-sekka-work-30-30.scope", "work"): {30, 31},
+            ("app-sekka-work-40-40.scope", "work"): {40},
+        })
+
+    def test_other_language_servers_are_not_harnesses(self):
+        processes = self.snapshot(
+            (10, 1, "language_server", ["/opt/editor/language_server"]),
+            (11, 1, "language_server", ["/opt/editor/language_server", "--override_ide_name", "editor"]),
+            (12, 1, "language_server", ["/opt/editor/language_server", "antigravity"]),
+        )
+        self.assertFalse(any(p.agent for p in processes.values()))
 
     def test_reused_pid_has_a_different_unit_identity(self):
         p = policy.Process

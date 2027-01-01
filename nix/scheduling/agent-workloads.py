@@ -31,6 +31,18 @@ def basename(value):
     return name
 
 
+def antigravity(comm, argv):
+    """Antigravity's agent, or the server it runs for the app's side panels.
+
+    The agent starts every terminal command itself, each on its own pty. Other
+    editors have a language_server too, and Antigravity's windows, GPU process
+    and side-panel server are all called antigravity-app.
+    """
+    if comm == "language_server":
+        return (b"--override_ide_name", b"antigravity") in zip(argv, argv[1:])
+    return comm == "antigravity-app" and any(b"/antigravity/lib/node_modules/sidecar_sdk/" in a for a in argv[1:2])
+
+
 def snapshot():
     processes = {}
     for path in Path("/proc").iterdir():
@@ -51,6 +63,8 @@ def snapshot():
                 agent = agent or any(n in AGENTS for n in names)
                 if not agent:
                     agent = any(b"/gemini-cli/" in a or b"/claude-code/" in a or b"/oh-my-pi/" in a for a in argv[:2])
+            elif comm in {"language_server", "antigravity-app"}:
+                agent = antigravity(comm, (path / "cmdline").read_bytes().split(b"\0"))
             processes[int(path.name)] = Process(int(path.name), int(fields[1]), int(fields[19]), agent)
         except (OSError, ValueError, IndexError):
             continue
