@@ -6,7 +6,7 @@ fn legacy() -> Contract {
     serde_json::from_value(json!({
         "mode":"legacy", "devices":["/dev/vdb"], "rootUuid":"11111111-2222-4333-8444-555555555555",
         "bootPath": "/boot", "configurationLimit":100, "efiMountPoint":"/boot", "grub":"/nix/store/grub",
-        "extraConfig":"", "extraPerEntryConfig":"",
+        "extraConfig":"", "extraPerEntryConfig":"", "extraEntries":"",
         "grubName":"grub","grubVersion":"2.12", "target":"i386-pc","args":[], "forceInstall":true,
         "renderer":"/nix/store/renderer", "program":"/nix/store/program", "utilLinux":"/nix/store/util/bin"
     })).unwrap()
@@ -100,6 +100,10 @@ fn managed_menu_allows_serial_setup_but_no_selection_or_entry_scripts() {
     }
     c.extra_per_entry_config = "set root=(hd1)".into();
     assert!(c.validate().is_err());
+    // NixOS appends extraEntries as a top-level script even when ordered last.
+    let mut custom = legacy();
+    custom.extra_entries = "set default=1\nmenuentry 'Other' {}".into();
+    assert!(custom.validate().is_err());
 }
 
 #[test]

@@ -129,7 +129,6 @@ in
           !managed
           || (
             toString grub.default == "0"
-            && !grub.extraEntriesBeforeNixOS
             && !config.virtualisation.xen.enable
             && grub.configurationLimit > 0
             && grub.fsIdentifier != "label"
@@ -163,6 +162,7 @@ in
             configurationLimit
             extraConfig
             extraPerEntryConfig
+            extraEntries
             ;
           efiMountPoint = if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint;
           renderer = toString config.system.build.installBootLoader.renderer;

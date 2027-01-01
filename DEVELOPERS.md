@@ -1890,7 +1890,8 @@ native configuration
 machine to an unguarded installer. Changing that policy is an administrator
 migration. Repeated mirror paths cannot share one state directory. To keep
 the verified default, managed `extraConfig` supports plain serial and
-terminal input/output commands only. Leave `extraPerEntryConfig` empty. If an external writer changes the embedded loader without
+terminal input/output commands only. Leave `extraPerEntryConfig` and
+`extraEntries` empty. If an external writer changes the embedded loader without
 updating `/boot/grub/state`, force a verified reinstall with
 `NIXOS_INSTALL_BOOTLOADER=1` when returning to the managed provider.
 

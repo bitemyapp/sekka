@@ -41,6 +41,7 @@ struct Contract {
     configuration_limit: usize,
     extra_config: String,
     extra_per_entry_config: String,
+    extra_entries: String,
     devices: Vec<String>,
     grub: PathBuf,
     grub_name: String,
@@ -101,8 +102,10 @@ impl Contract {
             "managed GRUB requires /boot. For a custom boot path, review the disk layout and set calamares.grubOnBootDisk = false to explicitly use native NixOS GRUB"
         );
         ensure!(
-            self.extra_config.lines().all(console_line) && self.extra_per_entry_config.is_empty(),
-            "managed GRUB accepts only serial, terminal_input and terminal_output commands in extraConfig and requires empty extraPerEntryConfig. For custom scripts, review the disk layout and set calamares.grubOnBootDisk = false to use native NixOS GRUB"
+            self.extra_config.lines().all(console_line)
+                && self.extra_per_entry_config.is_empty()
+                && self.extra_entries.is_empty(),
+            "managed GRUB accepts only serial, terminal_input and terminal_output commands in extraConfig and requires empty extraPerEntryConfig and extraEntries. For custom scripts, review the disk layout and set calamares.grubOnBootDisk = false to use native NixOS GRUB"
         );
         for path in [&self.grub, &self.renderer, &self.program, &self.util_linux] {
             ensure!(
