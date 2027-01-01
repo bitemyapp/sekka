@@ -4,13 +4,16 @@
 //! The commit handling and popup grab follow anvil's (smithay, MIT
 //! licence: Copyright (c) 2017 Victor Berger and Victor Brekenfeld).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
 use aizome_ipc::Event;
-use smithay::backend::renderer::utils::{Buffer, on_commit_buffer_handler, with_renderer_surface_state};
+use smithay::backend::renderer::utils::{
+    Buffer, RendererSurfaceStateUserData, on_commit_buffer_handler, with_renderer_surface_state,
+};
+use smithay::backend::renderer::{BufferType, buffer_type};
 use smithay::desktop::{
     LayerSurface, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab, PopupUngrabStrategy, Window,
     WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords, layer_map_for_output,
@@ -26,12 +29,12 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource, Weak};
+use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, add_blocker,
-    add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, with_states,
+    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
+    add_blocker, add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, with_states, with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::input_method::InputMethodSeat;
@@ -62,24 +65,20 @@ impl BufferHandler for State {
     }
 }
 
-/// One hold per copied attachment, including when several surfaces share a buffer.
-type ShmHolds = Vec<(Weak<WlSurface>, Buffer)>;
+/// Holds for one wl_buffer. Index the current attachments by surface so a
+/// shared buffer needs no search through the other attachments on commit.
+#[derive(Default)]
+struct ShmHolds {
+    active: HashMap<ObjectId, Buffer>,
+    // After replacement, detach or surface destruction, dropping one of
+    // these clones sends a release. Save it for the next copy of this buffer.
+    detached: Vec<Buffer>,
+}
 
 #[derive(Default)]
 pub(crate) struct ShmReleases {
     held: HashMap<ObjectId, ShmHolds>,
     retired: Option<ShmHolds>,
-}
-
-/// Whether `surface` still owns the exact Smithay `Buffer` clone `held`.
-fn still_on_surface(surface: &Weak<WlSurface>, held: &Buffer) -> bool {
-    let Ok(surface) = surface.upgrade() else {
-        return false;
-    };
-    with_renderer_surface_state(&surface, |state| {
-        state.buffer().is_some_and(|cur| std::ptr::eq::<WlBuffer>(&**cur, &**held))
-    })
-    .unwrap_or(false)
 }
 
 impl ShmReleases {
@@ -101,19 +100,58 @@ impl ShmReleases {
         self.retired = None;
     }
 
-    /// Reattaching a current wl_buffer keeps the same Smithay Buffer.
-    /// Remove the hold while the renderer still owns it, so Smithay can
-    /// release this use if the new commit isn't uploaded.
-    fn take_hold(&mut self, shown: &Buffer) -> bool {
+    /// End this surface's previous use before Smithay updates its buffer.
+    /// Returns whether we already released that use.
+    fn end_use(&mut self, surface: &WlSurface, shown: &Buffer, reattached: bool) -> bool {
         let Entry::Occupied(mut entry) = self.held.entry(shown.id()) else { return false };
-        let Some(i) = entry.get().iter().position(|(_, b)| std::ptr::eq::<WlBuffer>(&**b, &**shown)) else {
-            return false;
-        };
-        entry.get_mut().swap_remove(i);
-        if entry.get().is_empty() {
+        let holds = entry.get_mut();
+        let Some(hold) = holds.active.remove(&surface.id()) else { return false };
+        if !reattached {
+            holds.detached.push(hold);
+        } else if holds.active.is_empty() && holds.detached.is_empty() {
             entry.remove();
         }
+        // On reattachment Smithay keeps the same Buffer. Dropping the hold
+        // while it still owns a clone lets it release an uncopied reuse.
         true
+    }
+
+    /// Visit each assignment once, before on_commit_buffer_handler consumes
+    /// it. A detach or a non-SHM replacement can also end a copied use.
+    fn prepare(&mut self, root: &WlSurface, software: bool) -> (Vec<WlSurface>, HashSet<ObjectId>) {
+        let mut fresh = Vec::new();
+        let mut owed = HashSet::new();
+        with_surface_tree_upward(
+            root,
+            (),
+            |_, _, _| TraversalAction::DoChildren(()),
+            |surface, states, _| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                let next = match &attrs.current().buffer {
+                    Some(BufferAssignment::NewBuffer(b)) => Some(b),
+                    Some(BufferAssignment::Removed) => None,
+                    None => return,
+                };
+                let upload = !software && next.is_some_and(|b| matches!(buffer_type(b), Some(BufferType::Shm)));
+                if upload {
+                    fresh.push(surface.clone());
+                }
+                // The tree walk already holds the surface lock.
+                if let Some(renderer) = states.data_map.get::<RendererSurfaceStateUserData>()
+                    && let Some(shown) = renderer.lock().unwrap().buffer()
+                {
+                    let reattached = next.is_some_and(|b| shown == b);
+                    let released = self.end_use(surface, shown, reattached);
+                    if upload && reattached && !released {
+                        // A successful upload's new hold would swallow the
+                        // release Smithay still owes for an uncopied use.
+                        owed.insert(surface.id());
+                    }
+                }
+            },
+            |_, _, _| true,
+        );
+        (fresh, owed)
     }
 
     /// Sends the one `wl_buffer.release` of a commit whose pixels are in a
@@ -130,17 +168,15 @@ impl ShmReleases {
     fn release_copied(&mut self, surface: &WlSurface, buffer: Buffer) {
         debug_assert!(buffer.is_alive());
         let held = self.held.entry(buffer.id()).or_default();
-        // If an earlier use is no longer owned by its surface, dropping our
-        // sole clone emits this commit's release and reclaims the slot. Any
-        // entry still owned by another surface stays held so its own drop
-        // remains suppressed; in that case emit the release directly.
-        if let Some(i) = held.iter().position(|(surf, old)| !still_on_surface(surf, old)) {
-            let (_, orphan) = held.swap_remove(i);
-            drop(orphan);
+        // Smithay has applied all replacements in this tree by now. Dropping
+        // a detached clone sends this copy's release and reclaims the slot.
+        if let Some(old) = held.detached.pop() {
+            drop(old);
         } else {
             buffer.release();
         }
-        held.push((surface.downgrade(), buffer));
+        let old = held.active.insert(surface.id(), buffer);
+        debug_assert!(old.is_none());
     }
 }
 
@@ -193,48 +229,35 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        // Smithay resets the renderer state after this callback.
+        with_renderer_surface_state(surface, |state| {
+            if let Some(shown) = state.buffer() {
+                self.az.shm_releases.end_use(surface, shown, false);
+            }
+        });
         // Also when its client goes: an idle inhibitor on it stops counting.
         self.drop_idle_inhibitor(surface);
         self.az.popup_surfaces.remove(&surface.id());
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        // A layer surface taking its buffer down leaves its last frame for
+        // the logic to move away (before the buffer is let go).
+        self.ghost_if_unmapping(surface);
+
         // A sync subsurface's state is applied with its parent's commit,
         // which calls this for the child first and then for the parent.
         // Smithay takes the child's buffer only in the parent's call, so
         // upload wl_shm pixels and release their buffers then.
         let software = self.backend.software();
-        let fresh_shm = if self.az.shm_releases.needs_tracking(software) && !is_sync_subsurface(surface) {
-            crate::backend::fresh_shm_surfaces(surface)
+        let (fresh_shm, owed) = if self.az.shm_releases.needs_tracking(software) && !is_sync_subsurface(surface) {
+            self.az.shm_releases.prepare(surface, software)
         } else {
-            Vec::new()
+            Default::default()
         };
-        // A layer surface taking its buffer down leaves its last frame for
-        // the logic to move away (before the buffer is let go).
-        self.ghost_if_unmapping(surface);
-        // Without a hold, Smithay still owes the previous use a release
-        // that a successful upload's new hold would swallow.
-        let mut owed = Vec::new();
-        for surface in &fresh_shm {
-            let attached = with_states(surface, |states| {
-                match states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref() {
-                    Some(BufferAssignment::NewBuffer(buffer)) => Some(buffer.id()),
-                    _ => None,
-                }
-            });
-            with_renderer_surface_state(surface, |state| {
-                let Some(shown) = state.buffer().filter(|shown| Some(shown.id()) == attached) else {
-                    return;
-                };
-                let released = self.az.shm_releases.take_hold(shown);
-                if !software && !released {
-                    owed.push(surface.id());
-                }
-            });
-        }
         on_commit_buffer_handler::<Self>(surface);
         self.backend.early_import(surface);
-        if !software && !fresh_shm.is_empty() {
+        if !fresh_shm.is_empty() {
             for (copied_surface, buffer) in self.backend.import_shm(surface, &fresh_shm) {
                 // A sync subsurface may have committed and destroyed this
                 // buffer before its parent applies the commit. Its destroy
@@ -1048,13 +1071,12 @@ mod tests {
     use super::*;
     use smithay::reexports::wayland_server::Display;
 
-    // These tests only need Smithay Buffer identity. Null resources have
-    // no client to notify when the last clone drops.
-    fn attachment() -> (Weak<WlSurface>, Buffer) {
+    // Null resources have no client to notify when the last clone drops.
+    fn attachment() -> (WlSurface, Buffer) {
         let display = Display::<()>::new().unwrap();
         let surface = WlSurface::from_id(&display.handle(), ObjectId::null()).unwrap();
         let buffer = WlBuffer::from_id(&display.handle(), ObjectId::null()).unwrap();
-        (surface.downgrade(), Buffer::with_implicit(buffer))
+        (surface, Buffer::with_implicit(buffer))
     }
 
     #[test]
@@ -1062,22 +1084,41 @@ mod tests {
         let mut releases = ShmReleases::default();
         let (surface, shown) = attachment();
         assert!(releases.needs_tracking(false));
-        releases.held.insert(shown.id(), vec![(surface, shown.clone())]);
+        releases.held.entry(shown.id()).or_default().active.insert(surface.id(), shown.clone());
         assert!(releases.needs_tracking(true), "the first pixman commit must still check for a GLES hold");
-        assert!(releases.take_hold(&shown));
+        assert!(releases.end_use(&surface, &shown, true));
         assert!(!releases.needs_tracking(true));
+    }
+
+    #[test]
+    fn detached_hold_survives_an_uncopied_reuse_on_the_same_surface() {
+        let mut releases = ShmReleases::default();
+        let (surface, shown) = attachment();
+        releases.held.entry(shown.id()).or_default().active.insert(surface.id(), shown.clone());
+        assert!(releases.end_use(&surface, &shown, false));
+        // A later attachment of the same wl_buffer was skipped. Its release
+        // is still owed even though a detached clone exists for this pair.
+        let skipped = Buffer::with_implicit((*shown).clone());
+        assert!(!releases.end_use(&surface, &skipped, true));
+        let holds = &releases.held[&shown.id()];
+        assert!(holds.active.is_empty());
+        assert_eq!(holds.detached.len(), 1);
     }
 
     #[test]
     fn only_the_last_destroyed_buffer_waits_for_dispatch_to_finish() {
         let mut releases = ShmReleases::default();
-        // Two destroys in a single dispatch. The second buffer was shared.
+        // Two destroys in a single dispatch. The second buffer also had
+        // a detached attachment.
         for count in 1..=2 {
             let (surface, buffer) = attachment();
-            releases.held.insert(buffer.id(), vec![(surface, buffer.clone()); count]);
+            let holds = releases.held.entry(buffer.id()).or_default();
+            holds.active.insert(surface.id(), buffer.clone());
+            holds.detached = vec![buffer.clone(); count - 1];
             releases.retire(&buffer);
             assert!(releases.held.is_empty());
-            assert_eq!(releases.retired.as_ref().map(Vec::len), Some(count));
+            let retired = releases.retired.as_ref().unwrap();
+            assert_eq!(retired.active.len() + retired.detached.len(), count);
         }
         releases.finish_dispatch();
         assert!(releases.retired.is_none());

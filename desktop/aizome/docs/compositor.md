@@ -201,10 +201,14 @@ Notes for client authors:
   surface is destroyed; attached several times in a row, it gets one
   release for them all. Smithay's own release on replacement would be a
   second one for an uploaded commit, so `ShmReleases` holds it back for
-  each attachment, even when surfaces share a buffer. Reattaching a
-  still-current buffer clears its previous hold while Smithay still owns
-  it. Smithay can then release the new use when it ends, even if the
-  parent is unmapped or a GPU change switched the renderer to pixman.
+  each attachment, even when surfaces share a buffer. Each buffer's
+  active holds are indexed by surface ID. When a surface drops its
+  attachment, its hold moves to a separate list. The next copy of that
+  buffer can drop one such hold to send its release without inspecting
+  any other surface. Reattaching a still-current buffer clears its
+  previous hold while Smithay still owns it. Smithay can then release
+  the new use when it ends, even if the parent is unmapped or a GPU
+  change switched the renderer to pixman.
   If the next reattachment is uploaded, Aizome sends any outstanding
   release along with the new one.
   A buffer destroyed before a synchronized parent applies its commit can

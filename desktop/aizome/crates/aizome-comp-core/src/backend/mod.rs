@@ -477,31 +477,6 @@ where
     Ok(Capture { width: size.w as u32, height: size.h as u32, rgba })
 }
 
-/// The surfaces of this tree whose commit is about to make a `wl_shm` buffer
-/// current (call before `on_commit_buffer_handler`, which takes it).
-pub fn fresh_shm_surfaces(surface: &WlSurface) -> Vec<WlSurface> {
-    use smithay::backend::renderer::{BufferType, buffer_type};
-    use smithay::wayland::compositor::{
-        BufferAssignment, SurfaceAttributes, TraversalAction, with_surface_tree_upward,
-    };
-    let mut fresh = Vec::new();
-    with_surface_tree_upward(
-        surface,
-        (),
-        |_, _, _| TraversalAction::DoChildren(()),
-        |surface, states, _| {
-            if let Some(BufferAssignment::NewBuffer(b)) =
-                states.cached_state.get::<SurfaceAttributes>().current().buffer.as_ref()
-                && matches!(buffer_type(b), Some(BufferType::Shm))
-            {
-                fresh.push(surface.clone());
-            }
-        },
-        |_, _, _| true,
-    );
-    fresh
-}
-
 /// Uploads a surface tree's textures into `renderer` ahead of redraw, and
 /// returns the `(surface, Buffer)` pairs of the `fresh` surfaces that are in
 /// them now. The import's `Ok` doesn't say: Smithay leaves out what is under
