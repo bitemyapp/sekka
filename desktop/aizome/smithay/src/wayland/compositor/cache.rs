@@ -81,6 +81,11 @@ impl<T: Default> Default for CachedState<T> {
 }
 
 impl<T> CachedState<T> {
+    /// Drop outstanding snapshots here, while it is safe to send events.
+    pub(super) fn discard_cached(&mut self) {
+        self.cache.clear();
+    }
+
     /// Access the current state for `T`
     pub fn current(&mut self) -> &mut T {
         &mut self.current
@@ -191,6 +196,13 @@ impl MultiCache {
         self.caches
             .iter()
             .any(|c| (**c).as_any().is::<Mutex<CachedState<T>>>())
+    }
+
+    /// Only the subsurface position is double-buffered on the parent.
+    /// A parent commit must not promote a child's pending wl_surface state.
+    pub(super) fn commit_subsurface_position(&self, id: Serial, dh: &DisplayHandle) {
+        self.find_or_insert::<super::SubsurfaceCachedState>()
+            .commit(Some(id), dh);
     }
 
     /// Commits the pending state, invoking Cacheable::commit()

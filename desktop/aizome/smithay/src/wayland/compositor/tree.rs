@@ -148,11 +148,11 @@ impl PrivateSurfaceData {
         }
         let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
         if let Some(BufferAssignment::NewBuffer(buffer)) = guard.current().buffer.take() {
-            buffer.release();
-        };
-        if let Some(BufferAssignment::NewBuffer(buffer)) = guard.pending().buffer.take() {
-            buffer.release();
-        };
+            buffer.release_untracked();
+        }
+        guard.discard_cached();
+        // No wl_surface.commit, no wl_buffer.release.
+        guard.pending().buffer = None;
 
         let hooks = my_data.destruction_hooks.clone();
         // don't hold the mutex while the hooks are invoked
@@ -268,7 +268,10 @@ impl PrivateSurfaceData {
         }
 
         let current_txid = my_data.current_txid;
-        my_data.public_data.cached_state.commit(Some(current_txid), dh);
+        my_data
+            .public_data
+            .cached_state
+            .commit_subsurface_position(current_txid, dh);
         my_data
             .pending_transaction
             .insert_state(surface.clone(), current_txid);

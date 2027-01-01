@@ -110,7 +110,7 @@ struct PixmanDmabufMapping {
 #[derive(Debug)]
 struct PixmanImageInner {
     #[cfg(feature = "wayland_frontend")]
-    buffer: Option<wl_buffer::WlBuffer>,
+    buffer: Option<crate::wayland::compositor::AttachedBuffer>,
     dmabuf: Option<PixmanDmabufMapping>,
     image: Mutex<Image<'static, 'static>>,
     _flipped: bool, /* TODO: What about flipped textures? */
@@ -131,7 +131,7 @@ impl PixmanImage {
 
         Ok(TextureAccessor {
             #[cfg(feature = "wayland_frontend")]
-            buffer: self.0.buffer.clone(),
+            buffer: self.0.buffer.as_deref(),
             image: &self.0.image,
             _guard: guard,
         })
@@ -181,7 +181,7 @@ impl Drop for DmabufReadGuard {
 
 struct TextureAccessor<'l> {
     #[cfg(feature = "wayland_frontend")]
-    buffer: Option<wl_buffer::WlBuffer>,
+    buffer: Option<&'l wl_buffer::WlBuffer>,
     image: &'l Mutex<Image<'static, 'static>>,
     _guard: Option<DmabufReadGuard>,
 }
@@ -1156,7 +1156,8 @@ impl ImportMemWl for PixmanRenderer {
             std::result::Result::<_, PixmanError>::Ok(image)
         })??;
         Ok(PixmanTexture(PixmanImage(Arc::new(PixmanImageInner {
-            buffer: Some(buffer.clone()),
+            // A cloned texture can outlive both the surface and its render element.
+            buffer: Some(crate::wayland::compositor::AttachedBuffer::alias(buffer)),
             dmabuf: None,
             image: Mutex::new(image),
             _flipped: false,

@@ -9,8 +9,8 @@ use crate::{
     wayland::{
         compositor::{
             self, add_destruction_hook, is_sync_subsurface, with_surface_tree_downward,
-            with_surface_tree_upward, BufferAssignment, Damage, RectangleKind, SubsurfaceCachedState,
-            SurfaceAttributes, SurfaceData, TraversalAction,
+            with_surface_tree_upward, AttachedBuffer, BufferAssignment, Damage, RectangleKind,
+            SubsurfaceCachedState, SurfaceAttributes, SurfaceData, TraversalAction,
         },
         viewporter,
     },
@@ -42,7 +42,7 @@ pub struct RendererSurfaceState {
     pub(crate) buffer_scale: i32,
     pub(crate) buffer_transform: Transform,
     pub(crate) buffer_has_alpha: Option<bool>,
-    pub(crate) buffer: Option<Buffer>,
+    buffer: SurfaceBuffer,
     pub(crate) damage: DamageBag<i32, BufferCoord>,
     pub(crate) renderer_seen: HashMap<ErasedContextId, CommitCounter>,
     pub(crate) textures: HashMap<ErasedContextId, Box<dyn Any>>,
@@ -56,9 +56,19 @@ pub struct RendererSurfaceState {
 unsafe impl Send for RendererSurfaceState {}
 unsafe impl Sync for RendererSurfaceState {}
 
+#[derive(Default, Debug)]
+enum SurfaceBuffer {
+    #[default]
+    Unmapped,
+    Retained(Buffer),
+    // The renderer owns all pixels. Never offer the old wl_buffer for
+    // reimport, direct scanout, or a software cursor-plane copy.
+    CopiedShm,
+}
+
 #[derive(Debug)]
 struct InnerBuffer {
-    buffer: WlBuffer,
+    buffer: AttachedBuffer,
     #[cfg(feature = "backend_drm")]
     acquire_point: Option<DrmSyncPoint>,
     #[cfg(feature = "backend_drm")]
@@ -68,7 +78,7 @@ struct InnerBuffer {
 impl Drop for InnerBuffer {
     #[inline]
     fn drop(&mut self) {
-        self.buffer.release();
+        self.buffer.release_untracked();
         #[cfg(feature = "backend_drm")]
         if let Some(release_point) = &self.release_point {
             if let Err(err) = release_point.signal() {
@@ -87,6 +97,10 @@ pub struct Buffer {
 impl Buffer {
     /// Create a buffer with implicit sync
     pub fn with_implicit(buffer: WlBuffer) -> Self {
+        Self::from_attachment(AttachedBuffer::pending(buffer).commit())
+    }
+
+    fn from_attachment(buffer: AttachedBuffer) -> Self {
         Self {
             inner: Arc::new(InnerBuffer {
                 buffer,
@@ -103,7 +117,7 @@ impl Buffer {
     pub fn with_explicit(buffer: WlBuffer, acquire_point: DrmSyncPoint, release_point: DrmSyncPoint) -> Self {
         Self {
             inner: Arc::new(InnerBuffer {
-                buffer,
+                buffer: AttachedBuffer::pending(buffer).commit(),
                 acquire_point: Some(acquire_point),
                 release_point: Some(release_point),
             }),
@@ -129,24 +143,77 @@ impl std::ops::Deref for Buffer {
 impl PartialEq<WlBuffer> for Buffer {
     #[inline]
     fn eq(&self, other: &WlBuffer) -> bool {
-        self.inner.buffer == *other
+        *self.inner.buffer == *other
     }
 }
 
 impl PartialEq<WlBuffer> for &Buffer {
     #[inline]
     fn eq(&self, other: &WlBuffer) -> bool {
-        self.inner.buffer == *other
+        *self.inner.buffer == *other
+    }
+}
+
+mod sealed {
+    pub trait CopiesShm {}
+
+    #[cfg(feature = "renderer_gl")]
+    impl CopiesShm for crate::backend::renderer::gles::GlesRenderer {}
+
+    #[cfg(feature = "renderer_multi")]
+    use crate::backend::renderer::multigpu::{ApiDevice, GraphicsApi, MultiRenderer};
+
+    #[cfg(feature = "renderer_multi")]
+    impl<R: GraphicsApi, T: GraphicsApi> CopiesShm for MultiRenderer<'_, '_, R, T> where
+        <R::Device as ApiDevice>::Renderer: CopiesShm
+    {
+    }
+}
+
+/// An SHM import that leaves no references to the client's pixels.
+/// Only renderers audited here can implement this. Pixman aliases SHM.
+pub trait CopyShm: sealed::CopiesShm + crate::backend::renderer::ImportMemWl {}
+impl<R: sealed::CopiesShm + crate::backend::renderer::ImportMemWl> CopyShm for R {}
+
+/// A single opportunity to replace client storage with an independent
+/// texture. Dropping this request or failing to import retains the buffer.
+#[derive(Debug)]
+pub struct ShmUpload<'a> {
+    buffer: &'a WlBuffer,
+    states: &'a SurfaceData,
+    damage: &'a DamageBag<i32, BufferCoord>,
+    renderer_seen: &'a mut HashMap<ErasedContextId, CommitCounter>,
+    textures: &'a mut HashMap<ErasedContextId, Box<dyn Any>>,
+}
+
+impl ShmUpload<'_> {
+    /// Copy into the context that will draw the surface. After success,
+    /// other contexts cannot import this commit from client storage.
+    pub fn copy<R: CopyShm>(self, renderer: &mut R) -> Result<(), R::Error>
+    where
+        R::TextureId: 'static,
+    {
+        let context = renderer.context_id().erased();
+        let damage = self
+            .damage
+            .damage_since(self.renderer_seen.get(&context).copied());
+        // Empty damage requests a full upload from the GLES SHM importer.
+        let texture =
+            renderer.import_shm_buffer(self.buffer, Some(self.states), damage.as_deref().unwrap_or(&[]))?;
+        self.textures.insert(context.clone(), Box::new(texture));
+        self.renderer_seen.insert(context, self.damage.current_commit());
+        Ok(())
     }
 }
 
 impl RendererSurfaceState {
     #[profiling::function]
-    pub(crate) fn update_buffer(&mut self, states: &SurfaceData) {
+    fn update_buffer(&mut self, states: &SurfaceData, visible: bool, upload: &mut impl FnMut(ShmUpload<'_>)) {
+        let mut new_shm = None;
         #[cfg(feature = "backend_drm")]
-        let mut guard = states.cached_state.get::<DrmSyncobjCachedState>();
+        let mut syncobj_guard = states.cached_state.get::<DrmSyncobjCachedState>();
         #[cfg(feature = "backend_drm")]
-        let syncobj_state = guard.current();
+        let syncobj_state = syncobj_guard.current();
 
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
         let attrs = guard.current();
@@ -165,8 +232,10 @@ impl RendererSurfaceState {
                 self.buffer_scale = attrs.buffer_scale;
                 self.buffer_transform = attrs.buffer_transform.into();
 
-                if !self.buffer.as_ref().is_some_and(|b| b == buffer) {
-                    self.buffer = Some(Buffer {
+                if buffer.is_shm() {
+                    new_shm = Some(buffer);
+                } else if !self.buffer().is_some_and(|b| b == *buffer) {
+                    self.buffer = SurfaceBuffer::Retained(Buffer {
                         inner: Arc::new(InnerBuffer {
                             buffer,
                             #[cfg(feature = "backend_drm")]
@@ -258,6 +327,39 @@ impl RendererSurfaceState {
                 self.opaque_regions = opaque_regions;
             }
         }
+
+        // Release the attribute locks before calling into a renderer.
+        drop(guard);
+        #[cfg(feature = "backend_drm")]
+        drop(syncobj_guard);
+
+        // Try the new attachment on the stack before allocating a shared
+        // renderer buffer. Also offer a previously hidden child on remap.
+        let candidate = new_shm.as_ref().or_else(|| match &self.buffer {
+            SurfaceBuffer::Retained(buffer) if buffer.inner.buffer.is_shm() => Some(&buffer.inner.buffer),
+            _ => None,
+        });
+        if let Some(buffer) = candidate.filter(|_| visible && self.textures.is_empty()) {
+            upload(ShmUpload {
+                buffer,
+                states,
+                damage: &self.damage,
+                renderer_seen: &mut self.renderer_seen,
+                textures: &mut self.textures,
+            });
+            // Only ShmUpload::copy can populate the empty cache here.
+            if !self.textures.is_empty() {
+                self.buffer = SurfaceBuffer::CopiedShm;
+                return;
+            }
+        }
+        if let Some(buffer) = new_shm {
+            // Overlapping reads of the same client storage can share the
+            // existing renderer handle. Dropping this read leaves it busy.
+            if !self.buffer().is_some_and(|held| held == *buffer) {
+                self.buffer = SurfaceBuffer::Retained(Buffer::from_attachment(buffer));
+            }
+        }
     }
 
     /// Get the current commit position of this surface
@@ -311,10 +413,27 @@ impl RendererSurfaceState {
         self.surface_view.map(|view| view.dst)
     }
 
-    /// Get the attached buffer.
-    /// Can be used to check if surface is mapped
+    /// Whether this surface has content, including an independent SHM copy.
+    pub fn is_mapped(&self) -> bool {
+        !matches!(self.buffer, SurfaceBuffer::Unmapped)
+    }
+
+    /// Whether the current content came from wl_shm.
+    pub fn is_shm(&self) -> bool {
+        match &self.buffer {
+            SurfaceBuffer::Unmapped => false,
+            SurfaceBuffer::CopiedShm => true,
+            SurfaceBuffer::Retained(buffer) => buffer.inner.buffer.is_shm(),
+        }
+    }
+
+    /// Get the client storage, if still retained. Use [Self::is_mapped]
+    /// to check for surface content.
     pub fn buffer(&self) -> Option<&Buffer> {
-        self.buffer.as_ref()
+        match &self.buffer {
+            SurfaceBuffer::Retained(buffer) => Some(buffer),
+            _ => None,
+        }
     }
 
     /// Gets a reference to the texture for the specified renderer context
@@ -347,7 +466,7 @@ impl RendererSurfaceState {
 
     fn reset(&mut self) {
         self.buffer_dimensions = None;
-        self.buffer = None;
+        self.buffer = SurfaceBuffer::Unmapped;
         self.textures.clear();
         self.damage.reset();
         self.surface_view = None;
@@ -367,13 +486,23 @@ impl RendererSurfaceState {
 /// become usable for surfaces handled this way.
 #[profiling::function]
 pub fn on_commit_buffer_handler<D: 'static>(surface: &WlSurface) {
+    on_commit_buffer_handler_with_shm::<D>(surface, |_| {});
+}
+
+/// Like [on_commit_buffer_handler], offering mapped SHM reads to a single
+/// drawing context. The callback runs under the surface lock and must not
+/// re-enter the surface tree. Descendants of unmapped surfaces keep their
+/// reads until a later commit maps the tree or replaces their content.
+pub fn on_commit_buffer_handler_with_shm<D: 'static>(
+    surface: &WlSurface,
+    mut upload: impl FnMut(ShmUpload<'_>),
+) {
     if !is_sync_subsurface(surface) {
         let mut new_surfaces = Vec::new();
         with_surface_tree_upward(
             surface,
-            (),
-            |_, _, _| TraversalAction::DoChildren(()),
-            |surf, states, _| {
+            true,
+            |surf, states, visible| {
                 if states
                     .data_map
                     .insert_if_missing_threadsafe(|| Mutex::new(RendererSurfaceState::default()))
@@ -386,8 +515,10 @@ pub fn on_commit_buffer_handler<D: 'static>(surface: &WlSurface) {
                     .unwrap()
                     .lock()
                     .unwrap();
-                data.update_buffer(states);
+                data.update_buffer(states, *visible, &mut upload);
+                TraversalAction::DoChildren(*visible && data.is_mapped())
             },
+            |_, _, _| {},
             |_, _, _| true,
         );
         for surf in &new_surfaces {
@@ -503,7 +634,7 @@ where
         let last_commit = data.renderer_seen.get(&context_id);
         let buffer_damage = data.damage_since(last_commit.copied());
         if let Entry::Vacant(e) = data.textures.entry(context_id.clone()) {
-            if let Some(buffer) = data.buffer.as_ref() {
+            if let SurfaceBuffer::Retained(buffer) = &data.buffer {
                 // There is no point in importing a single pixel buffer
                 if matches!(
                     crate::backend::renderer::buffer_type(buffer),

@@ -179,7 +179,64 @@ pub enum BufferAssignment {
     /// The surface no longer has a buffer attached to it
     Removed,
     /// A new buffer has been attached
-    NewBuffer(wl_buffer::WlBuffer),
+    NewBuffer(AttachedBuffer),
+}
+
+/// A pending attachment or a committed read. Moving the attachment also
+/// moves responsibility for its SHM release. Merely attaching never arms it.
+#[derive(Debug)]
+pub struct AttachedBuffer(Attachment);
+
+#[derive(Debug)]
+enum Attachment {
+    Raw(wl_buffer::WlBuffer),
+    Shm(super::shm::ShmUse),
+}
+
+impl AttachedBuffer {
+    pub(crate) fn pending(buffer: wl_buffer::WlBuffer) -> Self {
+        Self(Attachment::Raw(buffer))
+    }
+
+    pub(crate) fn commit(self) -> Self {
+        let Attachment::Raw(buffer) = self.0 else {
+            return self;
+        };
+        match super::shm::ShmUse::commit(buffer) {
+            Ok(reader) => Self(Attachment::Shm(reader)),
+            Err(buffer) => Self::pending(buffer),
+        }
+    }
+
+    #[cfg(feature = "renderer_pixman")]
+    pub(crate) fn alias(buffer: &wl_buffer::WlBuffer) -> Self {
+        match super::shm::ShmUse::borrow(buffer) {
+            Some(reader) => Self(Attachment::Shm(reader)),
+            None => Self::pending(buffer.clone()),
+        }
+    }
+
+    pub(crate) fn is_shm(&self) -> bool {
+        matches!(self.0, Attachment::Shm(_))
+    }
+
+    // Non-SHM release follows the original renderer and syncobj paths.
+    pub(crate) fn release_untracked(&self) {
+        if let Attachment::Raw(buffer) = &self.0 {
+            buffer.release();
+        }
+    }
+}
+
+impl std::ops::Deref for AttachedBuffer {
+    type Target = wl_buffer::WlBuffer;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            Attachment::Raw(buffer) => buffer,
+            Attachment::Shm(reader) => reader.buffer(),
+        }
+    }
 }
 
 /// General state associated with a surface

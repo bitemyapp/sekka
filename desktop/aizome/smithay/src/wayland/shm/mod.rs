@@ -113,6 +113,8 @@ use wayland_server::{
 
 mod handlers;
 mod pool;
+mod usage;
+pub(crate) use usage::ShmUse;
 
 use crate::{
     backend::allocator::format::get_bpp,
@@ -477,6 +479,7 @@ type DestructionHook = dyn Fn(&mut dyn Any, &wl_buffer::WlBuffer) + Send + Sync;
 pub struct ShmBufferUserData {
     pub(crate) pool: Arc<Pool>,
     pub(crate) data: BufferData,
+    usage: Mutex<usage::Usage>,
     destruction_hooks: Mutex<Vec<Hook<DestructionHook>>>,
 }
 

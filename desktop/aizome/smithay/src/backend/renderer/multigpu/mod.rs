@@ -268,6 +268,16 @@ impl<A: GraphicsApi> GpuManager<A> {
             return Err(Error::NoDevice(*device));
         }
 
+        // The single-GPU SHM upload path needs no temporary partition.
+        if self.devices.len() == 1 {
+            return Ok(MultiRenderer {
+                render: &mut self.devices[0],
+                target: None,
+                other_renderers: Vec::new(),
+                span: tracing::Span::current(),
+            });
+        }
+
         let (mut render, others) = self
             .devices
             .iter_mut()
@@ -486,7 +496,7 @@ impl<A: GraphicsApi> GpuManager<A> {
                     let data = &mut *data_ref;
                     if data.textures.is_empty() {
                         // Import a new buffer if available
-                        if let Some(buffer) = data.buffer.as_ref() {
+                        if let Some(buffer) = data.buffer() {
                             // We do an optimistic optimization here, so contrary to many much more defensive damage-tracking algorithms,
                             // we only import the most recent set of damage here.
                             // If we need more on rendering - which we cannot know at this point - we will call import_missing later

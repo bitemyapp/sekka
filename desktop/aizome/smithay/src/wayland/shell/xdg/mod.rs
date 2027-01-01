@@ -1610,9 +1610,8 @@ impl ToplevelSurface {
         _dh: &DisplayHandle,
         surface: &wl_surface::WlSurface,
     ) {
-        let has_buffer = crate::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
-            state.buffer().is_some()
-        });
+        let has_buffer =
+            crate::backend::renderer::utils::with_renderer_surface_state(surface, |state| state.is_mapped());
 
         compositor::with_states(surface, |states| {
             let mut guard = states
@@ -2001,9 +2000,8 @@ impl PopupSurface {
         _dh: &DisplayHandle,
         surface: &wl_surface::WlSurface,
     ) {
-        let has_buffer = crate::backend::renderer::utils::with_renderer_surface_state(surface, |state| {
-            state.buffer().is_some()
-        });
+        let has_buffer =
+            crate::backend::renderer::utils::with_renderer_surface_state(surface, |state| state.is_mapped());
 
         compositor::with_states(surface, |states| {
             let mut attributes = states

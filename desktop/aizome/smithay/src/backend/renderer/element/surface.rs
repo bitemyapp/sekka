@@ -170,7 +170,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     kind: Kind,
 
     view: SurfaceView,
-    buffer: Buffer,
+    buffer: Option<Buffer>,
     buffer_scale: i32,
     buffer_transform: Transform,
     buffer_dimensions: Size<i32, BufferCoords>,
@@ -232,9 +232,12 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     where
         R::TextureId: Clone + 'static,
     {
-        let buffer = data.buffer()?.clone();
+        let buffer = data.buffer().cloned();
 
-        let texture = if let Ok(spb) = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer) {
+        let texture = if let Some(spb) = buffer
+            .as_ref()
+            .and_then(|b| crate::wayland::single_pixel_buffer::get_single_pixel_buffer(b).ok())
+        {
             WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
         } else {
             WaylandSurfaceTexture::Texture(data.texture(renderer.context_id())?.clone())
@@ -375,7 +378,7 @@ where
 {
     #[inline]
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
-        Some(UnderlyingStorage::Wayland(&self.buffer))
+        self.buffer.as_ref().map(UnderlyingStorage::Wayland)
     }
 
     #[instrument(level = "trace", skip(frame))]

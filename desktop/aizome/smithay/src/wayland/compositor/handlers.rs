@@ -111,7 +111,10 @@ where
 impl Cacheable for SurfaceAttributes {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         SurfaceAttributes {
-            buffer: self.buffer.take(),
+            buffer: self.buffer.take().map(|assignment| match assignment {
+                BufferAssignment::NewBuffer(buffer) => BufferAssignment::NewBuffer(buffer.commit()),
+                BufferAssignment::Removed => BufferAssignment::Removed,
+            }),
             buffer_delta: self.buffer_delta.take(),
             buffer_scale: self.buffer_scale,
             buffer_transform: self.buffer_transform,
@@ -132,8 +135,8 @@ impl Cacheable for SurfaceAttributes {
                     BufferAssignment::NewBuffer(buffer) => Some(buffer),
                 });
 
-                if Some(&buffer) != new_buffer {
-                    buffer.release();
+                if Some(&*buffer) != new_buffer.map(|b| &**b) {
+                    buffer.release_untracked();
                 }
             }
         }
@@ -205,7 +208,7 @@ where
                     }
 
                     pending.buffer = Some(match buffer {
-                        Some(buffer) => BufferAssignment::NewBuffer(buffer),
+                        Some(buffer) => BufferAssignment::NewBuffer(super::AttachedBuffer::pending(buffer)),
                         None => BufferAssignment::Removed,
                     })
                 });
