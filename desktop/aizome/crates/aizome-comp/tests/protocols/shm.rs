@@ -734,6 +734,121 @@ fn reparent_timed_child_pixman() {
     reparent_timed_child("pixman");
 }
 
+/// A synchronized parent took the child's commit but died before the
+/// toplevel committed. The new parent can pick up that same update.
+fn reparent_after_parent_destroy(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let image = a.buffer(60, 40, 0x22aa44);
+    child.attach(Some(&image), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    parent.commit();
+    old_sub.destroy();
+    parent_sub.destroy();
+    parent.destroy();
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    a.roundtrip();
+    assert_eq!(releases(&image), 0, "the surviving child still owns the image");
+
+    // No second child commit. Its first one must still be reachable.
+    a.surface.commit();
+    a.roundtrip();
+    c.settle();
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the new parent applied the child's image");
+    assert_eq!(releases(&image), current);
+    sub.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&image), 1);
+}
+
+#[test]
+fn reparent_after_parent_destroy_gles() {
+    reparent_after_parent_destroy("gles");
+}
+
+#[test]
+fn reparent_after_parent_destroy_pixman() {
+    reparent_after_parent_destroy("pixman");
+}
+
+/// The first parent is synchronized and still waiting for the toplevel.
+/// Desync moves the child's update out of that dependency, timer included.
+fn reparent_before_parent_submission(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&child, &a.qh, ());
+    let backing = a.buffer(100, 80, 0x333333);
+    let timed = a.buffer(60, 40, 0xaa2244);
+    let next = a.buffer(60, 40, 0x22aa44);
+    c.settle();
+    let delay = Duration::from_secs(1);
+    let sent = Instant::now();
+    delay_commit(&timer, delay);
+    child.attach(Some(&timed), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    parent.attach(Some(&backing), 0, 0);
+    parent.damage_buffer(0, 0, 100, 80);
+    parent.commit();
+
+    old_sub.destroy();
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    sub.set_position(120, 0);
+    sub.set_desync();
+    child.attach(Some(&next), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&timed), 0, "the first commit still waits for its timestamp");
+    assert_eq!(releases(&next), 0, "the next commit must wait behind it");
+    assert_eq!(releases(&backing), current);
+    let (x, y) = (w.geometry.x + 30, w.geometry.y + 20);
+    let img = c.screenshot();
+    assert_px(&img, x, y, rgb(0x333333), "the old parent no longer waits on the child's timer");
+    assert_px(&img, x + 120, y, rgb(0x2266cc), "neither child commit has appeared");
+
+    a.wait("both child commits", |_| releases(&timed) == 1 && releases(&next) == current);
+    assert!(sent.elapsed() >= delay - Duration::from_millis(20), "the second commit bypassed the timestamp");
+    let img = c.screenshot();
+    assert_px(&img, x + 120, y, rgb(0x22aa44), "the second commit appears at the new position");
+    timer.destroy();
+    sub.destroy();
+    child.destroy();
+    parent_sub.destroy();
+    parent.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&timed), 1);
+    assert_eq!(releases(&next), 1);
+    assert_eq!(releases(&backing), 1);
+}
+
+#[test]
+fn reparent_before_parent_submission_gles() {
+    reparent_before_parent_submission("gles");
+}
+
+#[test]
+fn reparent_before_parent_submission_pixman() {
+    reparent_before_parent_submission("pixman");
+}
+
 /// A timer delays a toplevel commit. Cover both reuse of the current
 /// buffer and a buffer seen only by the blocked transaction.
 fn timed_reuse_release(renderer: &str) {

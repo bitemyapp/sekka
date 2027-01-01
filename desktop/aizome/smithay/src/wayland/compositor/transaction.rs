@@ -1,11 +1,10 @@
-// Every surface accumulates its own committed updates and the direct
-// dependencies captured by those commits. A parent takes that transaction
-// by value. Future child commits cannot alter the submitted snapshot.
-// A client's queue orders transactions sharing surfaces and waits for
-// their blockers before applying them. See wl_surface.commit.
+// While synchronized, an update stays on its surface. A parent commit
+// records the serial of its direct dependency. Only submission to the
+// client's queue turns reachable updates into one atomic transaction.
+// This distinction matters if a child moves or desynchronizes first.
 
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -98,28 +97,20 @@ impl Transaction {
         }
     }
 
-    pub(super) fn take_child(&mut self, mut child: Self) {
-        // Move a whole chain in constant time. Draining into a new map
-        // at every level would retain quadratic capacity on deep trees.
-        if self.descendants.is_empty() {
-            self.descendants = child.descendants;
-        } else {
-            for (surface, id) in child.descendants {
-                self.include(surface, id);
-            }
-        }
-        self.include(child.root.0, child.root.1);
-        if self.blockers.is_empty() {
-            self.blockers = child.blockers;
-        } else {
-            self.blockers.append(&mut child.blockers);
-        }
-    }
-
-    fn include(&mut self, surface: Weak<WlSurface>, id: Serial) {
-        let latest = self.descendants.entry(surface).or_insert(id);
+    pub(super) fn include(
+        &mut self,
+        surface: &WlSurface,
+        id: Serial,
+        mut blockers: Vec<Box<dyn Blocker + Send>>,
+    ) {
+        let latest = self.descendants.entry(surface.downgrade()).or_insert(id);
         if *latest < id {
             *latest = id;
+        }
+        if self.blockers.is_empty() {
+            self.blockers = blockers;
+        } else {
+            self.blockers.append(&mut blockers);
         }
     }
 
@@ -184,72 +175,43 @@ impl Transaction {
 // This queue should be per-client
 #[derive(Debug, Default)]
 pub(crate) struct TransactionQueue {
-    transactions: Vec<Transaction>,
+    transactions: VecDeque<Transaction>,
     // we keep the hashset around to reuse allocations
     seen_surfaces: HashSet<u32>,
 }
 
 impl TransactionQueue {
-    pub(crate) fn append(&mut self, t: Transaction) {
-        self.transactions.push(t);
+    pub(super) fn extend(&mut self, transactions: impl IntoIterator<Item = Transaction>) {
+        self.transactions.extend(transactions);
     }
 
     pub(crate) fn take_ready(&mut self) -> Vec<Transaction> {
-        // FIXME: Get rid of this allocation here
-        let mut ready_transactions = Vec::new();
-        // this is a very non-optimized implementation
-        // we just iterate over the queue of transactions, keeping track of which
-        // surface we have seen as they encode transaction dependencies
+        let mut ready = Vec::new();
         self.seen_surfaces.clear();
-        // manually iterate as we're going to modify the Vec while iterating on it
-        let mut i = 0;
-        // the loop will terminate, as at every iteration either i is incremented by 1
-        // or the lenght of self.transactions is reduced by 1.
-        while i < self.transactions.len() {
-            let mut skip = false;
-            // does the transaction have any active blocker?
-            match self.transactions[i].state() {
-                BlockerState::Cancelled => {
-                    // this transaction is cancelled, remove it without further processing
-                    self.transactions.remove(i);
-                    continue;
+        // Visit each entry once. Requeue delayed transactions in order
+        // without shifting the rest of a potentially long timed burst.
+        for _ in 0..self.transactions.len() {
+            let tx = self.transactions.pop_front().unwrap();
+            match tx.state() {
+                BlockerState::Cancelled => continue,
+                BlockerState::Released
+                    if self.seen_surfaces.is_empty()
+                        || !tx
+                            .surfaces()
+                            .any(|s| s.is_alive() && self.seen_surfaces.contains(&s.id().protocol_id())) =>
+                {
+                    ready.push(tx)
                 }
-                BlockerState::Pending => {
-                    skip = true;
+                _ => {
+                    self.seen_surfaces.extend(
+                        tx.surfaces()
+                            .filter(|s| s.is_alive())
+                            .map(|s| s.id().protocol_id()),
+                    );
+                    self.transactions.push_back(tx);
                 }
-                BlockerState::Released => {}
-            }
-            // if not, does this transaction depend on any previous transaction?
-            if !skip {
-                for s in self.transactions[i].surfaces() {
-                    // TODO: is this alive check still needed?
-                    if !s.is_alive() {
-                        continue;
-                    }
-                    if self.seen_surfaces.contains(&s.id().protocol_id()) {
-                        skip = true;
-                        break;
-                    }
-                }
-            }
-
-            if skip {
-                // this transaction is not yet ready and should be skipped, add its surfaces to our
-                // seen list
-                for s in self.transactions[i].surfaces() {
-                    // TODO: is this alive check still needed?
-                    if !s.is_alive() {
-                        continue;
-                    }
-                    self.seen_surfaces.insert(s.id().protocol_id());
-                }
-                i += 1;
-            } else {
-                // this transaction is to be applied, yay!
-                ready_transactions.push(self.transactions.remove(i));
             }
         }
-
-        ready_transactions
+        ready
     }
 }

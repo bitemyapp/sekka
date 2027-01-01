@@ -14,16 +14,49 @@ use super::{
 };
 use std::{
     any::Any,
+    collections::VecDeque,
     fmt,
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard},
 };
 use wayland_server::{
     protocol::{wl_output::Transform, wl_surface::WlSurface},
-    DisplayHandle, Resource,
+    DisplayHandle, Resource, Weak,
 };
 
 type CommitHook = dyn Fn(&mut dyn Any, &DisplayHandle, &WlSurface) + Send + Sync;
 type DestructionHook = dyn Fn(&mut dyn Any, &WlSurface) + Send + Sync;
+
+// A synchronized commit is still independently schedulable until a
+// desynchronized update reaches it. Keep its blockers here, alongside
+// the exact direct-child serials it captured, never a second buffer.
+struct Update {
+    id: Serial,
+    blockers: Vec<Box<dyn Blocker + Send>>,
+    children: Vec<(Weak<WlSurface>, Serial)>,
+    dependent: Option<Weak<WlSurface>>,
+}
+
+impl Update {
+    // Once submitted, the transaction owns its dependencies and blockers
+    // regardless of subsequent changes to synchronization or parentage.
+    fn submit(mut self, root: &WlSurface) -> Transaction {
+        let mut tx = Transaction::new(root, self.id, self.blockers);
+        while let Some((child, through)) = self.children.pop() {
+            let Ok(surface) = child.upgrade() else { continue };
+            let mut data = PrivateSurfaceData::lock_user_data(&surface);
+            while data
+                .synchronized
+                .front()
+                .is_some_and(|update| update.id <= through)
+            {
+                let update = data.synchronized.pop_front().unwrap();
+                tx.include(&surface, update.id, update.blockers);
+                self.children.extend(update.children);
+            }
+        }
+        tx
+    }
+}
 
 /// Node of a subsurface tree, holding some user specified data type U
 /// at each node
@@ -42,9 +75,7 @@ pub struct PrivateSurfaceData {
     parent: Option<WlSurface>,
     children: Vec<WlSurface>,
     public_data: SurfaceData,
-    // One entry per synchronized commit until a parent claims it or
-    // set_desync submits it independently. Keep the usual single entry inline.
-    synchronized: smallvec::SmallVec<[Transaction; 1]>,
+    synchronized: VecDeque<Update>,
     blockers: Vec<Box<dyn Blocker + Send>>,
     current_txid: Serial,
     pre_commit_hooks: Vec<Hook<CommitHook>>,
@@ -284,23 +315,33 @@ impl PrivateSurfaceData {
         // commit our state
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
-        let mut tx = Transaction::new(surface, current_txid, std::mem::take(&mut my_data.blockers));
-        // Each direct child already captured its own dependencies at its
-        // commit. Descending again could take a later grandchild commit.
+        let mut update = Update {
+            id: current_txid,
+            blockers: std::mem::take(&mut my_data.blockers),
+            children: Vec::new(),
+            dependent: None,
+        };
         for child in children {
-            let mut child_data = Self::lock_user_data(&child);
-            if is_sync || child_data.directly_synchronized() {
-                for update in std::mem::take(&mut child_data.synchronized) {
-                    tx.take_child(update);
-                }
+            let mut data = Self::lock_user_data(&child);
+            let Some(latest) = data.synchronized.back_mut() else {
+                continue;
+            };
+            // An earlier dependency still owns this edge until it submits,
+            // dies, or the child independently drains its queue on desync.
+            if latest.dependent.as_ref().is_some_and(Weak::is_alive) {
+                continue;
             }
+            if is_sync {
+                latest.dependent = Some(surface.downgrade());
+            }
+            update.children.push((child.downgrade(), latest.id));
         }
         my_data.current_txid.0 = my_data.current_txid.0.wrapping_add(1);
         if is_sync {
-            my_data.synchronized.push(tx);
+            my_data.synchronized.push_back(update);
         } else {
             drop(my_data);
-            Self::submit(tx, surface, dh, state);
+            Self::submit(std::iter::once(update), surface, dh, state);
         }
     }
 
@@ -313,8 +354,8 @@ impl PrivateSurfaceData {
         state: &mut C,
     ) {
         let updates = std::mem::take(&mut Self::lock_user_data(surface).synchronized);
-        for tx in updates {
-            Self::submit(tx, surface, dh, state);
+        if !updates.is_empty() {
+            Self::submit(updates, surface, dh, state);
         }
         for child in Self::get_children(surface) {
             if !Self::lock_user_data(&child).directly_synchronized() {
@@ -324,7 +365,7 @@ impl PrivateSurfaceData {
     }
 
     fn submit<C: CompositorHandler + 'static>(
-        tx: Transaction,
+        updates: impl IntoIterator<Item = Update>,
         surface: &WlSurface,
         dh: &DisplayHandle,
         state: &mut C,
@@ -333,7 +374,7 @@ impl PrivateSurfaceData {
         let transactions = {
             let mut guard = state.client_compositor_state(&client).queue.lock().unwrap();
             let queue = guard.get_or_insert_with(TransactionQueue::default);
-            queue.append(tx);
+            queue.extend(updates.into_iter().map(|update| update.submit(surface)));
             queue.take_ready()
         };
         // Applying a transaction may re-enter the queue via blocker_cleared.
