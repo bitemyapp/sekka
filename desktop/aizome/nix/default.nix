@@ -69,6 +69,14 @@ let
       # inherit, and the crates.
       ../sukumo/Cargo.toml
       ../sukumo/crates
+      # Forked Smithay compositor library.
+      ../smithay/Cargo.toml
+      ../smithay/build.rs
+      ../smithay/LICENSE.txt
+      ../smithay/README.md
+      ../smithay/test_gbm_bo_create_with_modifiers2.c
+      ../smithay/test_gbm_bo_get_fd_for_plane.c
+      ../smithay/src
       (lib.fileset.maybeMissing ../apps)
       (lib.fileset.maybeMissing ../session)
     ];

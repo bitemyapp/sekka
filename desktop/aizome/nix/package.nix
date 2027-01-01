@@ -24,6 +24,7 @@
   stdenv,
   rustPlatform,
   runCommand,
+  writeShellScript,
   pkg-config,
   makeWrapper,
   ncurses,
@@ -143,6 +144,12 @@ let
     export TZDIR=${tzdata}/share/zoneinfo
   '';
   test = "cargo test --offline --target ${target} --profile release-lto";
+  # Stable rustdoc accepts *any* compiler error for compile_fail,E0308.
+  # As in #290, check the actual error code without changing what Cargo
+  # or the dependencies' build scripts see.
+  checkedRustdoc = writeShellScript "checked-rustdoc" ''
+    RUSTC_BOOTSTRAP=1 exec rustdoc "$@"
+  '';
 
   # Everything the build's commands see, the same for the dependency build
   # and the package's: any difference would make Cargo compile the
@@ -252,7 +259,7 @@ let
       checkPhase = ''
         runHook preCheck
         ${testEnvironment}
-        ${test} --no-run -p aizome-kit --lib
+        ${test} --no-run -p aizome-kit -p aizome-typestate --lib
         ${test} --no-run -p aizome-sys -p aizome-shell -p aizome-hako --lib
         ${test} --no-run -p aizome-chanoma --lib
         ${test} --no-run -p aizome-gamepad -p aizome-sofa -p aizome-greeter --lib
@@ -294,6 +301,8 @@ rustPlatform.buildRustPackage (
       TMPDIR="$sessionTestTmp" AIZOME_TEST_COMPOSITOR="$PWD/target/${target}/release/aizome" \
         ${cargo}/bin/cargo test --offline --target ${target} --release -p aizome-comp-process-tests -- --include-ignored
       ${test} -p aizome-kit --lib
+      # The compile-fail doctests check which transitions Rust rejects.
+      RUSTDOC=${checkedRustdoc} ${test} -p aizome-typestate
       # A successful spawn is not a successful application launch. Gate the
       # shipped shell on process outcomes and its failure/details interface.
       # One run: dependencies built once for all three packages. The screen
@@ -320,6 +329,7 @@ rustPlatform.buildRustPackage (
       mkdir -p $out/share/accountsservice/interfaces
       ln -s ../../dbus-1/interfaces/org.aizome.DisplayScales.xml $out/share/accountsservice/interfaces/org.aizome.DisplayScales.xml
       install -m755 $rel/aizome $out/bin/aizome
+      install -Dm644 smithay/LICENSE.txt $out/share/licenses/aizome/Smithay-MIT.txt
       # The core, the logic it loads, and the std they share.
       install -m644 $rel/libaizome_comp_core.so $rel/libaizome_comp_logic.so $out/lib/aizome/
       install -m644 "$(rustc --print sysroot)"/lib/rustlib/${target}/lib/libstd-*.so $out/lib/aizome/

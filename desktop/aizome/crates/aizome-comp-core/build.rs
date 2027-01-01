@@ -4,9 +4,8 @@
 //!
 //! It covers
 //!
-//! - the sources of every path package the core depends on (this crate,
-//!   aizome-config, aizome-ipc, aizome-theme, Sukumo's crates): their
-//!   `src/`, `build.rs` and `Cargo.toml`;
+//! - every path package the core depends on, including the Smithay fork.
+//!   Hash its `src/`, `build.rs`, `Cargo.toml` and C probes.
 //! - the entries of `Cargo.lock` for every other package in the core's
 //!   dependency closure (name, version, source, checksum);
 //! - `rustc -vV`;
@@ -122,7 +121,7 @@ fn main() {
     for name in &path_packages {
         let Some(dir) = package_dir(&workspace, name) else {
             panic!(
-                "aizome-comp-core: can't find the path package {name} (looked in [patch.crates-io], crates/, sukumo/crates/ and apps/)"
+                "aizome-comp-core: can't find the path package {name} (looked in [patch.crates-io], the workspace root, crates/, sukumo/crates/ and apps/)"
             );
         };
         sources.update(name.as_bytes());
@@ -130,13 +129,23 @@ fn main() {
         for f in ["Cargo.toml", "build.rs"] {
             let p = dir.join(f);
             if p.is_file() {
+                println!("cargo:rerun-if-changed={}", p.display());
                 files.push(p);
+            }
+        }
+        // Smithay's build script sets Rust cfgs from its GBM probes.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|ext| ext == "c" || ext == "h") && p.is_file() {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                    files.push(p);
+                }
             }
         }
         collect(&dir.join("src"), &mut files);
         files.sort();
         println!("cargo:rerun-if-changed={}", dir.join("src").display());
-        println!("cargo:rerun-if-changed={}", dir.join("Cargo.toml").display());
         let mut this = Sha256::new();
         for f in files {
             let rel = f.strip_prefix(&dir).unwrap_or(&f);
@@ -226,7 +235,7 @@ fn closure(packages: &[toml::Table], root: &str) -> Vec<usize> {
     seen.into_iter().collect()
 }
 
-/// Where a path package lives: the workspace's crates, Sukumo's or an app's.
+/// Find a path package from its manifest, including forks at the workspace root.
 fn package_dir(workspace: &Path, name: &str) -> Option<PathBuf> {
     // A crates.io package patched to a path, such as Hotaru's vendored simdutf8.
     let patched = std::fs::read_to_string(workspace.join("Cargo.toml"))
@@ -235,6 +244,10 @@ fn package_dir(workspace: &Path, name: &str) -> Option<PathBuf> {
         .and_then(|t| Some(workspace.join(t.get("patch")?.get("crates-io")?.get(name)?.get("path")?.as_str()?)));
     if let Some(dir) = patched.filter(|dir| declares(dir, name)) {
         return Some(dir);
+    }
+    let direct = workspace.join(name);
+    if declares(&direct, name) {
+        return Some(direct);
     }
     for base in [workspace.join("crates"), workspace.join("sukumo/crates"), workspace.join("apps")] {
         let dir = base.join(name);
