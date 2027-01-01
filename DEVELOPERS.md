@@ -1917,8 +1917,11 @@ disk's `/dev/disk/by-id` path and rebuild. NixOS merges the device settings.
 Adding a second target leaves the old disk in the list and GRUB can write
 to both. With `device = "nodev"` and the disk in `devices`, edit `devices`.
 
-Both guards compare absolute path components when selecting the boot directory
-and raw disk target. Repeated separators and `.` components, such as
+The module identifies `/` and `/boot` by each filesystem's effective
+`mountPoint`, which NixOS writes to fstab. For example,
+`fileSystems.bootfs.mountPoint = "/boot"` selects a separate boot filesystem.
+Both guards compare absolute path components for mounts, the boot directory
+and the raw disk target. Repeated separators and `.` components, such as
 `/boot/` and `/dev//sda`, keep the same protection. Parent components (`..`)
 and symlinks are not resolved. The original device and mount strings are
 preserved for comparison with the installer's recorded state.
@@ -1926,8 +1929,10 @@ preserved for comparison with the installer's recorded state.
 For menu-only updates, the guard compares `/boot/grub/state` with what
 NixOS's `install-grub.pl` would record (using `config.system.build.grub`).
 Both guards compare devices and install arguments as sets, so order and
-duplicates do not force a disk check. A NUL byte in the state file makes
-both guards verify the target before proceeding.
+duplicates do not force a disk check. Missing `grubEfi` and
+`extraGrubInstallArgs` fields use their historical empty defaults. Explicit
+JSON `null` values in these fields or a NUL byte in the state file make both
+guards verify the target before proceeding.
 `yukimi-helper` runs the same BIOS target
 check (scoped to Genkan's UUID-pinned XFS root without a separate `/boot`)
 before switching profiles on `rollback`, `change`, `clean`, and `delete`,
@@ -1939,8 +1944,12 @@ immutable installer.
 Rolling back to a generation from before this fix, in Yukimi or with
 `nixos-rebuild --rollback`, also reinstalls that generation's unpatched GRUB, so
 #520 can return even when the disk name is right. Choosing the generation from
-the boot menu leaves the installed GRUB alone, so that is what Yukimi suggests
-when it refuses a rollback.
+the boot menu leaves the installed GRUB alone. If the generation is missing,
+verify the GRUB disk target in the current configuration and raise
+`boot.loader.grub.configurationLimit` if needed. GRUB lists generations
+newest first, including the new build. Rebuild the current configuration
+with `nixos-rebuild boot` and check for the entry in `/boot/grub/grub.cfg`
+before restarting. Rebuilding leaves the old generation's installer unchanged.
 
 The live media preload the patched BIOS package. The `installed-systems`
 cache root includes it because the reference systems use systemd-boot.
@@ -1953,7 +1962,9 @@ counts, and bootloader guard selection (including single-device `devices` and
 both `device` and `devices`, then upgrades a running BIOS/XFS system and boots
 the new initrd from its disk. With the name stale again, a menu update and a
 same-GRUB rollback must succeed even if the device order changes. The VM
-also checks Yukimi's repair advice and refusals with damaged GRUB state.
+also checks the advice for a generation missing from the menu and verifies
+that refusing deletion with damaged GRUB state preserves the generation link
+and its menu entry.
 A single `mirroredBoots` entry with `path = "/boot/"` must refuse both direct
 activation and Yukimi rollback when the disk name is stale. Its menu-only
 update must succeed when the original mount spelling matches the GRUB state.

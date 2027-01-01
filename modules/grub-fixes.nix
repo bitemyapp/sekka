@@ -9,21 +9,24 @@
 }:
 let
   grub = config.boot.loader.grub;
-  root = config.fileSystems."/" or { };
+  # Match absolute path components without resolving symlinks or "..".
+  # Keep the original spellings below, as install-grub.pl records them.
+  pathComponents = path: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" path);
+  matchesPath = parts: path: lib.hasPrefix "/" path && pathComponents path == parts;
+  isBoot = matchesPath [ "boot" ];
+  # NixOS writes mountPoint to fstab even when the attribute has another name.
+  fileSystems = builtins.attrValues config.fileSystems;
+  root = lib.findFirst (fs: matchesPath [ ] fs.mountPoint) { } fileSystems;
   readsXfs =
     grub.enable
     && !grub.efiSupport
     && (root.fsType or null) == "xfs"
-    && !(config.fileSystems ? "/boot");
+    && !(builtins.any (fs: isBoot fs.mountPoint) fileSystems);
   mirror = builtins.head grub.mirroredBoots;
   # install-grub.pl records the entire list, but skips "nodev" in its
   # grub-install loop. A merged list can contain both nodev and one disk.
   installTargets = builtins.filter (dev: dev != "nodev") mirror.devices;
   target = builtins.head installTargets;
-  # Match absolute path components without resolving symlinks or "..".
-  # Keep the original spellings below, as install-grub.pl records them.
-  pathComponents = path: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" path);
-  bootPath = lib.hasPrefix "/" mirror.path && pathComponents mirror.path == [ "boot" ];
   targetParts = pathComponents target;
   rawTarget =
     lib.hasPrefix "/" target
@@ -39,7 +42,7 @@ let
     && builtins.isString (root.device or null)
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
-    && bootPath
+    && isBoot mirror.path
     && builtins.length installTargets == 1
     && rawTarget;
   # What install-grub.pl has recorded when it has no GRUB to write: lines 3 to

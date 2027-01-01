@@ -31,6 +31,38 @@ let
       { calamares.installUser = "installer"; }
       extra
     ]).config.system.build.installBootLoader.name;
+  # NixOS uses mountPoint in fstab. The attribute name is only its default.
+  namedBoot =
+    mountPoint:
+    (eval [
+      {
+        calamares.installUser = "installer";
+        fileSystems.bootfs = {
+          inherit mountPoint;
+          device = "/dev/fixture";
+          fsType = "ext4";
+        };
+      }
+    ]).config.system.build;
+  namedRoot =
+    mountPoint:
+    (eval [
+      {
+        calamares.installUser = "installer";
+        fileSystems = pkgs.lib.mkForce {
+          rootfs = {
+            inherit mountPoint;
+            device = "/dev/disk/by-uuid/fixture";
+            fsType = "xfs";
+          };
+          "/boot" = {
+            mountPoint = "/boot/efi";
+            device = "/dev/fixture";
+            fsType = "vfat";
+          };
+        };
+      }
+    ]).config.system.build;
   devicesOnly = eval [
     {
       calamares.installUser = "installer";
@@ -72,6 +104,24 @@ assert
     };
   } == pkgs.grub2.outPath;
 assert package { fileSystems."/".fsType = pkgs.lib.mkForce "ext4"; } == pkgs.grub2.outPath;
+assert builtins.all
+  (
+    build: build.grub.outPath == pkgs.grub2.outPath && build.installBootLoader.name == "install-grub.sh"
+  )
+  (
+    map namedBoot [
+      "/boot"
+      "/.//boot/."
+    ]
+  );
+assert builtins.all
+  (build: build.grub.outPath == grub.outPath && build.installBootLoader.name == "install-grub-xfs")
+  (
+    map namedRoot [
+      "/"
+      "//."
+    ]
+  );
 assert loader { } == "install-grub-xfs";
 assert (eval [ ]).config.system.build.installBootLoader.name == "install-grub.sh";
 assert

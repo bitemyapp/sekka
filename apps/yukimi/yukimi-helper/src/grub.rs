@@ -80,9 +80,12 @@ impl Remedy {
                  with the whole-disk /dev/disk/by-id path for /dev/{parent}. Do not add a second target. \
                  Rebuild before retrying."
             ),
-            Remedy::BootMenu { generation } => {
-                format!("to use generation {generation}, choose it from the boot menu at startup")
-            }
+            Remedy::BootMenu { generation } => format!(
+                "choose generation {generation} from the boot menu if it is listed. \
+                 If it is missing, check the GRUB disk target in the current configuration, \
+                 raise the menu limit (configurationLimit) if needed, and run nixos-rebuild boot. \
+                 Check /boot/grub/grub.cfg for the entry before restarting."
+            ),
         }
     }
 }
@@ -181,11 +184,11 @@ fn xfs_uuid_root_from_fstab(fstab: &str) -> Option<String> {
         let (Some(device), Some(mount_point), Some(fs_type)) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
-        let normalized_mount = if mount_point == "/" { "/" } else { mount_point.trim_end_matches('/') };
-        if normalized_mount == "/boot" {
+        let mount = Path::new(mount_point);
+        if mount == Path::new("/boot") {
             return None;
         }
-        if normalized_mount == "/" {
+        if mount == Path::new("/") {
             if fs_type == "xfs" && device.strip_prefix("/dev/disk/by-uuid/").is_some_and(|uuid| !uuid.is_empty()) {
                 root_device = Some(device.to_owned());
             } else {
@@ -329,18 +332,20 @@ fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
         serde_json::from_str(json_line).map_err(|e| format!("malformed state JSON: {e}"))?
     };
     let obj = json_value.as_object().ok_or_else(|| "state JSON is not an object".to_owned())?;
+    // Match the activation guard. Only absent fields get historical defaults.
+    // Explicit nulls must trigger verification before changing any generation.
     let grub = match obj.get("grub") {
-        None | Some(serde_json::Value::Null) => String::new(),
+        None => String::new(),
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(_) => return Err("state JSON grub is not a string".into()),
     };
     let grub_efi = match obj.get("grubEfi") {
-        None | Some(serde_json::Value::Null) => String::new(),
+        None => String::new(),
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(_) => return Err("state JSON grubEfi is not a string".into()),
     };
     let extra_grub_install_args = match obj.get("extraGrubInstallArgs") {
-        None | Some(serde_json::Value::Null) => BTreeSet::new(),
+        None => BTreeSet::new(),
         Some(serde_json::Value::Array(items)) => {
             let mut set = BTreeSet::new();
             for item in items {
@@ -755,6 +760,34 @@ mod tests {
     }
 
     #[test]
+    fn fstab_uses_the_same_mount_components_as_the_installer_guard() {
+        let root = "/dev/disk/by-uuid/1111";
+        for mount in ["/", "//."] {
+            let fstab = format!("{root} {mount} xfs defaults 0 1\n/dev/vda1 /boot/efi vfat defaults 0 2\n");
+            assert_eq!(xfs_uuid_root_from_fstab(&fstab).as_deref(), Some(root));
+        }
+        for mount in ["/boot", "/boot/", "/.//boot/."] {
+            let fstab = format!("{root} / xfs defaults 0 1\n/dev/vda1 {mount} ext4 defaults 0 2\n");
+            assert_eq!(xfs_uuid_root_from_fstab(&fstab), None, "{mount}");
+        }
+    }
+
+    #[test]
+    fn state_defaults_apply_only_to_missing_keys() {
+        let grub = "/nix/store/patched-grub-2.14";
+        let expected = parse_grub_state(&sample_state(grub, "/dev/vdb", "[]")).unwrap();
+        let parse =
+            |fields: &serde_json::Value| parse_grub_state(&format!("grub\n2.14\nno\n/dev/vdb\n/boot\n{fields}\n"));
+        let legacy = serde_json::json!({ "grub": grub });
+        assert_eq!(parse(&legacy).unwrap(), expected);
+        for key in ["grubEfi", "extraGrubInstallArgs", "grub"] {
+            let mut damaged = legacy.clone();
+            damaged[key] = serde_json::Value::Null;
+            assert!(parse(&damaged).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn nul_bytes_in_grub_state_preclude_a_menu_only_update() {
         let state = sample_state("/nix/store/patched-grub-2.14", "/dev/vdb", "[]");
         for field in ["grub\n", "no\n", "/dev/vdb\n", "/boot\n"] {
@@ -990,11 +1023,16 @@ mod tests {
         assert!(message.contains("/dev/disk/by-id path for /dev/vda"), "{message}");
         assert!(message.contains("Do not add a second target"), "{message}");
 
-        // An earlier generation can't be reconfigured, so a refused rollback
-        // names the boot menu and not the setting.
+        // A retained generation can be missing from the menu, and its own
+        // installer still has the stale target even after a rebuild.
         let message = shifted(Remedy::BootMenu { generation: 7 });
         assert!(message.contains("/dev/vdb is not the disk containing"), "{message}");
-        assert!(message.ends_with("to use generation 7, choose it from the boot menu at startup"), "{message}");
+        assert!(message.contains("choose generation 7 from the boot menu if it is listed"), "{message}");
+        assert!(message.contains("If it is missing,"), "{message}");
+        assert!(message.contains("current configuration"), "{message}");
+        assert!(message.contains("menu limit"), "{message}");
+        assert!(message.contains("nixos-rebuild boot"), "{message}");
+        assert!(message.contains("/boot/grub/grub.cfg"), "{message}");
         assert!(!message.contains("boot.loader"), "{message}");
 
         // Matching UUID partition on the configured target disk succeeds.

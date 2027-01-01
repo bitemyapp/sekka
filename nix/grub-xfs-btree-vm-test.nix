@@ -114,7 +114,8 @@ let
               ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$mirror_next"
               ${pkgs.nix}/bin/nix-env --profile "$profile" --switch-generation 1
               refused ${yukimiHelper}/bin/yukimi-helper rollback 2
-              [[ "$output" == *"to use generation 2, choose it from the boot menu"* ]]
+              [[ "$output" == *"choose generation 2 from the boot menu if it is listed"* ]]
+              [[ "$output" != *"boot.loader."* ]]
               ${pkgs.nix}/bin/nix-env --profile "$profile" --delete-generations 2
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
@@ -169,15 +170,20 @@ let
               # Rolling back via Yukimi to unguarded stock generation 1 would rewrite GRUB.
               refused ${yukimiHelper}/bin/yukimi-helper rollback 1
               # Generation 1 can't be reconfigured, so the message names the boot menu.
-              [[ "$output" == *"to use generation 1, choose it from the boot menu"* ]]
-              [[ "$output" != *"boot.loader.grub"* ]]
+              [[ "$output" == *"choose generation 1 from the boot menu if it is listed"* ]]
+              [[ "$output" != *"boot.loader."* ]]
               # Register two generations without activating either. Yukimi must
               # reject the ZFS variant before changing the selected profile.
               ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$zfs_next"
               ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$devices_next"
               test "$(readlink "$profile")" = "system-4-link"
+              # The profile link exists, but no menu rewrite has listed generation 3.
+              test -e "$profile-3-link"
+              grep -Fq ' - Configuration 1 (' /boot/grub/grub.cfg
+              [[ "$(< /boot/grub/grub.cfg)" != *" - Configuration 3 ("* ]]
               refused ${yukimiHelper}/bin/yukimi-helper rollback 3
-              [[ "$output" == *"to use generation 3, choose it from the boot menu"* ]]
+              [[ "$output" == *"choose generation 3 from the boot menu if it is listed"*"If it is missing,"* ]]
+              [[ "$output" != *"boot.loader."* ]]
               # Rolling back between generations sharing the installed GRUB is menu-only.
               ${yukimiHelper}/bin/yukimi-helper rollback 2
               test "$(readlink "$profile")" = "system-2-link"
@@ -192,6 +198,17 @@ let
               sed -i 's/"grubEfi":""/"grubEfi":false/' /boot/grub/state
               grep -F '"grubEfi":false' /boot/grub/state
               refused "$update" boot
+              # Explicit nulls must trigger the same disk check in Yukimi as
+              # in the installer, before deleting a generation still in the menu.
+              grep -Fq ' - Configuration 1 (' /boot/grub/grub.cfg
+              gen1=$(readlink "$profile-1-link")
+              for key in grubEfi extraGrubInstallArgs; do
+                sed -E "6s/\"$key\":(\"\"|\\[\\])/\"$key\":null/" /run/grub-state > /boot/grub/state
+                grep -Fq "\"$key\":null" /boot/grub/state
+                refused "$update" boot
+                refused ${yukimiHelper}/bin/yukimi-helper delete 1
+                test "$(readlink "$profile-1-link")" = "$gen1"
+              done
               cp /run/grub-state /boot/grub/state
               # GRUB records nodev in its state but skips it when writing disks.
               refused "$nodev_next/bin/switch-to-configuration" boot
