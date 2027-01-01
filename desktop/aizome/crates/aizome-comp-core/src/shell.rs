@@ -5,7 +5,7 @@
 //! licence: Copyright (c) 2017 Victor Berger and Victor Brekenfeld).
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -29,12 +29,13 @@ use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
 use smithay::reexports::wayland_server::protocol::wl_seat::WlSeat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::reexports::wayland_server::{Client, Resource};
+use smithay::reexports::wayland_server::{Client, DisplayHandle, Resource};
 use smithay::utils::{Logical, Point, Rectangle, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes, TraversalAction,
-    add_blocker, add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, with_states, with_surface_tree_upward,
+    BufferAssignment, Cacheable, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
+    TraversalAction, add_blocker, add_pre_commit_hook, get_parent, get_role, is_sync_subsurface, with_states,
+    with_surface_tree_upward,
 };
 use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::input_method::InputMethodSeat;
@@ -62,6 +63,82 @@ use crate::view::WinView;
 impl BufferHandler for State {
     fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
         self.az.shm_releases.retire(buffer);
+    }
+}
+
+/// The serial follows Smithay's cached commits. Only the pending instance
+/// keeps the requests, so destruction can find attachments that never applied.
+#[derive(Default)]
+struct ShmCommits {
+    serial: u64,
+    queued: VecDeque<(u64, WlBuffer)>,
+}
+
+impl Cacheable for ShmCommits {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        Self { serial: self.serial, ..Default::default() }
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        into.serial = self.serial;
+    }
+}
+
+impl ShmCommits {
+    fn requested(surface: &WlSurface, software: bool) {
+        with_states(surface, |states| {
+            if software && !states.cached_state.has::<Self>() {
+                return;
+            }
+            let mut commits = states.cached_state.get::<Self>();
+            let pending = commits.pending();
+            pending.serial += 1;
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            if let Some(BufferAssignment::NewBuffer(buffer)) = &attrs.pending().buffer
+                && matches!(buffer_type(buffer), Some(BufferType::Shm))
+            {
+                pending.queued.push_back((pending.serial, buffer.clone()));
+            }
+        });
+    }
+
+    fn applied(surface: &WlSurface) {
+        with_states(surface, |states| {
+            if !states.cached_state.has::<Self>() {
+                return;
+            }
+            let mut commits = states.cached_state.get::<Self>();
+            let applied = commits.current().serial;
+            let queued = &mut commits.pending().queued;
+            while queued.front().is_some_and(|(serial, _)| *serial <= applied) {
+                queued.pop_front();
+            }
+        });
+    }
+
+    fn canceled(surface: &WlSurface, renderer_will_release: Option<ObjectId>) {
+        Self::applied(surface);
+        with_states(surface, |states| {
+            if !states.cached_state.has::<Self>() {
+                return;
+            }
+            let mut released: HashSet<_> = renderer_will_release.into_iter().collect();
+            // Smithay's surface cleanup releases these assignments itself,
+            // independently of the renderer's Buffer and our holds.
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            if let Some(BufferAssignment::NewBuffer(buffer)) = &attrs.current().buffer {
+                released.insert(buffer.id());
+            }
+            if let Some(BufferAssignment::NewBuffer(buffer)) = &attrs.pending().buffer {
+                released.insert(buffer.id());
+            }
+            let mut commits = states.cached_state.get::<Self>();
+            for (_, buffer) in commits.pending().queued.drain(..) {
+                if released.insert(buffer.id()) {
+                    buffer.release();
+                }
+            }
+        });
     }
 }
 
@@ -196,6 +273,7 @@ impl CompositorHandler for State {
         // what the commit asks is still there to read.
         add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
             crate::pacing::commit_requested(state, surface);
+            ShmCommits::requested(surface, state.backend.software());
         });
         // Wait for a dmabuf's fence before applying the commit, so frames
         // never sample unfinished buffers.
@@ -230,17 +308,19 @@ impl CompositorHandler for State {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         // Smithay resets the renderer state after this callback.
-        with_renderer_surface_state(surface, |state| {
-            if let Some(shown) = state.buffer() {
-                self.az.shm_releases.end_use(surface, shown, false);
-            }
-        });
+        let renderer_will_release = with_renderer_surface_state(surface, |state| {
+            let shown = state.buffer()?;
+            (!self.az.shm_releases.end_use(surface, shown, false)).then(|| shown.id())
+        })
+        .flatten();
+        ShmCommits::canceled(surface, renderer_will_release);
         // Also when its client goes: an idle inhibitor on it stops counting.
         self.drop_idle_inhibitor(surface);
         self.az.popup_surfaces.remove(&surface.id());
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        ShmCommits::applied(surface);
         // A layer surface taking its buffer down leaves its last frame for
         // the logic to move away (before the buffer is let go).
         self.ghost_if_unmapping(surface);

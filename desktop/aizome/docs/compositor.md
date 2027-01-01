@@ -211,6 +211,12 @@ Notes for client authors:
   change switched the renderer to pixman.
   If the next reattachment is uploaded, Aizome sends any outstanding
   release along with the new one.
+  Attachments are also recorded when the client requests a commit, with
+  a serial cached alongside Smithay's surface state. Destroying a surface
+  returns buffers whose commits still await a parent or timestamp, even
+  if an earlier use of the same buffer was already released after upload.
+  Releases still owed by Smithay's renderer or surface cleanup are left
+  to it.
   A buffer destroyed before a synchronized parent applies its commit can
   still be uploaded, but never gets a hold. During dispatch only the most
   recently destroyed buffer's holds wait for Wayland to remove its ID.
@@ -665,6 +671,8 @@ nix develop .#aizome --command cargo test --locked --release --manifest-path des
   subsurfaces (including unread ones under a bufferless toplevel, reuses
   uploaded again after one under a bufferless parent subsurface, and a
   single buffer shared across multiple surfaces),
+  queued buffer reuses canceled by destroying a synchronized child or a
+  toplevel waiting for a commit timestamp,
   cursors (including one image attached repeatedly), and drag icons under
   GLES and pixman, and drag and drop with an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron

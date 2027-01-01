@@ -22,6 +22,7 @@ use wayland_client::protocol::{
     wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
@@ -683,6 +684,123 @@ fn sync_subsurface_buffer_released_once_gles() {
 #[test]
 fn sync_subsurface_buffer_released_once_pixman() {
     sync_subsurface_release("pixman");
+}
+
+/// Destroying a synchronized child can cancel a committed reuse before
+/// the parent applies it. The first release covered only the first use.
+fn cached_subsurface_reuse_release(uncopied: bool, pending: bool) {
+    let (c, _) = start_with_renderer("gles");
+    let mut a = Client::new(&c, "org.example.probe");
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let baseline = client_shm_pools(&c);
+    let mid = a.compositor.create_surface(&a.qh, ());
+    let mid_sub = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
+    let backing = a.buffer(100, 80, 0x333333, None);
+    mid.attach(Some(&backing), 0, 0);
+    mid.commit();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = sc.get_subsurface(&child, &mid, &a.qh, ());
+    let releases = Arc::new(AtomicUsize::new(0));
+    let b = a.buffer(60, 40, 0x22aa44, Some(releases.clone()));
+    child.attach(Some(&b), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "first use uploaded");
+
+    if uncopied {
+        // The current reuse is unread while the intermediate parent has
+        // no buffer, so Smithay still owes its release on destruction.
+        child.attach(Some(&b), 0, 0);
+        child.commit();
+        mid.attach(None, 0, 0);
+        mid.commit();
+        a.surface.commit();
+        a.roundtrip();
+        assert_eq!(releases.load(Ordering::SeqCst), 1, "uncopied current use stays held");
+    }
+
+    child.attach(Some(&b), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "reuse waiting for parent");
+
+    if pending {
+        // An uncommitted attach already gets a release from Smithay's
+        // surface cleanup. Canceling the queued reuse must not add one.
+        child.attach(Some(&b), 0, 0);
+    }
+    sub.destroy();
+    child.destroy();
+    mid_sub.destroy();
+    mid.destroy();
+    a.surface.commit();
+    a.roundtrip();
+    c.settle();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 2, "destroying the child returns the cached reuse");
+    b.destroy();
+    backing.destroy();
+    a.roundtrip();
+    wait_shm_pools(&c, baseline, "canceled child reuse's pools freed");
+}
+
+#[test]
+fn cached_reuse_released_on_subsurface_destruction_gles() {
+    cached_subsurface_reuse_release(false, false);
+    cached_subsurface_reuse_release(false, true);
+    cached_subsurface_reuse_release(true, false);
+}
+
+/// The same lifetime applies when a timer delays a toplevel commit.
+fn timed_reuse_release(pending: bool) {
+    use aizome_comp_core::smithay::reexports::rustix::time::{ClockId, clock_gettime};
+
+    let (c, _) = start_with_renderer("gles");
+    let mut a = Client::new(&c, "org.example.probe");
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&a.surface, &a.qh, ());
+    let releases = Arc::new(AtomicUsize::new(0));
+    let b = a.buffer(300, 200, 0x22aa44, Some(releases.clone()));
+    a.surface.attach(Some(&b), 0, 0);
+    a.surface.damage_buffer(0, 0, 300, 200);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "first use uploaded");
+
+    // Keep the reuse queued even if a busy test host delays the round trip.
+    let now = clock_gettime(ClockId::Monotonic);
+    let secs = (now.tv_sec + 60) as u64;
+    timer.set_timestamp((secs >> 32) as u32, secs as u32, now.tv_nsec as u32);
+    a.surface.attach(Some(&b), 0, 0);
+    a.surface.damage_buffer(0, 0, 300, 200);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "reuse waiting for its timestamp");
+
+    if pending {
+        a.surface.attach(Some(&b), 0, 0);
+    }
+    timer.destroy();
+    a.toplevel.1.destroy();
+    a.toplevel.0.destroy();
+    a.surface.destroy();
+    a.roundtrip();
+    c.settle();
+    a.roundtrip();
+    assert_eq!(releases.load(Ordering::SeqCst), 2, "closing the window returns the timed reuse");
+    b.destroy();
+    a.roundtrip();
+    drop(a);
+    c.wait_windows("the client disconnected", |windows| windows.is_empty());
+}
+
+#[test]
+fn cached_reuse_released_on_toplevel_destruction_gles() {
+    timed_reuse_release(false);
+    timed_reuse_release(true);
 }
 
 /// Reusing a released buffer does not guarantee another upload. A parent
@@ -1444,6 +1562,8 @@ ignore!(
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     wl_data_device_manager::WlDataDeviceManager,
+    wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+    wp_commit_timer_v1::WpCommitTimerV1,
     wayland_client::protocol::wl_callback::WlCallback
 );
 
