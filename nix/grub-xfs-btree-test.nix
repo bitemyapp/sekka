@@ -38,18 +38,21 @@ let
       boot.loader.grub.devices = [ "/dev/vdb" ];
     }
   ];
-  mirroredOnly = eval [
-    {
-      calamares.installUser = "installer";
-      boot.loader.grub.device = pkgs.lib.mkForce "";
-      boot.loader.grub.mirroredBoots = [
-        {
-          path = "/boot";
-          devices = [ "/dev/vdb" ];
-        }
-      ];
-    }
-  ];
+  mirrored =
+    path: device:
+    eval [
+      {
+        calamares.installUser = "installer";
+        boot.loader.grub.device = pkgs.lib.mkForce "";
+        boot.loader.grub.mirroredBoots = [
+          {
+            inherit path;
+            devices = [ device ];
+          }
+        ];
+      }
+    ];
+  mirroredOnly = mirrored "/boot" "/dev/vdb";
   zfsVariant = eval [
     {
       calamares.installUser = "installer";
@@ -86,6 +89,29 @@ assert mirroredOnly.config.system.build.installBootLoader.name == "install-grub-
 assert pkgs.lib.hasInfix "/dev/vdb" mirroredOnly.config.system.build.installBootLoader.text;
 assert pkgs.lib.hasInfix "boot.loader.grub.mirroredBoots"
   mirroredOnly.config.system.build.installBootLoader.text;
+assert builtins.all
+  (path: (mirrored path "/dev/vdb").config.system.build.installBootLoader.name == "install-grub-xfs")
+  [
+    "/boot/"
+    "/boot//"
+    "/./boot/"
+    "/boot/."
+    "//boot"
+  ];
+assert builtins.all
+  (device: (mirrored "/boot" device).config.system.build.installBootLoader.name == "install-grub-xfs")
+  [
+    "/dev//vdb"
+    "/dev/./vdb"
+  ];
+assert builtins.all
+  (path: (mirrored path "/dev/vdb").config.system.build.installBootLoader.name == "install-grub.sh")
+  [
+    "/boot-other"
+    "/boot/../boot"
+  ];
+assert pkgs.lib.hasInfix "--arg mount /boot/"
+  (mirrored "/boot/" "/dev/vdb").config.system.build.installBootLoader.text;
 assert zfsVariant.config.system.build.grub.outPath != zfsVariant.pkgs.grub2.outPath;
 assert zfsVariant.config.system.build.installBootLoader.name == "install-grub-xfs";
 assert pkgs.lib.hasInfix

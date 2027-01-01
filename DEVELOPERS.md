@@ -1917,6 +1917,12 @@ disk's `/dev/disk/by-id` path and rebuild. NixOS merges the device settings.
 Adding a second target leaves the old disk in the list and GRUB can write
 to both. With `device = "nodev"` and the disk in `devices`, edit `devices`.
 
+Both guards compare absolute path components when selecting the boot directory
+and raw disk target. Repeated separators and `.` components, such as
+`/boot/` and `/dev//sda`, keep the same protection. Parent components (`..`)
+and symlinks are not resolved. The original device and mount strings are
+preserved for comparison with the installer's recorded state.
+
 For menu-only updates, the guard compares `/boot/grub/state` with what
 NixOS's `install-grub.pl` would record (using `config.system.build.grub`).
 Both guards compare devices and install arguments as sets, so order and
@@ -1948,6 +1954,9 @@ both `device` and `devices`, then upgrades a running BIOS/XFS system and boots
 the new initrd from its disk. With the name stale again, a menu update and a
 same-GRUB rollback must succeed even if the device order changes. The VM
 also checks Yukimi's repair advice and refusals with damaged GRUB state.
+A single `mirroredBoots` entry with `path = "/boot/"` must refuse both direct
+activation and Yukimi rollback when the disk name is stale. Its menu-only
+update must succeed when the original mount spelling matches the GRUB state.
 A forced reinstall, a change to the ZFS
 variant and a Yukimi rollback to that variant or a pre-fix generation must
 leave the profile, update receipt, boot menu, GRUB state and other disk

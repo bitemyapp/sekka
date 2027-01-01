@@ -101,11 +101,21 @@ let
           ${pkgs.lib.optionalString (generation == 1) ''
             read -r next < /var/lib/next-system
             read -r devices_next < /var/lib/devices-system
+            read -r mirror_next < /var/lib/mirror-system
             # In the first run a different disk has taken the install-time name.
             if [[ ${other} -ef /dev/vdb ]]; then
               refused "$next/bin/switch-to-configuration" boot
               refused "$devices_next/bin/switch-to-configuration" boot
               [[ "$output" == *"replace /dev/vdb in boot.loader.grub.devices with"* ]]
+              # A trailing slash names the same boot directory. Both the
+              # target's installer and Yukimi must still check the disk.
+              refused "$mirror_next/bin/switch-to-configuration" boot
+              [[ "$output" == *"replace /dev/vdb in boot.loader.grub.mirroredBoots with"* ]]
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$mirror_next"
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --switch-generation 1
+              refused ${yukimiHelper}/bin/yukimi-helper rollback 2
+              [[ "$output" == *"to use generation 2, choose it from the boot menu"* ]]
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --delete-generations 2
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -132,6 +142,7 @@ let
             # The name is stale again, but GRUB is already current. The menu
             # still has to follow the generations; writing GRUB is refused.
             if [[ ${other} -ef /dev/vdb ]]; then
+              read -r mirror_next < /var/lib/mirror-system
               read -r zfs_next < /var/lib/zfs-system
               read -r devices_next < /var/lib/devices-system
               read -r nodev_next < /var/lib/nodev-system
@@ -143,6 +154,15 @@ let
               "$update" boot
               # The equivalent single-entry devices list also permits a menu update.
               "$devices_next/bin/switch-to-configuration" boot
+              # Normalize only for guard selection. The installer's recorded
+              # mount string still differs between /boot and /boot/.
+              refused "$mirror_next/bin/switch-to-configuration" boot
+              cp /boot/grub/state /run/grub-path-state
+              sed -i '5c/boot/' /boot/grub/state
+              rm /boot/grub/grub.cfg
+              "$mirror_next/bin/switch-to-configuration" boot
+              test -s /boot/grub/grub.cfg
+              cp /run/grub-path-state /boot/grub/state
               refused env NIXOS_INSTALL_BOOTLOADER=1 "$update" boot
               # Changing GRUB variants (ZFS) changes config.system.build.grub and must be refused.
               refused "$zfs_next/bin/switch-to-configuration" boot
@@ -233,6 +253,18 @@ let
     generation = 2;
     extra.boot.loader.grub.zfsSupport = true;
   };
+  mirrorSystem = installedSystem {
+    generation = 2;
+    extra.boot.loader.grub = {
+      device = "";
+      mirroredBoots = [
+        {
+          path = "/boot/";
+          devices = [ "/dev/vdb" ];
+        }
+      ];
+    };
+  };
   nodevSystem = installedSystem {
     generation = 2;
     extra.boot.loader.grub = {
@@ -252,6 +284,7 @@ pkgs.testers.runNixOSTest {
         stockSystem
         patchedSystem
         devicesSystem
+        mirrorSystem
         zfsSystem
         nodevSystem
       ];
@@ -337,9 +370,10 @@ pkgs.testers.runNixOSTest {
     )
     machine.succeed(
         "nixos-install --root /mnt --no-channel-copy --no-root-passwd --system ${stockSystem}",
-        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${zfsSystem} ${nodevSystem}",
+        "nix copy --no-check-sigs --to 'local?root=/mnt' ${patchedSystem} ${devicesSystem} ${mirrorSystem} ${zfsSystem} ${nodevSystem}",
         "echo ${patchedSystem} > /mnt/var/lib/next-system",
         "echo ${devicesSystem} > /mnt/var/lib/devices-system",
+        "echo ${mirrorSystem} > /mnt/var/lib/mirror-system",
         "echo ${zfsSystem} > /mnt/var/lib/zfs-system",
         "echo ${nodevSystem} > /mnt/var/lib/nodev-system",
     )

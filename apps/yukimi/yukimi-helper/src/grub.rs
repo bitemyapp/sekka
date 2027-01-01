@@ -31,7 +31,9 @@ impl GrubConfig {
     }
 
     fn single_raw_bios_target(&self) -> Option<&str> {
-        if self.efi_target() != "no" || self.boot_path != "/boot" {
+        // Compare components without resolving symlinks or parent components.
+        // Keep the original spelling for install-grub.pl's state comparison.
+        if self.efi_target() != "no" || Path::new(&self.boot_path) != Path::new("/boot") {
             return None;
         }
         // install-grub.pl skips nodev only when installing. Keep the
@@ -54,7 +56,8 @@ struct GrubState {
 }
 
 fn is_raw_device(path: &str) -> bool {
-    path.strip_prefix("/dev/").is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    let path = Path::new(path);
+    path.parent() == Some(Path::new("/dev")) && path.file_name().is_some()
 }
 
 /// What someone can do when GRUB's configured target is another disk.
@@ -684,6 +687,54 @@ mod tests {
         assert_eq!(cfg.grub_efi, "");
         assert_eq!(cfg.extra_grub_install_args, vec!["--a&b", "x\"y"]);
         assert_eq!(cfg.single_raw_bios_target(), Some("/dev/vdb"));
+    }
+
+    #[test]
+    fn equivalent_boot_paths_keep_the_raw_disk_guard() {
+        let xml = sample_xml("/nix/store/patched-grub-2.14", &["/dev/vdb"], &[], "");
+        for path in ["/boot", "/boot/", "/boot//", "/./boot/", "/boot/.", "//boot"] {
+            let config = parse_grub_config_xml(&xml.replace("value=\"/boot\"", &format!("value=\"{path}\""))).unwrap();
+            assert_eq!(config.single_raw_bios_target(), Some("/dev/vdb"), "{path}");
+            // install-grub.pl records this spelling verbatim. Normalizing
+            // guard selection must not normalize its state comparison.
+            assert_eq!(config.boot_path, path);
+            assert_eq!(config.efi_sys_mount_point, path);
+        }
+        for path in ["/boot-other", "boot", "/boot/child", "/boot/../boot", "/other/../boot"] {
+            let config = parse_grub_config_xml(&xml.replace("value=\"/boot\"", &format!("value=\"{path}\""))).unwrap();
+            assert_eq!(config.single_raw_bios_target(), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn equivalent_boot_path_spelling_still_matters_to_installer_state() {
+        let grub = "/nix/store/patched-grub-2.14";
+        let xml = sample_xml(grub, &["/dev/vdb"], &[], "");
+        let config = parse_grub_config_xml(&xml.replace("value=\"/boot\"", "value=\"/boot/\"")).unwrap();
+        let canonical_state = parse_grub_state(&sample_state(grub, "/dev/vdb", "[]")).unwrap();
+        assert!(!state_matches_config(&canonical_state, &config));
+        let matching_state =
+            parse_grub_state(&sample_state(grub, "/dev/vdb", "[]").replace("\n/boot\n", "\n/boot/\n")).unwrap();
+        assert!(state_matches_config(&matching_state, &config));
+    }
+
+    #[test]
+    fn equivalent_raw_disk_paths_keep_the_guard_and_original_spelling() {
+        let grub = "/nix/store/patched-grub-2.14";
+        for device in ["/dev/vdb", "/dev//vdb", "/dev/./vdb", "//dev/vdb", "/./dev/vdb"] {
+            let config = parse_grub_config_xml(&sample_xml(grub, &[device], &[], "")).unwrap();
+            assert_eq!(config.single_raw_bios_target(), Some(device), "{device}");
+            let state = parse_grub_state(&sample_state(grub, device, "[]")).unwrap();
+            assert!(state_matches_config(&state, &config));
+            if device != "/dev/vdb" {
+                let canonical = parse_grub_state(&sample_state(grub, "/dev/vdb", "[]")).unwrap();
+                assert!(!state_matches_config(&canonical, &config));
+            }
+        }
+        for device in ["/dev/disk/by-id/virtio-test", "dev/vdb", "/dev/vdb/child", "/dev/../dev/vdb"] {
+            let config = parse_grub_config_xml(&sample_xml(grub, &[device], &[], "")).unwrap();
+            assert_eq!(config.single_raw_bios_target(), None, "{device}");
+        }
     }
 
     #[test]

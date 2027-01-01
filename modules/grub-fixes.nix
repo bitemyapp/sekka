@@ -20,6 +20,16 @@ let
   # grub-install loop. A merged list can contain both nodev and one disk.
   installTargets = builtins.filter (dev: dev != "nodev") mirror.devices;
   target = builtins.head installTargets;
+  # Match absolute path components without resolving symlinks or "..".
+  # Keep the original spellings below, as install-grub.pl records them.
+  pathComponents = path: builtins.filter (part: part != "" && part != ".") (lib.splitString "/" path);
+  bootPath = lib.hasPrefix "/" mirror.path && pathComponents mirror.path == [ "boot" ];
+  targetParts = pathComponents target;
+  rawTarget =
+    lib.hasPrefix "/" target
+    && builtins.length targetParts == 2
+    && builtins.head targetParts == "dev"
+    && builtins.elemAt targetParts 1 != "..";
   # Genkan saved a kernel device name. Refuse to write GRUB to another disk
   # if that name was reassigned. Explicit persistent targets and mirrors
   # retain their existing NixOS behavior.
@@ -29,9 +39,9 @@ let
     && builtins.isString (root.device or null)
     && lib.hasPrefix "/dev/disk/by-uuid/" root.device
     && builtins.length grub.mirroredBoots == 1
-    && mirror.path == "/boot"
+    && bootPath
     && builtins.length installTargets == 1
-    && builtins.match "/dev/[^/]+" target != null;
+    && rawTarget;
   # What install-grub.pl has recorded when it has no GRUB to write: lines 3 to
   # 5 of its state, and the fields of the JSON object on line 6.
   efiMountPoint = if mirror.efiSysMountPoint == null then mirror.path else mirror.efiSysMountPoint;
