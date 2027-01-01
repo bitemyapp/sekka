@@ -15,7 +15,10 @@ bounds. Exceptions to the budget are written up with their reasons.
 CPU frame cost is not input latency: a swapped-out compositor can miss seconds
 of input despite high CPU weight. The NixOS module gives the compositor, shell,
 audio, portals and the system services they wait on best-effort `MemoryLow`
-reserves (`programs.aizome.memoryReserve`), described in
+reserves (`programs.aizome.memoryReserve`), and `aizome.service` a hard
+`MemoryMin` floor (`programs.aizome.memoryFloor`, 512 MiB), since under the
+multi-gen LRU `MemoryLow` only puts it last in line for reclaim. Both are
+described in
 [Sekka's tuning guide](../../../docs/tuning.md#keeping-the-desktop-resident).
 The frame-budget measurements below don't cover memory or GPU contention: for
 those, read PSI, swap traffic and the compositor's stall warnings.

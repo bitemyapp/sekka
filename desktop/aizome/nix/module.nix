@@ -164,7 +164,16 @@ let
           }
       )
     )}
+    ${lib.optionalString (cfg.memoryFloor > 0) ''
+      dir="$out/lib/systemd/user/aizome.service.d"
+      mkdir -p "$dir"
+      printf '[Service]\nMemoryMin=%s\n' ${floor} > "$dir/40-aizome-memory-floor.conf"
+    ''}
   '';
+  # The compositor's floor (programs.aizome.memoryFloor), which every
+  # ancestor grants as it does the reserve's sums.
+  floor = "${toString cfg.memoryFloor}M";
+  floorDefault = lib.mkIf (cfg.memoryFloor > 0) (lib.mkDefault floor);
   # wf-recorder (the fallback recorder) puts its wl_shm buffers in files in
   # /tmp, which on most NixOS systems is on disk: every frame the compositor
   # copies would be written out (over 1 GB/s at 2880 × 1800 and 60 fps) and
@@ -557,6 +566,24 @@ in
         '';
       };
     };
+    memoryFloor = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 512;
+      example = 1024;
+      description = ''
+        Memory of `aizome.service` (the compositor, shell and Xwayland), in
+        MiB, that the kernel never reclaims (`MemoryMin`). Its
+        `memoryReserve` budget only orders reclaim: with the multi-gen LRU,
+        NixOS kernels' default, a service under its `MemoryLow` is still
+        reclaimed, last, whenever reclaim reaches it. Under the floor it is
+        skipped, and above it reclaim scans it in proportion to the excess.
+        `session.slice`, each user manager and `user-UID.slice`, and
+        `user.slice` get the same floor; what the compositor doesn't use
+        passes to its siblings. Memory that can't be reclaimed brings the OOM
+        killer or systemd-oomd sooner, so keep it well below RAM. 0 turns it
+        off.
+      '';
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -787,21 +814,31 @@ in
         );
       };
     systemd.slices.system.sliceConfig.MemoryLow = lib.mkDefault (reserveSum reserve.system);
-    # Every account's slice and user manager claim the sum. Accounts busy
-    # at the same time share user.slice's reserve by usage, so a machine
-    # with several raises user.slice.
-    systemd.slices.user.sliceConfig.MemoryLow = lib.mkDefault (reserveSum reserve.session);
+    # Every account's slice and user manager claim the sum, and the
+    # compositor's floor. Accounts busy at the same time share user.slice's
+    # reserve and floor by usage, so a machine with several raises user.slice.
+    systemd.slices.user.sliceConfig = {
+      MemoryLow = lib.mkDefault (reserveSum reserve.session);
+      MemoryMin = floorDefault;
+    };
     systemd.slices."user-" = {
       overrideStrategy = "asDropin";
-      sliceConfig.MemoryLow = lib.mkDefault (reserveSum reserve.session);
+      sliceConfig = {
+        MemoryLow = lib.mkDefault (reserveSum reserve.session);
+        MemoryMin = floorDefault;
+      };
     };
-    systemd.services."user@".serviceConfig.MemoryLow = lib.mkDefault (reserveSum reserve.session);
+    systemd.services."user@".serviceConfig = {
+      MemoryLow = lib.mkDefault (reserveSum reserve.session);
+      MemoryMin = floorDefault;
+    };
     # Keep the compositor, shell, audio and portals ahead of applications
     # for CPU/I/O too: session : app : background = 400 : 100 : 30.
     systemd.user.slices.session.sliceConfig = {
       CPUWeight = lib.mkDefault 400;
       IOWeight = lib.mkDefault 400;
       MemoryLow = lib.mkDefault (reserveSum reserve.session);
+      MemoryMin = floorDefault;
     };
 
     # In Aizome, Settings owns the time zone and the computer's name:

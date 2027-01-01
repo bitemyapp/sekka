@@ -1,5 +1,6 @@
-# Aizome's reclaim budgets (programs.aizome.memoryReserve), evaluated
-# without building the systems: each service's drop-in, and the sums its
+# Aizome's reclaim budgets (programs.aizome.memoryReserve) and the
+# compositor's floor (programs.aizome.memoryFloor), evaluated without
+# building the systems: each service's drop-in, and the sums and floor its
 # slices and user managers get, since a service is protected only as far as
 # every ancestor is. The aizome-login VM test reads them back from systemd
 # and the kernel.
@@ -60,6 +61,23 @@ let
   # PipeWire's budgets follow its services to the system manager.
   systemAudio = system [ "aizome" ] { services.pipewire.systemWide = true; };
   withoutAizome = system [ "tatami" ] { };
+  noFloor = system [ "aizome" ] { programs.aizome.memoryFloor = 0; };
+  biggerFloor = system [ "aizome" ] { programs.aizome.memoryFloor = 1024; };
+
+  # The compositor's floor and the ancestors that grant it.
+  floors = c: {
+    session = c.systemd.user.slices.session.sliceConfig.MemoryMin or null;
+    user = c.systemd.slices.user.sliceConfig.MemoryMin or null;
+    userSlice = c.systemd.slices."user-".sliceConfig.MemoryMin or null;
+    manager = c.systemd.services."user@".serviceConfig.MemoryMin or null;
+  };
+  floorEverywhere = value: {
+    session = value;
+    user = value;
+    userSlice = value;
+    manager = value;
+  };
+  floorDropIn = c: "${dropIns c}/lib/systemd/user/aizome.service.d/40-aizome-memory-floor.conf";
 
   defaults = alone.programs.aizome.memoryReserve;
   sums = c: {
@@ -124,6 +142,15 @@ assert !(lib.any (lib.hasInfix "programs.aizome.memoryReserve") alone.warnings);
 assert !(withoutAizome.systemd.slices.user.sliceConfig ? MemoryLow);
 assert !(withoutAizome.systemd.slices.system.sliceConfig ? MemoryLow);
 assert dropIns withoutAizome == null;
+assert alone.programs.aizome.memoryFloor == 512;
+assert floors alone == floorEverywhere "512M";
+assert floors custom == floorEverywhere "512M";
+assert floors biggerFloor == floorEverywhere "1024M";
+assert floors noFloor == floorEverywhere null;
+assert floors withoutAizome == floorEverywhere null;
+# The floor never reaches system.slice, the services or the app slices.
+assert !(alone.systemd.slices.system.sliceConfig ? MemoryMin);
+assert !(alone.systemd.user.slices.app-background.sliceConfig ? MemoryMin);
 pkgs.runCommand "aizome-memory-policy" { } ''
   expect() {
     file="$1/lib/systemd/$2/$3.d/40-aizome-memory.conf"
@@ -141,5 +168,10 @@ pkgs.runCommand "aizome-memory-policy" { } ''
     test ! -e ${dropIns alone}/lib/systemd/system/$unit.d
     test ! -e ${dropIns systemAudio}/lib/systemd/user/$unit.d
   done
-  echo 'Budgets, sums, drop-ins, explicit settings and user/system audio' > "$out"
+  printf '[Service]\nMemoryMin=512M\n' | cmp - ${floorDropIn alone}
+  printf '[Service]\nMemoryMin=1024M\n' | cmp - ${floorDropIn biggerFloor}
+  test ! -e ${floorDropIn noFloor}
+  # The budget's drop-in is untouched beside it.
+  expect ${dropIns noFloor} user aizome.service 1024
+  echo 'Budgets, sums, drop-ins, explicit settings, user/system audio and the compositor floor' > "$out"
 ''

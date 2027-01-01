@@ -17,9 +17,14 @@ let
     nix.daemonCPUSchedPolicy = "batch";
     systemd.services.nix-daemon.serviceConfig.CPUWeight = 50;
     systemd.user.slices.app-background.sliceConfig.CPUWeight = 30;
+    systemd.services.nix-daemon.serviceConfig.MemoryHigh = "infinity";
+    systemd.user.slices.app-background.sliceConfig.MemoryHigh = "8G";
   };
 in
 assert enabled.systemd.user.slices.app-background.sliceConfig.CPUWeight == 20;
+assert enabled.systemd.user.slices.app-background.sliceConfig.MemoryHigh == "50%";
+assert enabled.systemd.services.nix-daemon.serviceConfig.MemoryHigh == "50%";
+assert !(disabled.systemd.services.nix-daemon.serviceConfig ? MemoryHigh);
 assert enabled.nix.daemonCPUSchedPolicy == "idle";
 assert enabled.nix.daemonIOSchedClass == "idle";
 assert builtins.any (
@@ -31,6 +36,8 @@ assert !disabled.services.ananicy.enable;
 assert custom.nix.daemonCPUSchedPolicy == "batch";
 assert custom.systemd.services.nix-daemon.serviceConfig.CPUWeight == 50;
 assert custom.systemd.user.slices.app-background.sliceConfig.CPUWeight == 30;
+assert custom.systemd.services.nix-daemon.serviceConfig.MemoryHigh == "infinity";
+assert custom.systemd.user.slices.app-background.sliceConfig.MemoryHigh == "8G";
 pkgs.runCommand "sekka-scheduling-policy" { nativeBuildInputs = [ pkgs.python3 ]; } ''
   test -d ${enabled.services.ananicy.rulesProvider}/etc/ananicy.d
   mkdir -p source/nix/scheduling source/tests
