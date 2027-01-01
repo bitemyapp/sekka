@@ -46,7 +46,7 @@ impl GrubConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GrubState {
     efi: String,
-    devices: String,
+    devices: BTreeSet<String>,
     efi_mount_point: String,
     grub: String,
     grub_efi: String,
@@ -68,11 +68,15 @@ pub enum Remedy {
 }
 
 impl Remedy {
-    fn advice(self, parent: &str) -> String {
+    fn advice(self, target: &str, parent: &str) -> String {
         match self {
-            Remedy::SetDevice => {
-                format!("set boot.loader.grub.device (or devices) to the /dev/disk/by-id path of /dev/{parent}")
-            }
+            // The XML has the merged list, so we can't name the option
+            // that contributed the stale path. Adding another keeps both.
+            Remedy::SetDevice => format!(
+                "replace {target} in the existing boot.loader.grub setting (device, devices, or mirroredBoots) \
+                 with the whole-disk /dev/disk/by-id path for /dev/{parent}. Do not add a second target. \
+                 Rebuild before retrying."
+            ),
             Remedy::BootMenu { generation } => {
                 format!("to use generation {generation}, choose it from the boot menu at startup")
             }
@@ -135,9 +139,11 @@ where
 }
 
 fn state_matches_config(state: &GrubState, config: &GrubConfig) -> bool {
-    let config_args: BTreeSet<String> = config.extra_grub_install_args.iter().cloned().collect();
+    // install-grub.pl compares both lists by symmetric difference.
+    let devices: BTreeSet<_> = config.devices.iter().cloned().collect();
+    let config_args: BTreeSet<_> = config.extra_grub_install_args.iter().cloned().collect();
     state.efi == config.efi_target()
-        && state.devices == config.devices.join(",")
+        && state.devices == devices
         && state.efi_mount_point == config.efi_sys_mount_point
         && state.grub == config.grub
         && state.grub_efi == config.grub_efi
@@ -300,6 +306,9 @@ fn unquote_shell_value(raw: &str) -> String {
 }
 
 fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
+    if text.contains('\0') {
+        return Err("NUL byte in /boot/grub/state".into());
+    }
     // Match install-grub.pl's chomp on Linux. str::lines would silently
     // remove a trailing CR and mistake a reinstall for a menu update.
     let lines: Vec<&str> = text.split_terminator('\n').take(6).collect();
@@ -307,7 +316,8 @@ fn parse_grub_state(text: &str) -> std::result::Result<GrubState, String> {
         return Err("incomplete /boot/grub/state".into());
     }
     let efi = lines[2].to_owned();
-    let devices = lines[3].to_owned();
+    // Perl's split /,/ removes trailing empty fields only.
+    let devices = lines[3].trim_end_matches(',').split(',').map(str::to_owned).collect();
     let efi_mount_point = lines[4].to_owned();
     let json_line = lines.get(5).copied().unwrap_or("").trim();
     let json_value: serde_json::Value = if json_line.is_empty() {
@@ -574,7 +584,7 @@ where
     if !same_device(target_dev, &parent_path) {
         return Err(Failure(format!(
             "Refusing to install BIOS GRUB: {target_dev} is not the disk containing {expected_root}; {}",
-            remedy.advice(&parent)
+            remedy.advice(target_dev, &parent)
         )));
     }
     Ok(())
@@ -682,10 +692,23 @@ mod tests {
         for devices in [["nodev", "/dev/vdb"], ["/dev/vdb", "nodev"]] {
             let config = parse_grub_config_xml(&sample_xml(grub, &devices, &[], "")).unwrap();
             assert_eq!(config.single_raw_bios_target(), Some("/dev/vdb"));
-            let state = parse_grub_state(&sample_state(grub, &devices.join(","), "[]")).unwrap();
-            assert!(state_matches_config(&state, &config));
-            let previous = parse_grub_state(&sample_state(grub, "/dev/vdb", "[]")).unwrap();
-            assert!(!state_matches_config(&previous, &config));
+            for recorded in ["nodev,/dev/vdb", "/dev/vdb,nodev", "nodev,/dev/vdb,nodev", "nodev,/dev/vdb,"] {
+                let state = parse_grub_state(&sample_state(grub, recorded, "[]")).unwrap();
+                assert!(state_matches_config(&state, &config), "{recorded} vs {devices:?}");
+            }
+            for recorded in ["/dev/vdb", "nodev,/dev/vdc", "nodev,,/dev/vdb"] {
+                let state = parse_grub_state(&sample_state(grub, recorded, "[]")).unwrap();
+                assert!(!state_matches_config(&state, &config), "{recorded} vs {devices:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nul_bytes_in_grub_state_preclude_a_menu_only_update() {
+        let state = sample_state("/nix/store/patched-grub-2.14", "/dev/vdb", "[]");
+        for field in ["grub\n", "no\n", "/dev/vdb\n", "/boot\n"] {
+            let damaged = state.replacen(field, &format!("{}\0\n", field.trim_end()), 1);
+            assert!(parse_grub_state(&damaged).is_err(), "{field:?}");
         }
     }
 
@@ -910,8 +933,11 @@ mod tests {
             .0
         };
         let message = shifted(Remedy::SetDevice);
-        assert!(message.contains("boot.loader.grub.device (or devices)"), "{message}");
-        assert!(message.contains("/dev/vda"), "{message}");
+        assert!(message.contains("replace /dev/vdb"), "{message}");
+        assert!(message.contains("existing boot.loader.grub"), "{message}");
+        assert!(message.contains("mirroredBoots"), "{message}");
+        assert!(message.contains("/dev/disk/by-id path for /dev/vda"), "{message}");
+        assert!(message.contains("Do not add a second target"), "{message}");
 
         // An earlier generation can't be reconfigured, so a refused rollback
         // names the boot menu and not the setting.

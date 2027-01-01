@@ -1911,13 +1911,18 @@ XFS root and a single raw BIOS target (via `boot.loader.grub.device`,
 verifies that the target still contains that root before writing GRUB, and
 refuses a reassigned device name. GRUB skips `nodev` when installing but keeps
 it in the recorded device list. A list with `nodev` and one disk therefore
-needs the same check as that disk alone. Set the option the refusal names
-(`boot.loader.grub.device` or `devices`) to the disk's `/dev/disk/by-id` path
-before retrying such an update; with `nodev` it names `devices`, because
-changing `device` would leave the old name in the list. An update
-that only rewrites the boot menu names no disk, so it is not checked: the guard
-compares `/boot/grub/state` with what NixOS's `install-grub.pl` would record
-(using `config.system.build.grub`). `yukimi-helper` runs the same BIOS target
+needs the same check as that disk alone. After a refusal, replace the stale
+path where it appears in the existing GRUB configuration with the whole
+disk's `/dev/disk/by-id` path and rebuild. NixOS merges the device settings.
+Adding a second target leaves the old disk in the list and GRUB can write
+to both. With `device = "nodev"` and the disk in `devices`, edit `devices`.
+
+For menu-only updates, the guard compares `/boot/grub/state` with what
+NixOS's `install-grub.pl` would record (using `config.system.build.grub`).
+Both guards compare devices and install arguments as sets, so order and
+duplicates do not force a disk check. A NUL byte in the state file makes
+both guards verify the target before proceeding.
+`yukimi-helper` runs the same BIOS target
 check (scoped to Genkan's UUID-pinned XFS root without a separate `/boot`)
 before switching profiles on `rollback`, `change`, `clean`, and `delete`,
 protecting against rolling back to a pre-fix generation whose own installer is
@@ -1941,7 +1946,9 @@ counts, and bootloader guard selection (including single-device `devices` and
 `checks.x86_64-linux.grub-xfs-btree-vm` checks a reassigned disk name with
 both `device` and `devices`, then upgrades a running BIOS/XFS system and boots
 the new initrd from its disk. With the name stale again, a menu update and a
-same-GRUB rollback must succeed. A forced reinstall, a change to the ZFS
+same-GRUB rollback must succeed even if the device order changes. The VM
+also checks Yukimi's repair advice and refusals with damaged GRUB state.
+A forced reinstall, a change to the ZFS
 variant and a Yukimi rollback to that variant or a pre-fix generation must
 leave the profile, update receipt, boot menu, GRUB state and other disk
 unchanged. These are component fixtures using minimal NixOS systems.

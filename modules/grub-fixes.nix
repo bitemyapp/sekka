@@ -72,23 +72,25 @@ in
           # Unless a reinstallation is forced or the recorded state differs,
           # NixOS only rewrites the boot menu, which names no disk. Refusing
           # that would leave deleted generations in the menu.
-          # Supply defaults for absent JSON keys only. jq's // also replaces
-          # false, which install-grub.pl distinguishes from an empty path.
+          # Read the file directly with jq. Bash strings lose embedded NULs
+          # that Perl keeps. Like install-grub.pl, drop only trailing empty
+          # device fields and compare both lists as sets. Supply defaults
+          # for absent JSON keys only (jq's // would also replace false).
           if [[ "''${NIXOS_INSTALL_BOOTLOADER:-}" != 1 && "''${NIXOS_INSTALL_GRUB:-}" != 1 &&
-            -n ${lib.escapeShellArg grubPackage} && -r /boot/grub/state ]]; then
-            mapfile -t state < /boot/grub/state
-            if [[ "''${state[2]:-}" == "no" &&
-              "''${state[3]:-}" == ${lib.escapeShellArg (lib.concatStringsSep "," mirror.devices)} &&
-              "''${state[4]:-}" == ${lib.escapeShellArg efiMountPoint} ]] &&
-              printf '%s\n' "''${state[5]:-}" | ${jq} -e \
-                --arg grub ${lib.escapeShellArg grubPackage} \
-                --argjson args ${lib.escapeShellArg (builtins.toJSON grub.extraGrubInstallArgs)} \
-                '{grubEfi: "", extraGrubInstallArgs: []} + .
-                 | .grub == $grub and .grubEfi == ""
-                   and (.extraGrubInstallArgs | unique) == ($args | unique)' \
-                >/dev/null 2>&1; then
-              exec ${original} "$@"
-            fi
+            -n ${lib.escapeShellArg grubPackage} && -r /boot/grub/state ]] &&
+            ${jq} -Rse \
+              --arg grub ${lib.escapeShellArg grubPackage} \
+              --arg mount ${lib.escapeShellArg efiMountPoint} \
+              --argjson devices ${lib.escapeShellArg (builtins.toJSON mirror.devices)} \
+              --argjson args ${lib.escapeShellArg (builtins.toJSON grub.extraGrubInstallArgs)} \
+              'index("\u0000") == null and (split("\n")
+               | .[2] == "no" and .[4] == $mount
+                 and (.[3] | sub(",+$"; "") | split(",") | unique) == ($devices | unique)
+                 and (.[5] | fromjson | {grubEfi: "", extraGrubInstallArgs: []} + .
+                      | .grub == $grub and .grubEfi == ""
+                        and (.extraGrubInstallArgs | unique) == ($args | unique)))' \
+              /boot/grub/state >/dev/null 2>&1; then
+            exec ${original} "$@"
           fi
           expected=${lib.escapeShellArg root.device}
           target=${lib.escapeShellArg target}
@@ -106,7 +108,7 @@ in
           [[ -n "$parent" ]] ||
             refuse "cannot identify the parent disk of $part"
           [[ -b "$target" && "$target" -ef "/dev/$parent" ]] ||
-            refuse "$target is not the disk containing $expected; set ${deviceOption} to the /dev/disk/by-id path of /dev/$parent"
+            refuse "$target is not the disk containing $expected; replace $target in ${deviceOption} with the whole-disk /dev/disk/by-id path for /dev/$parent"
           exec ${original} "$@"
         '';
   };

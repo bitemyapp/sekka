@@ -105,7 +105,7 @@ let
             if [[ ${other} -ef /dev/vdb ]]; then
               refused "$next/bin/switch-to-configuration" boot
               refused "$devices_next/bin/switch-to-configuration" boot
-              [[ "$output" == *"set boot.loader.grub.devices to"* ]]
+              [[ "$output" == *"replace /dev/vdb in boot.loader.grub.devices with"* ]]
               echo SEKKA_GRUB_XFS_BOOT_OK marker=refused
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
@@ -161,8 +161,14 @@ let
               # Rolling back between generations sharing the installed GRUB is menu-only.
               ${yukimiHelper}/bin/yukimi-helper rollback 2
               test "$(readlink "$profile")" = "system-2-link"
-              # A JSON boolean is not the empty EFI package path recorded by GRUB.
               cp /boot/grub/state /run/grub-state
+              # Bash drops the NUL, but Perl sees a changed EFI field and
+              # would reinstall GRUB on the other disk.
+              sed -i '3s/$/\x00/' /boot/grub/state
+              refused "$update" boot
+              refused ${yukimiHelper}/bin/yukimi-helper rollback 2
+              cp /run/grub-state /boot/grub/state
+              # A JSON boolean is not the empty EFI package path recorded by GRUB.
               sed -i 's/"grubEfi":""/"grubEfi":false/' /boot/grub/state
               grep -F '"grubEfi":false' /boot/grub/state
               refused "$update" boot
@@ -170,11 +176,30 @@ let
               # GRUB records nodev in its state but skips it when writing disks.
               refused "$nodev_next/bin/switch-to-configuration" boot
               # Changing device instead would leave /dev/vdb in the list.
-              [[ "$output" == *"set boot.loader.grub.devices to"* ]]
+              [[ "$output" == *"replace /dev/vdb in boot.loader.grub.devices with"* ]]
               sed -i 's/"extraGrubInstallArgs":\[\]/"extraGrubInstallArgs":["--old"]/' /boot/grub/state
               grep -F -- --old /boot/grub/state
               refused "$update" boot
               refused ${yukimiHelper}/bin/yukimi-helper rollback 2
+              # Yukimi sees the merged device list. Its repair must replace
+              # the old path, even when the scalar option is "nodev".
+              cp /run/grub-state /boot/grub/state
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --set "$nodev_next"
+              refused ${yukimiHelper}/bin/yukimi-helper delete 1
+              test -e "$profile-1-link"
+              [[ "$output" == *"replace /dev/vdb"*"existing boot.loader.grub"*"Do not add a second target"* ]]
+              # The installer compares sets, including nodev. A missing
+              # entry still matters, but order and repetition do not.
+              sed -i '4cnodev,,/dev/vdb' /boot/grub/state
+              refused "$nodev_next/bin/switch-to-configuration" boot
+              sed -i '4cnodev,/dev/vdb' /boot/grub/state
+              rm /boot/grub/grub.cfg
+              "$nodev_next/bin/switch-to-configuration" boot
+              test -s /boot/grub/grub.cfg
+              ${pkgs.nix}/bin/nix-env --profile "$profile" --switch-generation 2
+              sed -i '4cnodev,/dev/vdb,nodev' /boot/grub/state
+              ${yukimiHelper}/bin/yukimi-helper rollback 5
+              test "$(readlink "$profile")" = "system-5-link"
               echo SEKKA_GRUB_XFS_BOOT_OK marker=menu
               exec ${pkgs.systemd}/bin/systemctl --no-block poweroff
             fi
