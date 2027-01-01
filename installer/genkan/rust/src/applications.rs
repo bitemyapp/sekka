@@ -105,11 +105,13 @@ impl ApplicationSelection {
 mod tests {
     use super::*;
     #[test]
-    fn download_only_uta_is_selectable_without_proprietary_consent() {
-        let selection = ApplicationSelection::parse(vec!["uta".into()], false).unwrap();
-        assert_eq!(selection.ids(), ["uta"]);
-        assert!(!selection.selected()[0].preload);
-        assert!(!default_selection().contains(&"uta".to_string()));
+    fn free_downloads_are_optional_and_selectable_without_proprietary_consent() {
+        for id in ["uta", "openbnet"] {
+            let selection = ApplicationSelection::parse(vec![id.into()], false).unwrap();
+            assert_eq!(selection.ids(), [id]);
+            assert!(!selection.selected()[0].preload);
+            assert!(!default_selection().contains(&id.to_string()));
+        }
         assert!(
             catalog()
                 .iter()

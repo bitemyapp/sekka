@@ -223,6 +223,12 @@ in
       enable = true;
       package = applicationPkgs.steam;
     };
+    # OpenBattlenet launches games through umu and Proton. Supply drivers
+    # for both architectures even when Steam isn't selected.
+    hardware.graphics = lib.mkIf (has "openbnet") {
+      enable = lib.mkDefault true;
+      enable32Bit = lib.mkDefault true;
+    };
     # Git LFS comes with Git. Its filter in /etc/gitconfig is what
     # `git lfs install` would set per account: without it, LFS files clone as
     # pointer files. Git LFS adds each repository's hooks itself.

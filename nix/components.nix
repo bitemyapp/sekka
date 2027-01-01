@@ -4,6 +4,7 @@
 {
   nixpkgs,
   applications,
+  openbnet,
   superluminal,
   tracy,
   uta,
@@ -50,6 +51,7 @@ rec {
         }).package;
       # Some upstream flakes have no output for a target (Superluminal on ARM).
       # Let checks report that absence without evaluating a missing attribute.
+      openbnet = openbnet.packages.${target}.default or null;
       superluminal = superluminal.packages.${target}.default or null;
       tracy = tracy.packages.${target}.tracy or null;
       # With the session's fonts, which it draws with too.

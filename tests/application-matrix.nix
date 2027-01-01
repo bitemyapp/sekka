@@ -51,6 +51,13 @@ assert c.calamares.applications == expected;
 assert manifest.selected == expected;
 assert c.programs.firefox.enable == has "firefox";
 assert c.programs.steam.enable == has "steam";
+assert
+  !has "openbnet"
+  || (
+    c.hardware.graphics.enable
+    && c.hardware.graphics.enable32Bit
+    && builtins.elem flake.packages.x86_64-linux.openbnet.outPath (map (p: p.path) manifest.packages)
+  );
 assert c.virtualisation.docker.rootless.enable == has "docker";
 # Rootless Docker starts only for regular users, not the login screen's.
 assert !has "docker" || c.systemd.user.services.docker.unitConfig.ConditionUser == "!@system";

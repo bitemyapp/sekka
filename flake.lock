@@ -585,6 +585,27 @@
         "type": "github"
       }
     },
+    "openbnet": {
+      "inputs": {
+        "nixpkgs": [
+          "applications"
+        ],
+        "rust-overlay": "rust-overlay_2"
+      },
+      "locked": {
+        "lastModified": 1798058338,
+        "narHash": "sha256-mXp87zZ7iveAfX473yDvMcxeEgMxdpR4Alyjj3W+X0I=",
+        "owner": "GloriousEggroll",
+        "repo": "openbnet",
+        "rev": "22661cdd2769f200ad6c2d70c0e29143fddc81e6",
+        "type": "github"
+      },
+      "original": {
+        "owner": "GloriousEggroll",
+        "repo": "openbnet",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "ai-apps": "ai-apps",
@@ -593,6 +614,7 @@
         "fh": "fh",
         "nixpkgs": "nixpkgs_5",
         "omp": "omp",
+        "openbnet": "openbnet",
         "superluminal": "superluminal",
         "tracy": "tracy",
         "uta": "uta"
@@ -628,6 +650,27 @@
         "owner": "oxalica",
         "repo": "rust-overlay",
         "rev": "4740c1e9f7ac4f135d7944780e1e891f5605a9cd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
+      "inputs": {
+        "nixpkgs": [
+          "openbnet",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797752985,
+        "narHash": "sha256-7OztTGEjvu6ZBxzPvShvTuGO+hN85R8HHRMrDNWEkFQ=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "61811966f23788444354669db4eaaa843e5a45fb",
         "type": "github"
       },
       "original": {
