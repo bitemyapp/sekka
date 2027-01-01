@@ -581,8 +581,8 @@ fn delay_commit(timer: &wp_commit_timer_v1::WpCommitTimerV1, delay: Duration) {
     timer.set_timestamp((at.as_secs() >> 32) as u32, at.as_secs() as u32, at.subsec_nanos());
 }
 
-/// Desync submits the cached transaction. Switching back to sync while
-/// its timer is running affects only subsequent commits.
+/// Desync submits both cached commits. Only the second has a timestamp.
+/// Switching back to sync while it waits affects only subsequent commits.
 fn resynchronize_timed_child(renderer: &str) {
     let (c, current) = start_with_renderer(renderer);
     let mut a = Client::new(&c, "org.example.probe");
@@ -592,7 +592,8 @@ fn resynchronize_timed_child(renderer: &str) {
     let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
     let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let timer = timing.get_timer(&child, &a.qh, ());
-    let first = a.buffer(60, 40, 0x22aa44);
+    let first = a.buffer(60, 40, 0x333333);
+    let ready = a.buffer(60, 40, 0x22aa44);
     let timed = a.buffer(60, 40, 0xaa2244);
     child.attach(Some(&first), 0, 0);
     child.damage_buffer(0, 0, 60, 40);
@@ -601,7 +602,14 @@ fn resynchronize_timed_child(renderer: &str) {
     a.roundtrip();
     assert_eq!(releases(&first), current);
 
-    let delay = Duration::from_millis(500);
+    c.settle();
+    child.attach(Some(&ready), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    a.roundtrip();
+    assert_eq!(releases(&ready), 0, "the first cached commit still waits for its parent");
+
+    let delay = Duration::from_secs(1);
     let sent = Instant::now();
     delay_commit(&timer, delay);
     child.attach(Some(&timed), 0, 0);
@@ -610,12 +618,15 @@ fn resynchronize_timed_child(renderer: &str) {
     sub.set_desync();
     sub.set_sync();
     a.roundtrip();
-    assert_eq!(releases(&first), current, "replacement still blocked");
+    assert_eq!(releases(&first), 1, "desync replaced the original image");
+    assert_eq!(releases(&ready), current, "the later timestamp cannot block the first cached commit");
     assert_eq!(releases(&timed), 0, "upload still blocked");
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the untimed image appears on desync");
 
     // No parent commit. Pixman releases the old buffer on replacement,
     // GLES releases the new one on upload. Allow a frame of vblank lead.
-    a.wait("the independent timed commit", |_| releases(&first) == 1 && releases(&timed) == current);
+    a.wait("the independent timed commit", |_| releases(&ready) == 1 && releases(&timed) == current);
     assert!(sent.elapsed() >= delay - Duration::from_millis(20), "timestamp ignored");
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0xaa2244), "the timed child updated independently");
@@ -628,6 +639,8 @@ fn resynchronize_timed_child(renderer: &str) {
     assert_eq!(releases(&timed), current);
     a.surface.commit();
     a.roundtrip();
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&ready), 1);
     assert_eq!(releases(&timed), 1);
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x2266cc), "the parent applied the detach");
@@ -641,6 +654,84 @@ fn resynchronize_timed_child_gles() {
 #[test]
 fn resynchronize_timed_child_pixman() {
     resynchronize_timed_child("pixman");
+}
+
+/// A child captured by a timed commit moves to another parent before
+/// that commit applies. The old parent's current tree no longer contains
+/// the child, but the transaction still owes it an update.
+fn reparent_timed_child(renderer: &str) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_sub = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    parent_sub.set_desync();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_sub = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let first = a.buffer(100, 80, 0x333333);
+    parent.attach(Some(&first), 0, 0);
+    parent.damage_buffer(0, 0, 100, 80);
+    parent.commit();
+    a.surface.commit();
+    a.roundtrip();
+    c.settle();
+
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&parent, &a.qh, ());
+    let timed = a.buffer(100, 80, 0xaa2244);
+    let image = a.buffer(60, 40, 0x22aa44);
+    child.attach(Some(&image), 0, 0);
+    child.damage_buffer(0, 0, 60, 40);
+    child.commit();
+    delay_commit(&timer, Duration::from_secs(1));
+    parent.attach(Some(&timed), 0, 0);
+    parent.damage_buffer(0, 0, 100, 80);
+    parent.commit();
+
+    // Move the child beside its old parent. The toplevel makes the new
+    // position visible, but cannot take the already submitted update.
+    old_sub.destroy();
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    sub.set_position(120, 0);
+    sub.set_desync();
+    a.surface.commit();
+    a.roundtrip();
+    let (x, y) = (w.geometry.x + 30, w.geometry.y + 20);
+    assert_eq!(releases(&first), current);
+    assert_eq!(releases(&timed), 0);
+    assert_eq!(releases(&image), 0, "the first parent still owns this commit");
+    let img = c.screenshot();
+    assert_px(&img, x, y, rgb(0x333333), "the original parent image");
+    assert_px(&img, x + 120, y, rgb(0x2266cc), "the child's image is still waiting");
+
+    // Observe the deadline through the old parent's own releases. No
+    // further child or toplevel commit should be needed to show the child.
+    a.wait("the original parent's timed update", |_| releases(&first) == 1 && releases(&timed) == current);
+    let img = c.screenshot();
+    assert_px(&img, x, y, rgb(0xaa2244), "the old parent updated without the child");
+    assert_px(&img, x + 120, y, rgb(0x22aa44), "the child updated at its new position");
+    a.roundtrip();
+    assert_eq!(releases(&image), current, "the reparented child was processed at the deadline");
+
+    child.attach(None, 0, 0);
+    child.commit();
+    parent.attach(None, 0, 0);
+    parent.commit();
+    a.roundtrip();
+    assert_eq!(releases(&image), 1);
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&timed), 1);
+}
+
+#[test]
+fn reparent_timed_child_gles() {
+    reparent_timed_child("gles");
+}
+
+#[test]
+fn reparent_timed_child_pixman() {
+    reparent_timed_child("pixman");
 }
 
 /// A timer delays a toplevel commit. Cover both reuse of the current
