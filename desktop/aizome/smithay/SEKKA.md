@@ -35,10 +35,12 @@ The local behavior changes are concentrated in three places.
   excludes a new commit or destruction. No event is sent after destroy.
 - [Compositor transactions](src/wayland/compositor/transaction.rs)
   take the committed updates of direct children by value. The
-  [surface tree](src/wayland/compositor/tree.rs) keeps each update
-  separate until the parent takes it or desynchronization submits it.
-  Delayed updates keep their original root. A child that moved out of
-  that tree needs its own rendering callback.
+  [surface tree](src/wayland/compositor/tree.rs) records each dependency
+  by surface and commit serial. A delayed update stays separately
+  addressable until application. After reparenting, two roots may need
+  different prefixes of the same child's commits. Each can apply as
+  soon as its own constraints allow. A child that moved out of the
+  submitting tree needs its own rendering callback.
 - [Renderer surface state](src/backend/renderer/utils/wayland.rs)
   distinguishes unmapped, retained and copied content. The single
   drawing context gets a scoped upload request. Only a successful

@@ -9,7 +9,7 @@ use crate::{
 use super::{
     cache::MultiCache,
     handlers::{is_effectively_sync, SurfaceUserData},
-    transaction::{Blocker, Transaction, TransactionQueue},
+    transaction::{Blocker, TransactionQueue, Update},
     BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
 };
 use std::{
@@ -25,38 +25,6 @@ use wayland_server::{
 
 type CommitHook = dyn Fn(&mut dyn Any, &DisplayHandle, &WlSurface) + Send + Sync;
 type DestructionHook = dyn Fn(&mut dyn Any, &WlSurface) + Send + Sync;
-
-// A synchronized commit is still independently schedulable until a
-// desynchronized update reaches it. Keep its blockers here, alongside
-// the exact direct-child serials it captured, never a second buffer.
-struct Update {
-    id: Serial,
-    blockers: Vec<Box<dyn Blocker + Send>>,
-    children: Vec<(Weak<WlSurface>, Serial)>,
-    dependent: Option<Weak<WlSurface>>,
-}
-
-impl Update {
-    // Once submitted, the transaction owns its dependencies and blockers
-    // regardless of subsequent changes to synchronization or parentage.
-    fn submit(mut self, root: &WlSurface) -> Transaction {
-        let mut tx = Transaction::new(root, self.id, self.blockers);
-        while let Some((child, through)) = self.children.pop() {
-            let Ok(surface) = child.upgrade() else { continue };
-            let mut data = PrivateSurfaceData::lock_user_data(&surface);
-            while data
-                .synchronized
-                .front()
-                .is_some_and(|update| update.id <= through)
-            {
-                let update = data.synchronized.pop_front().unwrap();
-                tx.include(&surface, update.id, update.blockers);
-                self.children.extend(update.children);
-            }
-        }
-        tx
-    }
-}
 
 /// Node of a subsurface tree, holding some user specified data type U
 /// at each node
@@ -364,6 +332,15 @@ impl PrivateSurfaceData {
         }
     }
 
+    // Transfer every newly reachable synchronized update, retaining
+    // its serial and any dependencies of its own until application.
+    pub(super) fn take_synchronized(surface: &WlSurface, through: Serial, mut take: impl FnMut(Update)) {
+        let mut data = Self::lock_user_data(surface);
+        while data.synchronized.front().is_some_and(|u| u.id <= through) {
+            take(data.synchronized.pop_front().unwrap());
+        }
+    }
+
     fn submit<C: CompositorHandler + 'static>(
         updates: impl IntoIterator<Item = Update>,
         surface: &WlSurface,
@@ -374,7 +351,7 @@ impl PrivateSurfaceData {
         let transactions = {
             let mut guard = state.client_compositor_state(&client).queue.lock().unwrap();
             let queue = guard.get_or_insert_with(TransactionQueue::default);
-            queue.extend(updates.into_iter().map(|update| update.submit(surface)));
+            queue.submit(surface, updates);
             queue.take_ready()
         };
         // Applying a transaction may re-enter the queue via blocker_cleared.

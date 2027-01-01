@@ -1,10 +1,9 @@
-// While synchronized, an update stays on its surface. A parent commit
-// records the serial of its direct dependency. Only submission to the
-// client's queue turns reachable updates into one atomic transaction.
-// This distinction matters if a child moves or desynchronizes first.
+// A synchronized update stays on its surface until an independent
+// commit reaches it. Only after all constraints are satisfied do those
+// updates form a single transaction for the compositor to apply.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::{atomic::AtomicBool, Arc},
 };
@@ -74,12 +73,21 @@ impl Blocker for Barrier {
     }
 }
 
+// Dependencies describe committed snapshots in MultiCache. They never
+// duplicate a buffer or its ownership guard.
+#[derive(Debug)]
+pub(super) struct Update {
+    pub(super) id: Serial,
+    pub(super) blockers: Vec<Box<dyn Blocker + Send>>,
+    pub(super) children: Vec<(Weak<WlSurface>, Serial)>,
+    pub(super) dependent: Option<Weak<WlSurface>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Transaction {
     // The common one-surface transaction needs no collection allocation.
     root: (Weak<WlSurface>, Serial),
     descendants: IndexMap<Weak<WlSurface>, Serial>,
-    blockers: Vec<Box<dyn Blocker + Send>>,
 }
 
 impl fmt::Debug for Box<dyn Blocker + Send> {
@@ -89,57 +97,17 @@ impl fmt::Debug for Box<dyn Blocker + Send> {
 }
 
 impl Transaction {
-    pub(super) fn new(surface: &WlSurface, id: Serial, blockers: Vec<Box<dyn Blocker + Send>>) -> Self {
-        Self {
-            root: (surface.downgrade(), id),
-            descendants: IndexMap::new(),
-            blockers,
+    fn ready(root: (Weak<WlSurface>, Serial), children: &mut Vec<(Weak<WlSurface>, Update)>) -> Self {
+        // Applying the newest selected snapshot merges its predecessors
+        // in order. Notify the compositor just once per surface.
+        let mut descendants = IndexMap::new();
+        for (child, update) in children.drain(..) {
+            let latest = descendants.entry(child).or_insert(update.id);
+            if *latest < update.id {
+                *latest = update.id;
+            }
         }
-    }
-
-    pub(super) fn include(
-        &mut self,
-        surface: &WlSurface,
-        id: Serial,
-        mut blockers: Vec<Box<dyn Blocker + Send>>,
-    ) {
-        let latest = self.descendants.entry(surface.downgrade()).or_insert(id);
-        if *latest < id {
-            *latest = id;
-        }
-        if self.blockers.is_empty() {
-            self.blockers = blockers;
-        } else {
-            self.blockers.append(&mut blockers);
-        }
-    }
-
-    fn surfaces(&self) -> impl Iterator<Item = &Weak<WlSurface>> {
-        std::iter::once(&self.root.0).chain(self.descendants.keys())
-    }
-
-    /// Computes the global state of the transaction with regard to its blockers
-    ///
-    /// The logic is:
-    ///
-    /// - if at least one blocker is cancelled, the transaction is cancelled
-    /// - otherwise, if at least one blocker is pending, the transaction is pending
-    /// - otherwise, all blockers are released, and the transaction is also released
-    pub(crate) fn state(&self) -> BlockerState {
-        // In case all of our surfaces have been destroyed we can cancel this transaction
-        // as we won't apply its state anyway
-        if !self.surfaces().any(Weak::is_alive) {
-            return BlockerState::Cancelled;
-        }
-
-        use BlockerState::*;
-        self.blockers
-            .iter()
-            .fold(Released, |acc, blocker| match (acc, blocker.state()) {
-                (Cancelled, _) | (_, Cancelled) => Cancelled,
-                (Pending, _) | (_, Pending) => Pending,
-                (Released, Released) => Released,
-            })
+        Self { root, descendants }
     }
 
     pub(crate) fn apply<C: CompositorHandler + 'static>(self, dh: &DisplayHandle, state: &mut C) {
@@ -172,46 +140,134 @@ impl Transaction {
     }
 }
 
-// This queue should be per-client
+// A delayed parent must not monopolize a shared prefix. For example,
+// after reparenting, P can depend on C1 while Q needs C1 and C2. Either
+// can submit first. If only C2 has a timer, P must still apply C1 now.
+type Key = (Weak<WlSurface>, u32);
+
 #[derive(Debug, Default)]
 pub(crate) struct TransactionQueue {
-    transactions: VecDeque<Transaction>,
-    // we keep the hashset around to reuse allocations
-    seen_surfaces: HashSet<u32>,
+    roots: VecDeque<(Weak<WlSurface>, Update)>,
+    // Only deferred work needs an index. A desynchronized update is a
+    // separate root: it orders subsequent commits on that surface but
+    // cannot be taken through an old parent's child dependency.
+    blocked_roots: HashSet<Key>,
+    synchronized: HashMap<Key, Update>,
+    // Reuse traversal storage across submissions, including wide trees.
+    children: Vec<(Weak<WlSurface>, Update)>,
 }
 
 impl TransactionQueue {
-    pub(super) fn extend(&mut self, transactions: impl IntoIterator<Item = Transaction>) {
-        self.transactions.extend(transactions);
+    pub(super) fn submit(&mut self, surface: &WlSurface, updates: impl IntoIterator<Item = Update>) {
+        self.roots
+            .extend(updates.into_iter().map(|u| (surface.downgrade(), u)));
+    }
+
+    // Collect exactly the prefix named by this edge. Each update moves
+    // once, even for a diamond in the dependency graph. No surface lock
+    // is held while following an edge to another surface.
+    fn collect(&mut self, child: &Weak<WlSurface>, through: Serial) {
+        let start = self.children.len();
+        if let Ok(surface) = child.upgrade() {
+            PrivateSurfaceData::take_synchronized(&surface, through, |update| {
+                self.children.push((child.clone(), update));
+            });
+        }
+        if !self.synchronized.is_empty() {
+            // A previous submission may already hold an older part of
+            // this prefix. Stop at the first applied or independent update.
+            let previous = self
+                .children
+                .get(start)
+                .map_or(through.0, |(_, u)| u.id.0.wrapping_sub(1));
+            let mut key = (child.clone(), previous);
+            while let Some(update) = self.synchronized.remove(&key) {
+                key.1 = key.1.wrapping_sub(1);
+                self.children.push((child.clone(), update));
+            }
+        }
+    }
+
+    fn collect_children(&mut self, root: &Update) {
+        for (child, through) in &root.children {
+            self.collect(child, *through);
+        }
+        let mut i = 0;
+        while i < self.children.len() {
+            for j in 0..self.children[i].1.children.len() {
+                let (child, through) = self.children[i].1.children[j].clone();
+                self.collect(&child, through);
+            }
+            i += 1;
+        }
+    }
+
+    fn blocked_by_root(&self, surface: &Weak<WlSurface>, id: Serial) -> bool {
+        !self.blocked_roots.is_empty()
+            && self
+                .blocked_roots
+                .contains(&(surface.clone(), id.0.wrapping_sub(1)))
+    }
+
+    fn state(&self, surface: &Weak<WlSurface>, root: &Update) -> BlockerState {
+        use BlockerState::*;
+        if !surface.is_alive() && !self.children.iter().any(|(s, _)| s.is_alive()) {
+            return Cancelled;
+        }
+        let updates = std::iter::once((surface, root)).chain(self.children.iter().map(|(s, u)| (s, u)));
+        let mut state = Released;
+        for (s, update) in updates {
+            if self.blocked_by_root(s, update.id) {
+                state = Pending;
+            }
+            for blocker in &update.blockers {
+                match blocker.state() {
+                    Cancelled => return Cancelled,
+                    Pending => state = Pending,
+                    Released => (),
+                }
+            }
+        }
+        state
     }
 
     pub(crate) fn take_ready(&mut self) -> Vec<Transaction> {
         let mut ready = Vec::new();
-        self.seen_surfaces.clear();
-        // Visit each entry once. Requeue delayed transactions in order
-        // without shifting the rest of a potentially long timed burst.
-        for _ in 0..self.transactions.len() {
-            let tx = self.transactions.pop_front().unwrap();
-            match tx.state() {
-                BlockerState::Cancelled => continue,
-                BlockerState::Released
-                    if self.seen_surfaces.is_empty()
-                        || !tx
-                            .surfaces()
-                            .any(|s| s.is_alive() && self.seen_surfaces.contains(&s.id().protocol_id())) =>
-                {
-                    ready.push(tx)
+        loop {
+            let mut waiting_on_child = false;
+            let before = self.roots.len();
+            for _ in 0..before {
+                let (surface, root) = self.roots.pop_front().unwrap();
+                self.collect_children(&root);
+                // A root cannot consume a previously submitted synchronized
+                // update on its own surface. Its candidate must go first.
+                let predecessor = !self.synchronized.is_empty()
+                    && self
+                        .synchronized
+                        .contains_key(&(surface.clone(), root.id.0.wrapping_sub(1)));
+                let state = self.state(&surface, &root);
+                if state == BlockerState::Pending || (predecessor && state == BlockerState::Released) {
+                    waiting_on_child |= predecessor;
+                    self.synchronized
+                        .extend(self.children.drain(..).map(|(s, u)| ((s, u.id.0), u)));
+                    self.blocked_roots.insert((surface.clone(), root.id.0));
+                    self.roots.push_back((surface, root));
+                    continue;
                 }
-                _ => {
-                    self.seen_surfaces.extend(
-                        tx.surfaces()
-                            .filter(|s| s.is_alive())
-                            .map(|s| s.id().protocol_id()),
-                    );
-                    self.transactions.push_back(tx);
+                if !self.blocked_roots.is_empty() {
+                    self.blocked_roots.remove(&(surface.clone(), root.id.0));
+                }
+                if state == BlockerState::Released {
+                    ready.push(Transaction::ready((surface, root.id), &mut self.children));
+                } else {
+                    self.children.clear();
                 }
             }
+            // A later candidate may have consumed a previously blocked
+            // prefix. Only retry if a root waited on one and we made progress.
+            if !waiting_on_child || before == self.roots.len() {
+                return ready;
+            }
         }
-        ready
     }
 }
