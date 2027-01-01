@@ -86,14 +86,10 @@ impl Aizome {
     /// release of each already-copied use. Reattaching the buffer on the
     /// same surface hands release ownership back to Smithay before upload,
     /// and a copied commit holds it again once `commit` has sent any release
-    /// Smithay still owed for an uncopied use.
+    /// Smithay still owed for an uncopied use. Callers must pass a live
+    /// `Buffer` so its `buffer_destroyed` callback can still reclaim the hold.
     fn release_copied(&mut self, surface: &WlSurface, buffer: Buffer) {
-        // A sync subsurface may have committed and destroyed this buffer
-        // before its parent applies the commit. Its destroy callback has
-        // already run, so retaining it now would keep its SHM pool forever.
-        if !buffer.is_alive() {
-            return;
-        }
+        debug_assert!(buffer.is_alive());
         let held = self.released_shm.entry(buffer.id()).or_default();
         // If an earlier use is no longer owned by its surface, dropping our
         // sole clone emits this commit's release and reclaims the slot. Any
@@ -215,6 +211,10 @@ impl CompositorHandler for State {
         self.backend.early_import(surface);
         if !fresh_shm.is_empty() {
             for (copied_surface, buffer) in self.backend.import_shm(surface, &fresh_shm) {
+                // A sync subsurface may have committed and destroyed this
+                // buffer before its parent applies the commit. Its destroy
+                // callback has already run, so retaining it now would keep
+                // its SHM pool forever.
                 if !buffer.is_alive() {
                     continue;
                 }
