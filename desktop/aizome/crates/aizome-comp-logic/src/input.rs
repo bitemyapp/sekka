@@ -121,7 +121,10 @@ impl InputExt for State {
     fn logic_pointer_button(&mut self, button: u32, pressed: bool, time: u32) {
         let Some(pointer) = self.az.seat.get_pointer() else { return };
         let serial = SERIAL_COUNTER.next_serial();
-        if pressed {
+        let picking = self.lg.r().overlays.area.is_some();
+        // A press for the picker isn't one outside the menus: they stay for
+        // the picture.
+        if pressed && !picking {
             let pos = pointer.current_location();
             let under = match self.under(pos) {
                 Under::Surface(f, _, _) => Some(f.0),
@@ -132,7 +135,10 @@ impl InputExt for State {
         // Whether an overlay took this button's press (a new press starts
         // afresh).
         let overlay_press = self.lg.m().interactive.overlay_presses.remove(&button);
-        if pressed && !pointer.is_grabbed() {
+        // An open menu has the pointer, but not from the picker over it.
+        let for_picker = picking || (!pressed && overlay_press);
+        let grabbed = pointer.is_grabbed() && !(for_picker && self.az.menu_has_pointer());
+        if pressed && !grabbed {
             let pos = pointer.current_location();
             if crate::overlays::pointer_button(self, button, true, pos) {
                 self.lg.m().interactive.overlay_presses.insert(button);
@@ -184,7 +190,7 @@ impl InputExt for State {
             }
         } else if !pressed
             && !self.az.forwarded_buttons.contains(&button)
-            && !pointer.is_grabbed()
+            && !grabbed
             && (crate::overlays::pointer_button(self, button, false, pointer.current_location()) || overlay_press)
         {
             // A release for an overlay that took its press, up still or

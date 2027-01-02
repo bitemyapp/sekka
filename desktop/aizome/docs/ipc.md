@@ -395,10 +395,12 @@ Keyboard focus, highest first:
    so a menu opened for a `binding` event (which carries no Wayland
    serial) can grab with the client's last serial, or 0. A press outside
    the client, or focus moving to another window, closes the menus (and
-   the press then does what it does there); one in another of the
-   client's surfaces is the client's to answer (the kit dismisses its
-   menus, its popovers and a program's own grabbing popups, such as the
-   shell's systray panels). An input method's grab of the keyboard
+   the press then does what it does there), but not one for the
+   area picker over them, which leaves the focus be too (❖⇧4 takes a
+   picture with the menu in it); one in another of the client's surfaces
+   is the client's to answer (the kit dismisses its menus, its popovers
+   and a program's own grabbing popups, such as the shell's systray
+   panels). An input method's grab of the keyboard
    (`zwp_input_method_v2`, which ibus holds while a text
    field has the keys) doesn't keep shut a menu of the client typed into
    or pointed at (a field's context menu) or of a layer surface (the

@@ -1145,7 +1145,7 @@ fn input_state(state: &State) -> aizome_ipc::InputState {
     let mut out = aizome_ipc::InputState::default();
     if let Some(pointer) = az.seat.get_pointer() {
         if pointer.is_grabbed() {
-            let popup = az.popup_grab.as_ref().is_some_and(|g| g.owns_serial(|s| pointer.has_grab(s)));
+            let popup = az.menu_has_pointer();
             out.pointer_grab = Some(if popup {
                 "popup".to_string()
             } else {

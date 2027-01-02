@@ -343,8 +343,9 @@ impl State {
             return;
         }
         self.dismiss_popup_grab();
-        let Some(pointer) = self.az.seat.get_pointer() else { return };
-        if pointer.is_grabbed() && self.az.popup_grab.as_ref().is_some_and(|g| g.owns_serial(|s| pointer.has_grab(s))) {
+        if self.az.menu_has_pointer()
+            && let Some(pointer) = self.az.seat.get_pointer()
+        {
             pointer.unset_grab(self, serial, time);
         }
     }
@@ -367,6 +368,12 @@ impl State {
 }
 
 impl Aizome {
+    /// The pointer's grab is the open menus' (an xdg_popup.grab).
+    pub fn menu_has_pointer(&self) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else { return false };
+        pointer.is_grabbed() && self.popup_grab.as_ref().is_some_and(|g| g.owns_serial(|s| pointer.has_grab(s)))
+    }
+
     /// What takes the keyboard from everything else: the lock surface while
     /// locked, else the topmost mapped layer surface on the overlay or top
     /// layer with exclusive keyboard interactivity.

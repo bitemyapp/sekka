@@ -42,9 +42,12 @@ impl Overlays {
         self.overview.is_some()
     }
 
-    /// Keys go to the compositor, not the focused client.
+    /// Keys go to the compositor, not the focused client. The area picker
+    /// takes them too, but before the client could (`area::key`): the focus
+    /// stays, since an open menu closes when the keyboard goes elsewhere,
+    /// and the menu may be what the picture is of.
     pub fn grabs_keyboard(&self) -> bool {
-        self.switcher.is_some() || self.overview.is_some() || self.area.is_some()
+        self.switcher.is_some() || self.overview.is_some()
     }
 
     pub fn animating(&self) -> bool {
