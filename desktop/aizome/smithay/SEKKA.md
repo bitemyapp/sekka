@@ -78,3 +78,31 @@ Build through Aizome's workspace and lockfile. Keep Smithay's build
 inputs in [the Nix source filter](../nix/default.nix) and in the
 [core's ABI fingerprint](../crates/aizome-comp-core/build.rs) so a
 logic library built from a different fork cannot load into the session.
+
+## Testing the fork
+
+Run the [Aizome protocol tests](../../../DEVELOPERS.md) against both
+renderers. A machine without a render node can still run the Pixman
+cases from the repository root.
+
+```sh
+nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml \
+  -p aizome-comp --test protocols -- shm:: --skip _gles
+```
+
+For the library tests, including the SHM state transitions, use a
+standalone copy. This keeps the upstream development dependencies
+outside the compositor's lockfile. Start in the repository root in
+`nix develop .#aizome`. The first invocation needs registry access for
+any missing development dependencies. Subsequent runs in that copy can
+use `--locked`.
+
+```sh
+scratch=$(mktemp -d)
+git archive HEAD desktop/aizome/smithay desktop/aizome/crates/aizome-typestate |
+  tar -x -C "$scratch"
+fork="$scratch/desktop/aizome/smithay"
+cp desktop/aizome/Cargo.lock "$fork/Cargo.lock"
+cargo test --manifest-path "$fork/Cargo.toml" --lib --no-default-features \
+  --features backend_drm,backend_gbm,backend_egl,backend_libinput,backend_udev,backend_session_libseat,backend_winit,desktop,renderer_gl,renderer_pixman,renderer_multi,wayland_frontend
+```
