@@ -260,7 +260,10 @@ const SHM_STAGE: ShmStage = ShmStage {
 
 fn shm_buffers() -> String {
     let stage = SHM_STAGE.name;
-    let gles_note = format!("{}; range 9.026–9.117 µs/child; 2,048 releases", &SHM_STAGE.revision[..8]);
+    let gles_note = format!(
+        "{}; range 9.026–9.117 µs/child; 2,048 releases",
+        &SHM_STAGE.revision[..8]
+    );
     let gles = [
         other("Main snapshot", 9.239221572875977, "ede121c1; range 9.137–9.887 µs/child; 262,144 releases"),
         other("PR #600", 9.553714752197266, "a8c13206; range 9.485–9.670 µs/child; 262,144 releases"),
