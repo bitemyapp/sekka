@@ -65,6 +65,41 @@ pub fn has_signal(samples: &[f32], threshold: f32) -> bool {
         >= RATE / 10
 }
 
+/// What Whisper hears at a time.
+const WINDOW: usize = 30 * RATE;
+
+/// Cut a recording into pieces Whisper can hear whole, at pauses: in the
+/// middle of the quietest 300 ms of each window's second half. One that fits
+/// is one piece, as it was recorded. Pieces with nothing audible in them (a
+/// long pause to think) are left out, since Whisper makes up words for silence.
+pub fn pieces(samples: &[f32]) -> Vec<&[f32]> {
+    if samples.len() <= WINDOW {
+        return vec![samples];
+    }
+    let mut pieces = vec![];
+    let mut rest = samples;
+    while rest.len() > WINDOW {
+        let (piece, after) = rest.split_at(WINDOW / 2 + quietest(&rest[WINDOW / 2..WINDOW]));
+        pieces.push(piece);
+        rest = after;
+    }
+    pieces.push(rest);
+    // Audible for this recording: the microphone may be a quiet one.
+    let audible = rms(samples) / 20.0;
+    pieces.retain(|piece| has_signal(piece, audible));
+    pieces
+}
+
+/// The middle of the quietest 300 ms, the last of them if several tie.
+fn quietest(samples: &[f32]) -> usize {
+    const STEP: usize = RATE / 50;
+    const PAUSE: usize = 15;
+    let energy: Vec<f32> = samples.as_chunks::<STEP>().0.iter().map(|step| step.iter().map(|s| s * s).sum()).collect();
+    let pauses = energy.windows(PAUSE).map(|pause| pause.iter().sum::<f32>()).enumerate().rev();
+    let (first, _) = pauses.min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or_default();
+    first * STEP + PAUSE * STEP / 2
+}
+
 pub struct Capture {
     pub stop: oneshot::Sender<()>,
     pub task: tokio::task::JoinHandle<Result<Vec<f32>>>,
@@ -218,5 +253,61 @@ mod tests {
         assert_eq!(duration_ms(3_999), 249);
         assert_eq!(duration_ms(4_000), 250);
         assert_eq!(duration_ms(4_296_000), 268_500);
+    }
+
+    /// A tone that stands in for speech, loud enough to be heard.
+    fn speech(seconds: f32) -> Vec<f32> {
+        (0..(seconds * RATE as f32) as usize).map(|i| 0.2 * (i as f32 * 0.1).sin()).collect()
+    }
+    fn lengths(samples: &[f32]) -> Vec<f32> {
+        pieces(samples).iter().map(|piece| piece.len() as f32 / RATE as f32).collect()
+    }
+
+    #[test]
+    fn what_whisper_hears_whole_is_one_piece() {
+        // Silence too: warming up recognises a second of it.
+        for samples in [vec![], vec![0.0; RATE], speech(12.0), speech(30.0)] {
+            assert_eq!(pieces(&samples), [&samples[..]]);
+        }
+    }
+
+    #[test]
+    fn longer_recordings_are_cut_at_pauses_and_lose_nothing() {
+        let pause = vec![0.001; RATE / 2];
+        // Pauses at 10-10.5 s, 20.5-21 s and 41-41.5 s.
+        let samples =
+            [speech(10.0), pause.clone(), speech(10.0), pause.clone(), speech(20.0), pause, speech(12.0)].concat();
+        let pieces = pieces(&samples);
+        assert_eq!(pieces.concat(), samples);
+        let cuts: Vec<f32> = pieces[..pieces.len() - 1]
+            .iter()
+            .scan(0, |at, piece| {
+                *at += piece.len();
+                Some(*at as f32 / RATE as f32)
+            })
+            .collect();
+        assert_eq!(cuts.len(), 2);
+        assert!((20.5..21.0).contains(&cuts[0]) && (41.0..41.5).contains(&cuts[1]), "{cuts:?}");
+        // Without a pause there are still cuts, and none past Whisper's reach.
+        let samples = speech(95.0);
+        assert_eq!(super::pieces(&samples).concat(), samples);
+        assert!(lengths(&samples).iter().all(|seconds| (0.0..=30.0).contains(seconds)));
+    }
+
+    #[test]
+    fn pieces_of_silence_are_left_out() {
+        // Whisper would answer the last piece with "[BLANK_AUDIO]" or "you".
+        for level in [0.0, 0.0005] {
+            let samples = [speech(25.0), vec![level; RATE * 20]].concat();
+            assert_eq!(lengths(&samples).len(), 1, "a quiet end at {level}");
+            let samples = [speech(25.0), vec![level; RATE * 70], speech(5.0)].concat();
+            let heard = pieces(&samples).concat();
+            assert_eq!(
+                heard.iter().filter(|s| s.abs() > 0.1).count(),
+                samples.iter().filter(|s| s.abs() > 0.1).count()
+            );
+            assert!(heard.len() < RATE * 90, "{} s", heard.len() / RATE);
+        }
+        assert!(pieces(&vec![0.0; RATE * 40]).is_empty());
     }
 }

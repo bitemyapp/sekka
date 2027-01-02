@@ -157,6 +157,14 @@ its inference buffers, so the first dictation doesn't wait for them. The
 systray menu opens the window through the compositor, so it isn't one of
 the service's processes and outlives a stop.
 
+Whisper hears 30 seconds at a time. Koe cuts a longer dictation at pauses
+(`audio::pieces`: the quietest 300 ms in the second half of each 30 seconds),
+leaves out pieces with nothing audible in them, and recognises each piece on
+its own, with the hints, in the language of the first. It doesn't leave this
+to whisper.cpp, which cuts every 30 seconds, through words, and prompts each
+window with the text of the one before: a window could come back as a word
+or two, the rest of its speech lost, and the ones after it too.
+
 Where things are:
 
 | | |
@@ -321,6 +329,11 @@ clipboard, keyboard or compositor. Ignored, by hand:
 - `--test core local_whisper_recognizes_jfk -- --ignored`: real
   recognition of whisper.cpp's JFK sample (`KOE_TEST_MODEL`,
   `KOE_TEST_WAV`; `aizome-koe model download tiny.en --directory DIR`).
+- `--test core local_whisper_keeps_all -- --ignored`: two minutes of prose in
+  three of Flite's voices, at most a fifth of the words wrong in each
+  (`KOE_TEST_MODEL`, the Base model; `flite` on the PATH, as from
+  `nix shell nixpkgs#flite`). No CI job has a speech model: run it after changing
+  how Koe calls whisper.cpp.
 - `--test aizome -- --ignored`: a headless Aizome and foot, two real ❖⌥D
   presses, held keys and bracketed paste (`KOE_TEST_KOE` for another
   binary, `KOE_TEST_GPU=1`).
