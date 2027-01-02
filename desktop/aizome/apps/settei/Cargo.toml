@@ -20,6 +20,11 @@ path = "src/main.rs"
 name = "aizome-tv-account"
 path = "src/bin/tv-account.rs"
 
+# Battery charge limits, as root through pkexec and on boot (src/bin/charge-limit.rs).
+[[bin]]
+name = "aizome-charge-limit"
+path = "src/bin/charge-limit.rs"
+
 [dependencies]
 aizome-kit.workspace = true
 aizome-theme.workspace = true

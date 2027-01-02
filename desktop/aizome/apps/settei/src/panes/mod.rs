@@ -13,7 +13,7 @@ use crate::pane::{AnyPane, pane};
 
 mod accessibility;
 mod appearance;
-mod battery;
+pub mod battery;
 mod bluetooth;
 mod desktop;
 mod displays;
