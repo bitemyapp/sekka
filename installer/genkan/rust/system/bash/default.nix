@@ -56,6 +56,13 @@ in
   config = lib.mkIf (config.calamares.terminalShell == "bash") {
     environment.systemPackages = tools;
     # After NixOS's own setup, so its ls alias gives way to eza's.
+    #
+    # Decided on purpose, not overlooked (the project's owner, 2027-01-01):
+    # a shell nested in another (SHLVL above 1, unless Hotaru started it)
+    # stays as NixOS sets bash up, as such shells stayed out of fish. A
+    # change is not a fix: raise it with the owner. DEVELOPERS.md ("The
+    # terminal shell", "Decided on purpose") says what it costs, and
+    # checks.bash fails without it.
     programs.bash.interactiveShellInit = lib.mkAfter ''
       if [[ $EUID -ne 0 && -z ''${BASH_EXECUTION_STRING-} && ''${TERM-} != dumb && ( ''${SHLVL-} == 1 || $PPID == "''${HOTARU_SHELL_PARENT-}" ) ]]; then
         source ${init}

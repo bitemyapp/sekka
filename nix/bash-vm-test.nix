@@ -20,6 +20,7 @@ let
       [[ $(bind -q history-search-backward) == *'"\e[A"'* ]] && echo up=history-search
       [[ $(bind -q menu-complete) == *'"\C-i"'* ]] && echo tab=menu-complete
       bind -v | grep -qx 'set completion-ignore-case on' && echo case=ignored
+      [[ -o emacs ]] && echo keys=emacs
       echo bat=$BAT_THEME
       [[ $(alias ls) == *'eza -lh --group-directories-first --icons=auto'* ]] && echo ls=eza
       [[ $(alias cd) == *zd* ]] && echo cd=zd
@@ -98,6 +99,7 @@ pkgs.testers.runNixOSTest {
         "up=history-search",
         "tab=menu-complete",
         "case=ignored",
+        "keys=emacs",
         "bat=ansi",
         "ls=eza",
         "cd=zd",

@@ -3792,6 +3792,51 @@ its `ls` function would be hidden. NixOS's fish module still generates
 completions from each installed package's manual pages. These are small local
 builds, which Determinate Nix downloads instead when Sekka's cache has them.
 
+### Decided on purpose
+
+These read as defects in a review and are not. The project's owner chose
+each on 2027-01-01 knowing what it costs. A change that reverses one is not
+a fix: raise it with the owner. Each is marked "Decided on purpose" where it
+is set. `checks.bash` fails without the second to fifth, and
+`checks.terminal-shell` without the seventh.
+
+- **Readline edits the command line** (`sekka.bash`), so nothing suggests
+  or highlights as you type. What it costs: fish's suggestions from history
+  and its highlighting. Why it stays: the editors that draw them replace
+  readline, and the two tried cost too much. Flyline held about 19 MiB more
+  per shell and woke 24 times a second for 25 s after each key. brush
+  doesn't yet run Hotaru's hook unchanged. Readline holds about 11 MiB and
+  doesn't wake while idle.
+- **Emacs keys**, readline's default (`sekka.bash`). What it costs: fish's
+  setup had vi keys, so someone used to them sets `set -o vi` in
+  `~/.bashrc`, where the fzf keys still work. Why it stays: the owner
+  prefers Emacs-style keys in the shell.
+- **Tab cycles through the completions** (`menu-complete`, in Omarchy's
+  `inputrc`). What it costs: bash's usual Tab, which completes as far as it
+  can and then lists the rest, is gone; each further Tab puts the next
+  match in place. Why it stays: it is how Omarchy sets up bash, which
+  Sekka's bash follows.
+- **A person's own inputrc replaces Omarchy's settings whole**
+  (`sekka.bash`). What it costs: someone with a `~/.inputrc`, perhaps kept
+  for other programs that use readline, loses the ↑ and ↓ search and Tab
+  cycling unless their file sets them. Why it stays: it is readline's own
+  rule, where a `~/.inputrc` replaces `/etc/inputrc`, and the one Sekka
+  follows for Starship's configuration. A setting made with `bind` in
+  `~/.bashrc` adds to Omarchy's instead.
+- **Nested shells stay plain** (`bash/default.nix`). What it costs:
+  `nix develop`, `nix-shell`, tmux panes and shells started from another
+  shell have NixOS's prompt, `ls` and keys. Why it stays: they stayed out of
+  fish before, and a development or script environment keeps bash as NixOS
+  sets it up.
+- **fish's history isn't imported** (`sekka.bash`). What it costs: someone
+  moving from fish starts with only their bash history to search. Why it
+  stays: an import would write to people's files on an update.
+- **Tatami keeps plain bash** (`terminal-shell.nix`), though Omarchy, which
+  it follows, sets up bash. What it costs: Tatami's terminals lack
+  Omarchy's prompt and readline settings unless its Terminal shell is
+  changed. Why it stays: Sekka's bash comes with Aizome, and other desktops
+  keep bash as NixOS sets it up.
+
 ### Checks
 
 ```sh
@@ -3806,13 +3851,14 @@ the former application was chosen, with or without Aizome, or where
 earlier setting. It checks the Hotaru default, the Yukimi choice, the
 manifest, and that `/etc/bashrc` sources Sekka's bash after NixOS's `ls`
 alias. `bash` logs in on a disposable VM's console and checks Omarchy's
-settings, commands and readline settings, the fzf keys (in vi mode too),
-zoxide, mise, eza, the prompt, the timer and continuation prompt changes, and
-that `cd` falls back to zoxide. In a pseudo-terminal it checks the titles,
-including a running command's with more than nine entries in history; that a
-person's own `~/.inputrc` takes the place of Omarchy's settings; and that a
-shell started as Hotaru starts one, at a deeper `SHLVL`, loads it. Root's
-interactive bash, `bash -ic` and a nested bash stay as NixOS sets bash up.
+settings, commands and readline settings, emacs keys, the fzf keys (in vi
+mode too), zoxide, mise, eza, the prompt, the timer and continuation prompt
+changes, and that `cd` falls back to zoxide. In a pseudo-terminal it checks
+the titles, including a running command's with more than nine entries in
+history; that a person's own `~/.inputrc` takes the place of Omarchy's
+settings; and that a shell started as Hotaru starts one, at a deeper
+`SHLVL`, loads it. Root's interactive bash, `bash -ic` and a nested bash stay
+as NixOS sets bash up.
 `fish` logs in on a system that chose the former application and checks that
 bash handed over to fish, with Omarchy's settings, functions, fzf.fish
 bindings, zoxide, mise, eza and prompt; `bash -c`, root's interactive bash,

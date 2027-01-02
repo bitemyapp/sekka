@@ -10,11 +10,21 @@
 # search history for what's typed so far, and Tab cycles through the
 # completions, ignoring case. Not if you have your own inputrc, which
 # readline has already read.
+#
+# Decided on purpose, not overlooked (the project's owner, 2027-01-01):
+# readline, so nothing suggests or highlights as you type; its emacs keys,
+# not vi's; Tab cycling, as Omarchy binds it; and a person's own inputrc
+# taking the place of all of this rather than adding to it. A change to
+# any of them is not a fix: raise it with the owner. DEVELOPERS.md ("The
+# terminal shell", "Decided on purpose") says what each costs, and
+# checks.bash fails without the last three.
 if [[ -z ${INPUTRC-} && ! -e ~/.inputrc ]]; then
   bind -f @inputrc@
 fi
 
-# History, as Omarchy keeps it.
+# History, as Omarchy keeps it. Decided on purpose (the project's owner,
+# 2027-01-01; DEVELOPERS.md, "Decided on purpose"): fish's history isn't
+# imported, which would write to people's files on an update.
 shopt -s histappend
 HISTCONTROL=ignoreboth
 HISTSIZE=32768

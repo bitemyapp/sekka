@@ -21,6 +21,11 @@ in
     ./bash
     ./fish
   ];
+  # Decided on purpose, not overlooked (the project's owner, 2027-01-01):
+  # Tatami keeps plain bash, though Omarchy, which it follows, sets up bash.
+  # A change is not a fix: raise it with the owner. DEVELOPERS.md ("The
+  # terminal shell", "Decided on purpose") says what it costs, and
+  # checks.terminal-shell fails without it.
   options.calamares.terminalShell = lib.mkOption {
     type = lib.types.enum [
       "bash"
