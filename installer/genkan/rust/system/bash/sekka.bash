@@ -60,7 +60,9 @@ _sekka_idle_title() {
 }
 _sekka_set_title() {
   local cmd=${ HISTTIMEFORMAT= history 1; }
-  cmd=${cmd#*[0-9]? }
+  # history pads the number to five columns, then adds * for an edited
+  # entry or a space, then a space.
+  cmd=${cmd#*[0-9][* ] }
   cmd=${cmd%%[[:space:]]*}
   REPLY=${cmd:+$'\e]2;'"${cmd##*/}"$'\a'}
 }

@@ -36,7 +36,17 @@ let
     } >/tmp/bash-state 2>&1
   '';
   terminalCheck = pkgs.writeText "terminal-check.bash" ''
-    { type -t flyline; flyline settings; echo "prompt=$PROMPT_COMMAND"; } > /tmp/terminal-state 2>&1
+    {
+      type -t flyline
+      flyline settings
+      echo "prompt=$PROMPT_COMMAND"
+      # A running command's name titles the window, past history's ninth
+      # entry too.
+      for n in {1..12}; do history -s "true $n"; done
+      history -s "sleep 5"
+      _sekka_set_title
+      [[ $REPLY == $'\e]2;sleep\a' ]] && echo title=command || echo "title=''${REPLY@Q}"
+    } > /tmp/terminal-state 2>&1
   '';
   # Typed into a bash in a pseudo-terminal, as a terminal's shell. Plain
   # words only: Flyline closes brackets and quotes as they are typed.
@@ -137,6 +147,7 @@ pkgs.testers.runNixOSTest {
         assert f"\n{setting}\n  Current: {value}\n" in state, (setting, state)
     assert "runBashCommand('_sekka_fzf_git_log')" in state, state
     assert "starship_precmd" in state, state
+    assert "\ntitle=command\n" in state, state
 
     # So in one Hotaru starts, even from another shell.
     machine.succeed("rm /tmp/terminal-state")
