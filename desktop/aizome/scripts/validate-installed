@@ -93,7 +93,7 @@ sleep 3
 c version
 c outputs | head -3
 
-# The desktop: Hako and foot (fish) stacked as one tab group, Sumi on a file.
+# The desktop: Hako and foot (bash) stacked as one tab group, Sumi on a file.
 c spawn -- aizome-hako "$HOME"; wait_win org.aizome.Hako
 c spawn -- foot; wait_win foot
 c stack "$(win org.aizome.Hako)" "$(win foot)"

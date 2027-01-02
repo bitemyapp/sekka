@@ -50,7 +50,7 @@ NeXTSTEP and IRIX:
   and its inner edge to make it wider, slimmer or icons only. Right-click
   the strip for its named sizes.
 - **Super** is the command key in every app (**Super + C**, **Super + V**),
-  and the terminal opens in fish.
+  and the terminal opens in bash with Omarchy's Starship prompt.
 - Each keyboard keeps its own modifier keys, Caps Lock and Compose key. When
   you plug in or pair a keyboard, Aizome offers to set it up: press the key
   beside its space bar and Settings suggests where Super should go, so it
@@ -170,7 +170,7 @@ The keyboard step asks you to press the key just left of your space bar. Aizome'
 
 *Genkan's keyboard step in preview mode, in a test VM, having heard the Alt key beside the space bar of QEMU's keyboard.*
 
-With Aizome, your terminals (Hotaru, foot, and the others) open in the fish shell set up as Omarchy sets it up: Omarchy's Starship prompt, vi keys, `ls` as eza, a `cd` that falls back to zoxide, and fzf searches of your history (**Ctrl + R**), files (**Ctrl + Alt + F**), and Git log and status (**Ctrl + Alt + L**, **Ctrl + Alt + S**). Bash stays your login shell and runs scripts. Functions in your own `~/.config/fish` and a `~/.config/starship.toml` replace Omarchy's. Some of Omarchy's shortcuts call tools fish doesn't bring, such as tmux, ImageMagick, or ffmpeg, and `iso2sd` and `try` depend on Omarchy itself, so they don't work. Without Aizome, terminals open in bash, as in Omarchy; the **Terminal shell** choice on Yukimi's Desktops page turns fish on there, or off with Aizome. Hotaru also accepts a shell override in its configuration file, which takes precedence over the system choice. Systems that chose fish among Genkan's applications before it came with Aizome keep it.
+With Aizome, your terminals (Hotaru, foot, and the others) open in bash with what Omarchy's fish setup brings: Omarchy's Starship prompt, `ls` as eza, a `cd` that falls back to zoxide, and fzf searches of your files (**Ctrl + Alt + F**) and Git log and status (**Ctrl + Alt + L**, **Ctrl + Alt + S**). **↑** and **↓** search your history for what you've typed so far, **Tab** cycles through the completions, and **Ctrl + R** searches your history with fzf. It doesn't suggest commands as you type, as fish did, and it uses emacs keys; `set -o vi` in your `~/.bashrc` gives vi keys. Scripts, root's shell and shells started from another (such as `nix develop`) stay plain bash. Your `~/.bashrc` runs after Sekka's setup and can change any of it, a `~/.config/starship.toml` replaces Omarchy's prompt, and a `~/.inputrc` replaces its line-editing settings. Some of Omarchy's shortcuts call tools Sekka doesn't bring, such as tmux. Without Aizome, terminals open in plain bash, as NixOS sets it up. The **Terminal shell** choice on Yukimi's Desktops page picks this bash, fish set up as Omarchy sets it up (with vi keys), or plain bash. Hotaru also accepts a shell override in its configuration file, which takes precedence over the system choice. Systems that chose fish earlier, among Genkan's applications or in Yukimi, keep it.
 
 Programs built for other Linux distributions start as they would there. Editors and tools that download their own programs work without extra setup: Zed's language servers, debugger and AI agents, for example. These downloaded programs find the common libraries: the C and C++ runtimes, zlib, OpenSSL, curl, systemd and a few more. One that needs others, such as most graphical programs, still won't start, and neither will a script that asks for `/bin/bash`.
 

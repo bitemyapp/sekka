@@ -1,9 +1,8 @@
 starship.toml in this directory is Omarchy's Starship prompt
 (https://github.com/omacom/omarchy, commit
-cce8b1c971df64a7610b818ff8819e4bea04584a), which is distributed under the
-following license. package.nix is part of Genkan (GPL-3.0-or-later); the
-omarchy-fish and fzf.fish releases it builds install their own MIT licenses
-in share/omarchy-fish.
+cce8b1c971df64a7610b818ff8819e4bea04584a), the prompt of Sekka's bash
+(../bash) and of Omarchy's fish (../fish). It is distributed under the
+following license.
 
 Copyright (c) David Heinemeier Hansson
 

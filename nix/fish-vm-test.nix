@@ -2,8 +2,8 @@
 # fish, set up as Omarchy sets it up (its settings, functions, fzf.fish
 # bindings, zoxide, mise and Starship prompt), while bash -c, root and shells
 # started from fish stay bash. Here it comes from the catalog's former "fish"
-# application, which systems that chose it keep; with Aizome it needs none
-# (checks.fish-default, checks.genkan-keyboard).
+# application, which systems that chose it keep, as calamares.terminalShell =
+# "fish" does (checks.terminal-shell).
 {
   pkgs,
   applicationsModule,

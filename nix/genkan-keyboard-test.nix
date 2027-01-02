@@ -15,7 +15,9 @@
 #   keys through the compositor: the space bar asks again, Alt suggests
 #   swapping left Alt and Super, which can be declined, Esc stops waiting, and
 #   Control is left as it is, saying Genkan swaps only Alt and Super;
-# - Hotaru and foot open fish, which no application choice brought.
+# - Hotaru and foot open Sekka's bash, which no application choice
+#   brought; Hotaru's own shell setting picks fish, which is installed
+#   but not the system's choice, and an open Hotaru follows the system's.
 #
 # Its display is 2880 × 1800 at scale 2, drawn in software (pixman); the
 # captures crop Genkan's window from it pixel for pixel.
@@ -49,8 +51,10 @@ pkgs.testers.runNixOSTest {
       };
       calamares.desktops = [ "aizome" ];
       calamares.defaultDesktop = "aizome";
-      # No applications: fish has to come with Aizome.
+      # No applications: Sekka's bash has to come with Aizome.
       calamares.applications = [ ];
+      # Installed, not the terminal shell: for Hotaru's own setting.
+      environment.systemPackages = [ pkgs.fish ];
       calamares.installUser = "demo";
       # What Genkan writes when the key left of the space bar is Alt and
       # the person keeps its suggestion.

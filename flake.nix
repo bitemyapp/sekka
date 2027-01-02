@@ -812,12 +812,17 @@
         boot-splash-choice = import ./nix/boot-splash-choice-test.nix { inherit pkgs inputs; };
         auto-login-choice = import ./nix/auto-login-choice-test.nix { inherit pkgs inputs; };
         prebuilt-binaries = import ./nix/prebuilt-binaries-vm-test.nix { inherit pkgs; };
+        bash = import ./nix/bash-vm-test.nix {
+          inherit pkgs;
+          applicationsModule = inputs.calamares.nixosModules.applications;
+          inherit (applicationCatalog.specialArgs) applicationPkgs;
+        };
         fish = import ./nix/fish-vm-test.nix {
           inherit pkgs;
           applicationsModule = inputs.calamares.nixosModules.applications;
           inherit (applicationCatalog.specialArgs) applicationPkgs;
         };
-        fish-default = import ./nix/fish-default-test.nix { inherit pkgs inputs applicationCatalog; };
+        terminal-shell = import ./nix/terminal-shell-test.nix { inherit pkgs inputs applicationCatalog; };
         genkan-keyboard = import ./nix/genkan-keyboard-test.nix {
           inherit pkgs;
           genkan = calamares;

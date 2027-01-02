@@ -158,7 +158,7 @@ debug build's welcome preview (`CALAMARES_UI_PREVIEW=welcome`), with the
 pointer moved off its window; its sample data are fixed, and production builds
 leave the preview out. The current captures were made on 31 October 2026 from
 commit f1bb0c7a, on a build host's KVM, with Hotaru as the stacked terminal;
-fastfetch prints a short structure so its output fits Hotaru's window. They predate fish becoming Aizome's shell, so the terminal runs bash.
+fastfetch prints a short structure so its output fits Hotaru's window. They predate Aizome's terminal shell setup (Sekka's bash now, fish before it), so the terminal runs bash as NixOS sets it up.
 
 Genkan's keyboard-step images come from the `genkan-keyboard` check,
 [nix/genkan-keyboard-test.nix](../nix/genkan-keyboard-test.nix):
