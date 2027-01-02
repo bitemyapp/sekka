@@ -516,11 +516,11 @@ impl PrivateSurfaceData {
     }
 
     /// An interface may outlive its parent, or belong to a historical snapshot.
-    pub(super) fn subsurface_parent(child: &WlSurface, role: &WlSubsurface) -> Option<WlSurface> {
+    pub(super) fn subsurface_parent(child: &WlSurface, role_id: &ObjectId) -> Option<WlSurface> {
         Self::lock_user_data(child)
             .subsurface
             .as_ref()
-            .filter(|association| association.role_id == role.id())
+            .filter(|association| &association.role_id == role_id)
             .and_then(|association| association.parent.clone())
     }
 
@@ -623,15 +623,10 @@ impl PrivateSurfaceData {
                         index
                     }];
                     if let Some(entry) = entry {
-                        // Backend destruction can precede its deferred callback.
-                        if !entry.role.is_alive() {
-                            continue;
-                        }
-                        let Some(data) = entry.data.upgrade() else {
+                        let Some(data) = entry.upgrade_data() else {
                             continue;
                         };
                         let child = data.udata.surface();
-                        let role_id = entry.role.id();
                         if !Self::map(
                             child,
                             &t,
@@ -639,7 +634,7 @@ impl PrivateSurfaceData {
                             processor,
                             post_filter,
                             reverse,
-                            Some((surface, &role_id)),
+                            Some((surface, &entry.id)),
                         ) {
                             return false;
                         }

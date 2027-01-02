@@ -900,7 +900,9 @@ outside this measurement.
 
 ### Fresh comparison
 
-Use a clean, committed checkout in the root `nix develop .#aizome` shell.
+Project agents run these commands through `ssh wx-workstation`; other users
+can use a comparable Linux build host. Start from a clean, committed checkout
+in its root `nix develop .#aizome --no-update-lock-file` shell.
 These commands build a new comparison at `HEAD` against the pinned main
 and #600 sources. They create independent source, production, client and
 driver directories; no previous `/tmp` cache or outside bundle is required.
@@ -913,15 +915,24 @@ set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
 cpus=24,27,29,31
+{
+  git -C "$repo" rev-parse HEAD HEAD^{tree}
+  sha256sum "$repo/flake.nix" "$repo/flake.lock"
+  rustc -vV
+  cargo -vV
+  printf "RUSTFLAGS=%s\nCC=%s\nCXX=%s\nRUSTC_WRAPPER=%s\nRUSTC_WORKSPACE_WRAPPER=%s\n" "${RUSTFLAGS:-}" "${CC:-}" "${CXX:-}" "${RUSTC_WRAPPER:-}" "${RUSTC_WORKSPACE_WRAPPER:-}"
+  for tool in rustc cargo cc mold; do sha256sum "$(realpath "$(command -v "$tool")")"; done
+} > "$scratch/compiler.txt"
 declare -A revisions=(
-  [main]=ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+  [main]=e756c762deaac48052273be633d3d324e5b658f4
   [pr600]=a8c13206c55c293cf244c5cdee22a4c1e914e0e3
   [current]=$(git -C "$repo" rev-parse HEAD)
 )
 for name in main pr600 current; do
   tree="$scratch/$name"
   mkdir -p "$tree" "$scratch/images/$name"
-  git -C "$repo" archive "${revisions[$name]}" | tar -x -C "$tree"
+  printf "%s\t%s\t%s\n" "$name" "${revisions[$name]}" "$(git -C "$repo" rev-parse "${revisions[$name]}^{tree}")" >> "$scratch/source-identities.tsv"
+  git -C "$repo" archive "${revisions[$name]}" | tee "$scratch/$name-source.tar" | tar -x -C "$tree"
   build=(cargo build --locked --release -j 24
     --manifest-path "$tree/desktop/aizome/Cargo.toml"
     --target-dir "$scratch/targets/$name-production"
@@ -946,19 +957,27 @@ driver=(cargo test --locked --release -j 24
   --target-dir "$SHM_BENCH_TARGET"
   -p aizome-comp --test protocols --no-run)
 "${driver[@]}" > "$scratch/driver-build.log" 2>&1
-find "$scratch/images" -type f -exec sha256sum {} + > "$scratch/artifacts-before.sha256"
+{
+  find "$scratch/images" -type f -exec sha256sum {} +
+  find "$SHM_BENCH_TARGET/release" -type f -name "protocols-*" ! -name "*.d" -executable -exec sha256sum {} +
+  sha256sum "$SHM_BENCH_TARGET/release/libaizome_comp_core.so" "$SHM_BENCH_TARGET/release/libaizome_comp_logic.so"
+} > "$scratch/artifacts-before.sha256"
 tests/performance/lock-measure bash -c '
   set -euo pipefail
   cp /proc/stat "$1/cpu-before.txt"
   taskset --cpu-list "$2" tests/performance/shm/run.sh "$1/images/main" "$1/images/pr600" "$1/images/current" > "$1/results.tsv" 2> "$1/measure.log"
   cp /proc/stat "$1/cpu-after.txt"
 ' _ "$scratch" "$cpus"
-sha256sum --check "$scratch/artifacts-before.sha256"
+sha256sum --check "$scratch/artifacts-before.sha256" > "$scratch/artifacts-after-check.txt"
+test "$(wc -l < "$scratch/results.tsv")" -eq 73
 printf "New results: %s/results.tsv\n" "$scratch"
 ```
 
 The source manifests supply the same release profile for all three builds.
-The Aizome shell supplies the compiler, linker flags, wrapper and libraries.
+One current root Aizome shell supplies the compiler, linker flags, wrapper and
+libraries for every arm. PR #600's own historical `flake.lock` does not select
+the compiler for this comparison. The receipt records selected flags and
+wrapper variables, not the complete inherited environment.
 Building only the production binary, then the common main client in another
 target, avoids dev-dependency feature unification. The driver is built before
 locking and stays separate from every measured image. The harness verifies

@@ -54,7 +54,8 @@ The local behavior changes are concentrated in these areas.
   A desynchronized child can apply its content while its addition,
   position and stacking wait for the parent's applied commit. Order is
   copied only when membership or stacking changes. Snapshots use weak
-  role handles, so destroying a role takes effect immediately and a
+  role handles that resolve their generation and current data in one backend
+  lookup, so destroying a role takes effect immediately and a
   delayed parent cannot restore an old association. The child retains its
   role identity when its parent dies. The interface must be destroyed
   before another subsurface interface can be created.

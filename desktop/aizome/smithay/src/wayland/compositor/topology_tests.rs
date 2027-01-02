@@ -218,8 +218,8 @@ fn assert_only_anchor(parent: &WlSurface, anchor: &WlSurface) {
                 "teardown must not retain historical order entries"
             );
             assert_eq!(snapshot.iter().filter(|entry| entry.is_none()).count(), 1);
-            let role = snapshot.iter().flatten().next().unwrap().role.upgrade().unwrap();
-            assert_eq!(role.data::<SubsurfaceUserData>().unwrap().surface(), anchor);
+            let data = snapshot.iter().flatten().next().unwrap().upgrade_data().unwrap();
+            assert_eq!(data.udata.surface(), anchor);
         }
         let mut positions = states.cached_state.get::<ChildPositions>();
         assert!(
@@ -964,14 +964,13 @@ fn server_destroyed_role_is_absent_before_destructor_dispatch() {
             .flatten()
             .next()
             .unwrap()
-            .role
-            .upgrade()
-            .unwrap()
+            .id
+            .clone()
     });
     f.display
         .handle()
         .backend_handle()
-        .destroy_object::<State>(&role.id())
+        .destroy_object::<State>(&role)
         .unwrap();
     let mut seen = Vec::new();
     api::with_surface_tree_downward(
@@ -1005,25 +1004,15 @@ fn other_deferred_dead_roles_retire_their_own_metadata() {
             .children
             .iter()
             .flatten()
-            .find(|entry| {
-                entry
-                    .role
-                    .upgrade()
-                    .unwrap()
-                    .data::<SubsurfaceUserData>()
-                    .unwrap()
-                    .surface()
-                    == &server_left
-            })
+            .find(|entry| entry.upgrade_data().unwrap().udata.surface() == &server_left)
             .unwrap()
-            .role
-            .upgrade()
-            .unwrap()
+            .id
+            .clone()
     });
     f.display
         .handle()
         .backend_handle()
-        .destroy_object::<State>(&role.id())
+        .destroy_object::<State>(&role)
         .unwrap();
     right_role.destroy();
     parent.commit();
@@ -1069,8 +1058,9 @@ fn delayed_order_does_not_keep_destroyed_role_user_data_alive() {
             .flatten()
             .next()
             .unwrap()
-            .data
-            .clone()
+            .upgrade_data()
+            .map(|data| Arc::downgrade(&data))
+            .unwrap()
     });
     assert!(data.upgrade().is_some());
     let barrier = api::Barrier::new(false);
@@ -1101,4 +1091,211 @@ fn delayed_order_does_not_keep_destroyed_role_user_data_alive() {
         |_, _, _| true,
     );
     assert_eq!(seen, vec![server_parent]);
+}
+
+fn current_handle(parent: &WlSurface) -> SubsurfaceHandle {
+    PrivateSurfaceData::with_states(parent, |states| {
+        states
+            .cached_state
+            .get::<ChildOrder>()
+            .current()
+            .children
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .clone()
+    })
+}
+
+#[test]
+fn subsurface_lookup_matches_weak_liveness_through_client_kill() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, _) = f.surface();
+    let _role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let entry = current_handle(&server_parent);
+    let role = WlSubsurface::from_id(&f.display.handle(), entry.id.clone()).unwrap();
+    let weak = role.downgrade();
+    let client_id = role.client().unwrap().id();
+    drop(role);
+    assert_eq!(entry.upgrade_data().is_some(), weak.upgrade().is_ok());
+    f.display.handle().backend_handle().kill_client(
+        client_id.clone(),
+        wayland_server::backend::DisconnectReason::ConnectionClosed,
+    );
+    // Rust defers client-map cleanup; match each backend's existing weak semantics.
+    assert_eq!(entry.upgrade_data().is_some(), weak.upgrade().is_ok());
+    f.display.dispatch_clients(&mut f.state).unwrap();
+    assert_eq!(entry.upgrade_data().is_some(), weak.upgrade().is_ok());
+    // This public call performs Rust cleanup even if epoll has no events.
+    let _ = f
+        .display
+        .backend()
+        .dispatch_single_client(&mut f.state, client_id);
+    assert!(entry.upgrade_data().is_none());
+    assert!(weak.upgrade().is_err());
+}
+
+#[test]
+fn subsurface_lookup_matches_weak_liveness_through_socket_disconnect() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, _) = f.surface();
+    let _role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let entry = current_handle(&server_parent);
+    let weak = WlSubsurface::from_id(&f.display.handle(), entry.id.clone())
+        .unwrap()
+        .downgrade();
+    let socket = UnixStream::from(f.connection.backend().poll_fd().try_clone_to_owned().unwrap());
+    socket.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(entry.upgrade_data().is_some(), weak.upgrade().is_ok());
+    f.display.dispatch_clients(&mut f.state).unwrap();
+    assert!(entry.upgrade_data().is_none());
+    assert!(weak.upgrade().is_err());
+}
+
+#[test]
+fn subsurface_lookup_dies_with_display_and_does_not_keep_it_alive() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, _) = f.surface();
+    let _role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let entry = current_handle(&server_parent);
+    let weak = WlSubsurface::from_id(&f.display.handle(), entry.id.clone())
+        .unwrap()
+        .downgrade();
+    drop(f);
+    assert!(entry.upgrade_data().is_none());
+    assert!(weak.upgrade().is_err());
+}
+
+#[test]
+fn subsurface_lookup_does_not_resolve_a_recreated_role() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, _) = f.surface();
+    let role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let old = current_handle(&server_parent);
+    role.destroy();
+    f.roundtrip();
+    let _new_role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let new = current_handle(&server_parent);
+    assert!(old.upgrade_data().is_none());
+    assert!(new.upgrade_data().is_some());
+    assert!(old != new);
+}
+
+#[test]
+fn subsurface_handle_keeps_the_original_weak_storage_size() {
+    use std::mem::size_of;
+    assert_eq!(
+        size_of::<SubsurfaceHandle>(),
+        size_of::<wayland_server::Weak<WlSubsurface>>()
+    );
+    assert_eq!(
+        size_of::<Option<SubsurfaceHandle>>(),
+        size_of::<Option<wayland_server::Weak<WlSubsurface>>>()
+    );
+}
+
+#[test]
+fn subsurface_backend_data_replacement_updates_tree_lookup() {
+    use wayland_client::Proxy;
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (left, server_left) = f.surface();
+    let (right, server_right) = f.surface();
+    let left_role = f.role(&left, &parent);
+    let right_role = f.role(&right, &parent);
+    parent.commit();
+    f.roundtrip();
+    let client = server_parent.client().unwrap();
+    let left_role = client
+        .object_from_protocol_id::<WlSubsurface>(&f.display.handle(), left_role.id().protocol_id())
+        .unwrap();
+    let right_role = client
+        .object_from_protocol_id::<WlSubsurface>(&f.display.handle(), right_role.id().protocol_id())
+        .unwrap();
+    let backend = f.display.handle().backend_handle();
+    // Holding the old allocation makes stale remembered-data lookups observable.
+    let old = backend.get_object_data::<State>(left_role.id()).unwrap();
+    let replacement = backend.get_object_data::<State>(right_role.id()).unwrap();
+    backend
+        .set_object_data::<State>(left_role.id(), replacement)
+        .unwrap();
+    let mut visible = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    backend.set_object_data::<State>(left_role.id(), old).unwrap();
+    assert_eq!(
+        visible,
+        vec![server_right, server_parent],
+        "lookup must consult current backend data and validate the role identity"
+    );
+    assert!(!visible.contains(&server_left));
+}
+
+struct ForeignSubsurfaceData;
+impl wayland_server::backend::ObjectData<State> for ForeignSubsurfaceData {
+    fn request(
+        self: Arc<Self>,
+        _: &wayland_server::backend::Handle,
+        _: &mut State,
+        _: wayland_server::backend::ClientId,
+        _: wayland_server::backend::protocol::Message<
+            wayland_server::backend::ObjectId,
+            std::os::fd::OwnedFd,
+        >,
+    ) -> Option<Arc<dyn wayland_server::backend::ObjectData<State>>> {
+        unreachable!("no requests use replacement data")
+    }
+    fn destroyed(
+        self: Arc<Self>,
+        _: &wayland_server::backend::Handle,
+        _: &mut State,
+        _: wayland_server::backend::ClientId,
+        _: wayland_server::backend::ObjectId,
+    ) {
+    }
+}
+
+#[test]
+fn subsurface_lookup_reports_unexpected_backend_data_without_poisoning_lock() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let _role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let entry = current_handle(&server_parent);
+    let backend = f.display.handle().backend_handle();
+    let old = backend.get_object_data::<State>(entry.id.clone()).unwrap();
+    backend
+        .set_object_data::<State>(entry.id.clone(), Arc::new(ForeignSubsurfaceData))
+        .unwrap();
+    let fresh_role = WlSubsurface::from_id(&f.display.handle(), entry.id.clone()).unwrap();
+    assert!(fresh_role.data::<SubsurfaceUserData>().is_none());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| entry.upgrade_data()));
+    assert!(
+        panic.is_err(),
+        "unexpected user-data types are compositor invariant failures"
+    );
+    backend.set_object_data::<State>(entry.id.clone(), old).unwrap();
+    assert_eq!(entry.upgrade_data().unwrap().udata.surface(), &server_child);
 }
