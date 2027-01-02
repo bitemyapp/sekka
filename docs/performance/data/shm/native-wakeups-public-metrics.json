@@ -1,0 +1,16 @@
+{
+  "observations": 72,
+  "all_six_exact_balanced_orders": true,
+  "public_raw_tsv_byte_identical": true,
+  "fullscreen_and_shared_doc_tables_match_raw_summary": true,
+  "combined_per_trial_pss_tables_match": true,
+  "site_unrounded_chart_medians_match": true,
+  "measured_compile_recipe_sources_distinguished": true,
+  "current_memory_high_and_historical_controls_retained": true,
+  "sha256": {
+    "public-shm.md": "80e1395832cd6746e8d792593bf90551803cffa31e2047f9ceec8d3d4b5794c4",
+    "public-performance.rs": "5ea543fb6cda3ec3f7e67b1a634ae97d13b5015909ea1596c6d55204c915a215",
+    "public-results.tsv": "461529550267c9e42ec8a5d8505cdaa72f64dc954c58a6f0f7e5617cf466af85",
+    "summary.json": "f69d38b453aab3fb161cb6aa676bb943f59fa8bdc58fb5fdc99b6e6b2740091f"
+  }
+}

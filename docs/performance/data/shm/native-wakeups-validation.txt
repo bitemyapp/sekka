@@ -1,0 +1,238 @@
+Native wakeups verification controls, 2 January 2027 UTC
+Measured source: 006ae25535069dad3ca0fc553d44c7595586c170
+Unmeasured recipe replay entry: a4d310ab5fbfc403d93e8ad1c05d5d99381e51ac
+All builds, controls and measurements ran through ssh wx-workstation.
+
+Replay command (fresh final helper/records, after primary timing):
+ /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/validate-replay.py /tmp/sekka-604-native-wakeups.rwr1emsm
+PASS: default, python -O, poisoned Git environment; hash/tree failures stay closed under -O; outside owned repository, index and refs unchanged.
+
+Exact child commands, selected Git environment and exit statuses:
+[
+  {
+    "name": "default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "final-recipe-default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "final-recipe-optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.3a0jc049/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "final-recipe-poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.3a0jc049/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.3a0jc049/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "invalid-record-hash",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.3a0jc049/invalid-record-hash/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "invalid-tree-inventory",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.3a0jc049/invalid-tree-inventory/reconstruct-sources.py /tmp/sekka-604-native-wakeups.rwr1emsm/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  }
+]
+
+Code/input identities:
+{
+  "reconstruct-sources.py": "981171841f567183f7d970f01dbc210724b3380a51b083f901d62b7d84c1f600",
+  "source.tar": "8f8811ee1bf175d717db53cbe21ef8b66d7df7c7405b27ddf9bac92d8172e753",
+  "SHA256SUMS": "b778579cb77dd3b9db1a06bc358d8a24b0c603fe3f77b894be9e7b8cda4184ea",
+  "validate-replay.py": "1a52811bf6083915d219337dddabcb1031aa615c714f2bd5f685f66c2349b553"
+}
+
+Both measured 006ae and unmeasured final-recipe entries restore all twelve
+measured/baseline inventories under default Python and -O, and under the owned
+poisoned Git environment. The recipe branch restores 006ae before Native verify;
+it is not added to the measured count. Corrupt record hashes and inventories
+fail under -O. The outside owned repository, index, file/mode and refs snapshots
+remain unchanged. No external user repository/index is used. All GIT_* settings
+are stripped and external configuration/attributes/hooks/templates disabled.
+
+Published source/artifact helper command:
+ /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/validate-published-helpers.py /tmp/sekka-604-native-wakeups.rwr1emsm
+PASS: new hardened published helpers reproduce the original current identity TSVs and all complete source receipts under default Python and -O. Owned changed-source, raw-symlink-alias and multiple-driver controls fail closed under -O. Original executed versions remain unchanged in durable stage bundles.
+
+Exact child commands and statuses:
+[
+  {
+    "name": "native-wakeups-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-record-identities.py /tmp/sekka-604-native-wakeups.rwr1emsm",
+    "exit": 0
+  },
+  {
+    "name": "native-wakeups-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-verify-source.py /tmp/sekka-604-native-wakeups.rwr1emsm",
+    "exit": 0
+  },
+  {
+    "name": "native-wakeups-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-record-identities.py /tmp/sekka-604-native-wakeups.rwr1emsm",
+    "exit": 0
+  },
+  {
+    "name": "native-wakeups-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-verify-source.py /tmp/sekka-604-native-wakeups.rwr1emsm",
+    "exit": 0
+  },
+  {
+    "name": "native-wakeups-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-verify-source.py /tmp/sekka-published-helper-controls.q2k7yyzv/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "native-wakeups-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-verify-source.py /tmp/sekka-published-helper-controls.q2k7yyzv/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "native-wakeups-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-native-wakeups.rwr1emsm/verification-helpers/native-wakeups-record-identities.py /tmp/sekka-published-helper-controls.q2k7yyzv/multiple-drivers",
+    "exit": 1
+  }
+]
+
+Executed/published code hashes:
+{
+  "published/native-wakeups-record-identities.py": "bbe22af69c928521cf1f99ef8fa31f2cd3b937ac01e237a38ddadfd726891ca0",
+  "original-executed/native-wakeups-record-identities.py": "bbe22af69c928521cf1f99ef8fa31f2cd3b937ac01e237a38ddadfd726891ca0",
+  "published/native-wakeups-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/native-wakeups-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "validation-runner": "72fd28d44149221cfb2c256590d1569bebcda12e0c38965599bdb12e9c45faf0"
+}
+
+Default/-O positive controls exactly reproduce all 19 identity rows and the
+complete 6,098-file/symlink source receipt. Changed bytes, a raw-symlink alias and
+multiple protocol drivers fail closed under -O. The exact executed source and
+identity verifiers are published unchanged. Source checks compare complete
+filename sets, bytes, executable modes and raw os.readlink strings.
+
+Executed recipe/code SHA-256 identities:
+455c56bba52ee26ea2b2491a49c7f4a2b26783334c6a0f0baba424fdfbfe4450  prepare.sh
+d36f32ae067b3780bac452cdbea099370e7957742dc75ac9754fe516615f40ba  measure.sh
+7cbae392f0cd4d90a530fd75a376beae8bb047d41b7bdf3bb5e0de6c9b824c7f  check-baselines.py
+bbe22af69c928521cf1f99ef8fa31f2cd3b937ac01e237a38ddadfd726891ca0  record-identities.py
+7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44  verify-source-archive.py
+981171841f567183f7d970f01dbc210724b3380a51b083f901d62b7d84c1f600  reconstruct-sources.py
+1a52811bf6083915d219337dddabcb1031aa615c714f2bd5f685f66c2349b553  validate-replay.py
+72fd28d44149221cfb2c256590d1569bebcda12e0c38965599bdb12e9c45faf0  validate-published-helpers.py
+79e168502a9dcd5aca9a755b5de63d58bf82c0f37b4ec61da4029097488af9ce  summarize.py
+16720b7cc36132f1f21c04a4de70e751e6a0792dd9e9992096fe88376e3eae25  refresh-source.py
+7021edef040ae8314108ee84b539b81dc7c1c0d3a8fa942dd83b3e7b30be91d9  bind-source-build.py
+
+Site changed-region rustfmt causality (wx, baseline 37575894):
+{
+  "baseline_revision": "37575894",
+  "baseline_sha256": "f80ef58ad4919ef4417c831f17df1b075756ed187ccfc4138a048267f09a8aa4",
+  "candidate_sha256": "5ea543fb6cda3ec3f7e67b1a634ae97d13b5015909ea1596c6d55204c915a215",
+  "rustfmt_edition": 2024,
+  "outside_changed_region_byte_identical": true,
+  "changed_region_byte_identical_to_rustfmt": true,
+  "baseline_whole_file_check_exit": 1,
+  "candidate_whole_file_check_exit": 1,
+  "scope": "Inherited whole-file formatting outside the changed SHM stage block is preserved. No newly changed lines need rustfmt changes."
+}
+
+Public raw/doc/site metric consistency (wx):
+{
+  "observations": 72,
+  "all_six_exact_balanced_orders": true,
+  "public_raw_tsv_byte_identical": true,
+  "fullscreen_and_shared_doc_tables_match_raw_summary": true,
+  "combined_per_trial_pss_tables_match": true,
+  "site_unrounded_chart_medians_match": true,
+  "measured_compile_recipe_sources_distinguished": true,
+  "current_memory_high_and_historical_controls_retained": true,
+  "sha256": {
+    "public-shm.md": "80e1395832cd6746e8d792593bf90551803cffa31e2047f9ceec8d3d4b5794c4",
+    "public-performance.rs": "5ea543fb6cda3ec3f7e67b1a634ae97d13b5015909ea1596c6d55204c915a215",
+    "public-results.tsv": "461529550267c9e42ec8a5d8505cdaa72f64dc954c58a6f0f7e5617cf466af85",
+    "summary.json": "f69d38b453aab3fb161cb6aa676bb943f59fa8bdc58fb5fdc99b6e6b2740091f"
+  }
+}
+
+Full stdout/stderr, commands and owned-state snapshots remain in the durable native-wakeups helper-validation/verification-helpers/site-format directories.

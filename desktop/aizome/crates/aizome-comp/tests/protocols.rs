@@ -1,15 +1,17 @@
-//! What Sidestep's fast paths ask of the compositor: wl_shm in ABGR and
-//! XBGR, shm buffers released once, as soon as their pixels are uploaded
-//! (GLES) and not before, a sync subsurface's with its parent's commit,
-//! and drag and drop with an icon surface that moves by wl_surface.offset
-//! and data source actions (version 3).
+//! What a Wayland client sees at the protocol boundary, including SHM
+//! buffer lifetimes, drag-and-drop, and surface enter/leave events.
 
 mod common;
+#[path = "protocols/ownership.rs"]
+mod ownership;
+#[path = "protocols/shm.rs"]
+mod shm;
+#[path = "protocols/shm_bench.rs"]
+mod shm_bench;
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -21,10 +23,18 @@ use wayland_client::protocol::{
     wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::commit_timing::v1::client::{wp_commit_timer_v1, wp_commit_timing_manager_v1};
+use wayland_protocols::wp::fifo::v1::client::{wp_fifo_manager_v1, wp_fifo_v1};
 use wayland_protocols::xdg::shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+use wayland_protocols_wlr::screencopy::v1::client::{zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1};
 
 use wl_data_device_manager::DndAction;
+
+fn memfd(name: &std::ffi::CStr) -> std::fs::File {
+    use aizome_comp_core::smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+    memfd_create(name, MemfdFlags::CLOEXEC).expect("create test SHM file").into()
+}
 
 /// A bare client: one toplevel, its pointer and data device, and what it
 /// heard.
@@ -33,6 +43,7 @@ struct Probe {
     formats: Vec<wl_shm::Format>,
     configured: bool,
     configures: Vec<xdg_surface::XdgSurface>,
+    pointer_enter: Option<(wl_pointer::WlPointer, u32)>,
     button_serial: Option<u32>,
     // As a drag target.
     offer: Option<wl_data_offer::WlDataOffer>,
@@ -51,6 +62,11 @@ struct Probe {
     // Bound outputs with their geometry x-origin, so tests identify outputs unambiguously.
     output_x: Vec<(wl_output::WlOutput, i32)>,
     layer_configures: Vec<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1>,
+    // For wlr-screencopy cursor pixel checks.
+    copy_shm: Option<(wl_shm::Format, u32, u32, u32)>,
+    copy_buffer_done: bool,
+    copy_ready: bool,
+    copy_failed: bool,
 }
 
 struct Client {
@@ -90,7 +106,7 @@ impl Client {
         }
         let mut client =
             Client { conn, queue, qh, globals, state, compositor, shm, seat, wm, surface, toplevel: (xs, tl) };
-        let b = client.buffer(300, 200, 0x2266cc, None);
+        let b = client.buffer(300, 200, 0x2266cc);
         client.surface.attach(Some(&b), 0, 0);
         client.surface.commit();
         client.roundtrip();
@@ -119,46 +135,57 @@ impl Client {
         }
     }
 
-    /// A solid ARGB8888 buffer; `releases` counts the compositor's
-    /// releases of it.
-    fn buffer(&self, w: i32, h: i32, color: u32, releases: Option<Arc<AtomicUsize>>) -> wl_buffer::WlBuffer {
-        self.buffer_in(wl_shm::Format::Argb8888, w, h, color, None, releases)
+    fn buffer(&self, w: i32, h: i32, color: u32) -> wl_buffer::WlBuffer {
+        self.writable_buffer(w, h, color).0
     }
 
-    /// A buffer in a format: `color` (0xRRGGBB) everywhere, or only in
-    /// `patch` (x, y, w, h) over 0x808080.
-    fn buffer_in(
-        &self,
-        format: wl_shm::Format,
-        w: i32,
-        h: i32,
-        color: u32,
-        patch: Option<(i32, i32, i32, i32)>,
-        releases: Option<Arc<AtomicUsize>>,
-    ) -> wl_buffer::WlBuffer {
-        // Safety: memfd_create with a static name.
-        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-probe".as_ptr(), 0)) };
-        let mut file = std::fs::File::from(fd);
-        let bytes = |c: u32| -> [u8; 4] {
-            let (r, g, b) = ((c >> 16) as u8, (c >> 8) as u8, c as u8);
-            match format {
-                // Little-endian words: ARGB is B, G, R, A in memory; ABGR is R, G, B, A.
-                wl_shm::Format::Abgr8888 | wl_shm::Format::Xbgr8888 => [r, g, b, 0xff],
-                _ => [b, g, r, 0xff],
-            }
-        };
-        let mut data = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                let inside = patch.is_none_or(|(px, py, pw, ph)| x >= px && x < px + pw && y >= py && y < py + ph);
-                data.extend_from_slice(&bytes(if inside { color } else { 0x808080 }));
-            }
-        }
-        file.write_all(&data).unwrap();
+    /// Keep the file handle when the client needs to repaint after release.
+    fn writable_buffer(&self, w: i32, h: i32, color: u32) -> (wl_buffer::WlBuffer, std::fs::File) {
+        let mut file = memfd(c"aizome-probe");
+        file.write_all(&(color | 0xff000000).to_le_bytes().repeat((w * h) as usize)).unwrap();
         let pool = self.shm.create_pool(file.as_fd(), w * h * 4, &self.qh, ());
-        let b = pool.create_buffer(0, w, h, w * 4, format, &self.qh, releases.unwrap_or_default());
+        let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, &self.qh, AtomicUsize::default());
         pool.destroy();
-        b
+        (buffer, file)
+    }
+
+    /// Captures a small output region with the cursor composited and returns
+    /// the RGB pixel at `(x, y)`.
+    fn capture_pixel_with_cursor(&mut self, x: i32, y: i32) -> [u8; 3] {
+        let output: wl_output::WlOutput = self.globals.bind(&self.qh, 1..=4, ()).unwrap();
+        let manager: zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1 =
+            self.globals.bind(&self.qh, 3..=3, ()).expect("wlr-screencopy 3");
+        self.state.copy_shm = None;
+        self.state.copy_buffer_done = false;
+        self.state.copy_ready = false;
+        self.state.copy_failed = false;
+
+        let (rx, ry, rw, rh) = ((x - 2).max(0), (y - 2).max(0), 4, 4);
+        let frame = manager.capture_output_region(1, &output, rx, ry, rw, rh, &self.qh, ());
+        self.wait("screencopy buffer_done", |s| s.copy_buffer_done || s.copy_failed);
+        assert!(!self.state.copy_failed, "screencopy with cursor failed before copy");
+        let (format, w, h, stride) = self.state.copy_shm.expect("a wl_shm offer");
+        assert_eq!(format, wl_shm::Format::Xrgb8888);
+
+        let len = (stride * h) as usize;
+        let mut file = memfd(c"aizome-cursor-copy");
+        file.write_all(&vec![0u8; len]).unwrap();
+        let pool = self.shm.create_pool(file.as_fd(), len as i32, &self.qh, ());
+        let buf = pool.create_buffer(0, w as i32, h as i32, stride as i32, format, &self.qh, AtomicUsize::default());
+        frame.copy(&buf);
+        self.wait("screencopy ready", |s| s.copy_ready || s.copy_failed);
+        assert!(!self.state.copy_failed, "screencopy with cursor failed");
+        frame.destroy();
+        pool.destroy();
+        buf.destroy();
+        self.roundtrip();
+
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes).unwrap();
+        let (px, py) = ((x - rx) as usize, (y - ry) as usize);
+        let i = py * stride as usize + px * 4;
+        [bytes[i + 2], bytes[i + 1], bytes[i]]
     }
 }
 
@@ -166,41 +193,18 @@ fn synth(c: &Compositor, events: Vec<Synthetic>) {
     c.ok(Request::Synthesize { events });
 }
 
-fn renderer(c: &Compositor) -> String {
-    match c.request(Request::Stats { reset: false }) {
-        Response::Stats { stats } => stats.renderer,
-        r => panic!("{r:?}"),
-    }
+/// Starts a headless compositor with `renderer_name` and returns it along
+/// with the releases a commit's buffer gets while current (1 on GLES, 0 on
+/// pixman). A pixman fallback cannot verify the GLES release path.
+fn start_with_renderer_env(renderer_name: &str, env: &[(&str, &str)]) -> (Compositor, usize) {
+    let c = Compositor::start(Options { renderer: Some(renderer_name), env, ..Default::default() });
+    let Response::Stats { stats } = c.request(Request::Stats { reset: false }) else { panic!() };
+    assert_eq!(stats.renderer, renderer_name, "requested renderer unavailable\n{}", c.log_text());
+    (c, usize::from(renderer_name == "gles"))
 }
 
-fn shm_formats_and_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let mut a = Client::new(&c, "org.example.probe");
-    assert!(a.state.formats.contains(&wl_shm::Format::Abgr8888), "ABGR8888 offered: {:?}", a.state.formats);
-    assert!(a.state.formats.contains(&wl_shm::Format::Xbgr8888), "XBGR8888 offered: {:?}", a.state.formats);
-    // A new frame in a buffer of its own, and no commit after it.
-    let releases = Arc::new(AtomicUsize::new(0));
-    let b = a.buffer(300, 200, 0xcc6622, Some(releases.clone()));
-    a.surface.attach(Some(&b), 0, 0);
-    a.surface.damage_buffer(0, 0, 300, 200);
-    a.surface.commit();
-    let gles = renderer(&c) == "gles";
-    if gles {
-        // Its pixels are in a texture: it comes back without waiting for
-        // the next commit, once.
-        a.wait("the buffer released", |_| releases.load(Ordering::SeqCst) > 0);
-        c.settle();
-        a.roundtrip();
-        assert_eq!(releases.load(Ordering::SeqCst), 1, "one release for one commit");
-        let w = c.window("org.example.probe").unwrap();
-        let img = c.screenshot();
-        assert_px(&img, w.geometry.x + 150, w.geometry.y + 100, rgb(0xcc6622), "the released buffer's pixels shown");
-    } else {
-        // Pixman reads the client's memory while drawing: kept.
-        c.settle();
-        a.roundtrip();
-        assert_eq!(releases.load(Ordering::SeqCst), 0, "pixman keeps the buffer until the next commit");
-    }
+fn start_with_renderer(renderer_name: &str) -> (Compositor, usize) {
+    start_with_renderer_env(renderer_name, &[])
 }
 
 /// Popups receive exact `wl_surface.enter` / `leave` transitions across:
@@ -261,7 +265,7 @@ fn a_popup_hears_which_output_it_is_on() {
         !a.state.output_events.iter().any(|(s, _, _)| s == &surface),
         "bufferless popup must not receive enter before attaching"
     );
-    let b = a.buffer(120, 80, 0x22aa44, None);
+    let b = a.buffer(120, 80, 0x22aa44);
     surface.attach(Some(&b), 0, 0);
     surface.commit();
     a.wait("popup enters out1", |p| p.output_events.iter().any(|(s, o, e)| s == &surface && o == &out1 && *e));
@@ -300,14 +304,15 @@ fn a_popup_hears_which_output_it_is_on() {
         "repositioning within out2 must not emit spurious leave/enter"
     );
 
-    // 4. Desynchronized popup subsurface maps while popup is idle -> enters out2.
+    // 4. A desynchronized child maps when its popup applies the addition.
     let subcomp: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let sub_surf = a.compositor.create_surface(&a.qh, ());
     let sub = subcomp.get_subsurface(&sub_surf, &surface, &a.qh, ());
     sub.set_desync();
-    let sb = a.buffer(20, 20, 0xeeaa22, None);
+    let sb = a.buffer(20, 20, 0xeeaa22);
     sub_surf.attach(Some(&sb), 0, 0);
     sub_surf.commit();
+    surface.commit();
     a.wait("desync popup subsurface enters out2", |p| {
         p.output_events.iter().any(|(s, o, e)| s == &sub_surf && o == &out2 && *e)
     });
@@ -350,7 +355,7 @@ fn a_popup_hears_which_output_it_is_on() {
     layer.set_anchor(zwlr_layer_surface_v1::Anchor::Top | zwlr_layer_surface_v1::Anchor::Left);
     panel.commit();
     a.wait("layer configure", |p| p.layer_configures.contains(&layer));
-    let pb = a.buffer(200, 32, 0x334455, None);
+    let pb = a.buffer(200, 32, 0x334455);
     panel.attach(Some(&pb), 0, 0);
     panel.commit();
     a.roundtrip();
@@ -366,126 +371,12 @@ fn a_popup_hears_which_output_it_is_on() {
     layer.get_popup(&_lpop);
     lpop_surf.commit();
     a.wait("layer popup configure", |p| p.configures.contains(&lxs));
-    let lb = a.buffer(80, 40, 0x44aa88, None);
+    let lb = a.buffer(80, 40, 0x44aa88);
     lpop_surf.attach(Some(&lb), 0, 0);
     lpop_surf.commit();
     a.wait("layer popup enters out1 while panel stays idle", |p| {
         p.output_events.iter().any(|(s, o, e)| s == &lpop_surf && o == &out1 && *e)
     });
-}
-
-#[test]
-fn shm_buffers_in_abgr_and_released_after_upload_gles() {
-    shm_formats_and_release("gles");
-}
-
-#[test]
-fn shm_buffers_in_abgr_and_kept_while_drawn_pixman() {
-    shm_formats_and_release("pixman");
-}
-
-/// A sync subsurface's first frame, as GTK maps a tooltip or a Firefox
-/// panel: the child commits a buffer, and the parent's commit applies it.
-/// The child's buffer is released once (GLES) or kept (pixman). GTK takes a
-/// release back as the buffer to draw into, and frees it on a second.
-fn sync_subsurface_release(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let mut a = Client::new(&c, "org.example.probe");
-    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
-    let child = a.compositor.create_surface(&a.qh, ());
-    let sub = subcompositor.get_subsurface(&child, &a.surface, &a.qh, ());
-    sub.set_position(20, 20);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let b = a.buffer(60, 40, 0x22aa44, Some(releases.clone()));
-    child.attach(Some(&b), 0, 0);
-    child.damage_buffer(0, 0, 60, 40);
-    child.commit();
-    a.surface.commit();
-    let gles = renderer(&c) == "gles";
-    if gles {
-        a.wait("the subsurface's buffer released", |_| releases.load(Ordering::SeqCst) > 0);
-    }
-    c.settle();
-    a.roundtrip();
-    assert_eq!(releases.load(Ordering::SeqCst), usize::from(gles), "one release for one commit at most");
-    let w = c.window("org.example.probe").unwrap();
-    let img = c.screenshot();
-    assert_px(&img, w.geometry.x + 50, w.geometry.y + 40, rgb(0x22aa44), "the subsurface's pixels shown");
-}
-
-#[test]
-fn sync_subsurface_buffer_released_once_gles() {
-    sync_subsurface_release("gles");
-}
-
-#[test]
-fn sync_subsurface_buffer_kept_while_drawn_pixman() {
-    sync_subsurface_release("pixman");
-}
-
-/// A sync subsurface's first frame under a toplevel that has no buffer yet.
-/// Nothing draws either, and the import at the parent's commit stops at a
-/// surface without a buffer, so nothing has read the child's buffer: it is
-/// kept, under GLES too, until a commit replaces it. Released there, a
-/// client would draw its next frame into it, and that would show when the
-/// toplevel maps instead of the frame it committed.
-fn unread_subsurface_buffer_kept(renderer_name: &str) {
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
-    let mut a = Client::new(&c, "org.example.probe");
-    let wm: xdg_wm_base::XdgWmBase = a.globals.bind(&a.qh, 1..=6, ()).unwrap();
-    let subcompositor: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
-    let root = a.compositor.create_surface(&a.qh, ());
-    let xs = wm.get_xdg_surface(&root, &a.qh, ());
-    let tl = xs.get_toplevel(&a.qh, ());
-    tl.set_app_id("org.example.late".into());
-    root.commit();
-    a.wait("the second toplevel's configure", |s| s.configures.contains(&xs));
-    let child = a.compositor.create_surface(&a.qh, ());
-    let sub = subcompositor.get_subsurface(&child, &root, &a.qh, ());
-    sub.set_position(20, 20);
-    let releases = Arc::new(AtomicUsize::new(0));
-    let b = a.buffer(60, 40, 0x22aa44, Some(releases.clone()));
-    child.attach(Some(&b), 0, 0);
-    child.damage_buffer(0, 0, 60, 40);
-    child.commit();
-    root.commit();
-    a.roundtrip();
-    c.settle();
-    a.roundtrip();
-    assert_eq!(releases.load(Ordering::SeqCst), 0, "a buffer nothing has read yet is kept");
-
-    // The toplevel maps: the child's frame shows as it was committed.
-    let rb = a.buffer(300, 200, 0x2266cc, None);
-    root.attach(Some(&rb), 0, 0);
-    root.commit();
-    a.roundtrip();
-    let w = c.wait_window("org.example.late");
-    c.settle();
-    let img = c.screenshot();
-    assert_px(&img, w.geometry.x + 50, w.geometry.y + 40, rgb(0x22aa44), "the subsurface's pixels shown");
-    a.roundtrip();
-    assert_eq!(releases.load(Ordering::SeqCst), 0, "kept until a commit replaces it");
-
-    // Replaced: smithay's release, the only one.
-    let b2 = a.buffer(60, 40, 0xaa2244, None);
-    child.attach(Some(&b2), 0, 0);
-    child.damage_buffer(0, 0, 60, 40);
-    child.commit();
-    root.commit();
-    a.wait("the replaced buffer released", |_| releases.load(Ordering::SeqCst) > 0);
-    c.settle();
-    a.roundtrip();
-    assert_eq!(releases.load(Ordering::SeqCst), 1, "one release for one commit");
-}
-
-#[test]
-fn unread_subsurface_buffer_kept_gles() {
-    unread_subsurface_buffer_kept("gles");
-}
-
-#[test]
-fn unread_subsurface_buffer_kept_pixman() {
-    unread_subsurface_buffer_kept("pixman");
 }
 
 #[test]
@@ -521,7 +412,7 @@ fn drag_and_drop_with_an_icon_and_actions() {
     let icon = a.compositor.create_surface(&a.qh, ());
     dev_a.start_drag(Some(&source), &a.surface, Some(&icon), serial);
     // The icon: 20×20 red, 10 right and 12 below the pointer.
-    let ib = a.buffer(20, 20, 0xee1111, None);
+    let ib = a.buffer(20, 20, 0xee1111);
     icon.attach(Some(&ib), 0, 0);
     icon.offset(10, 12);
     icon.commit();
@@ -743,7 +634,12 @@ ignore!(
     xdg_popup::XdgPopup,
     xdg_positioner::XdgPositioner,
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
+    zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
     wl_data_device_manager::WlDataDeviceManager,
+    wp_commit_timing_manager_v1::WpCommitTimingManagerV1,
+    wp_commit_timer_v1::WpCommitTimerV1,
+    wp_fifo_manager_v1::WpFifoManagerV1,
+    wp_fifo_v1::WpFifoV1,
     wayland_client::protocol::wl_callback::WlCallback
 );
 
@@ -779,6 +675,27 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for Probe {
     }
 }
 
+impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for Probe {
+    fn event(
+        p: &mut Self,
+        _: &zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
+        event: zwlr_screencopy_frame_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_screencopy_frame_v1::Event::Buffer { format: WEnum::Value(f), width, height, stride } => {
+                p.copy_shm = Some((f, width, height, stride));
+            }
+            zwlr_screencopy_frame_v1::Event::BufferDone => p.copy_buffer_done = true,
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => p.copy_ready = true,
+            zwlr_screencopy_frame_v1::Event::Failed => p.copy_failed = true,
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_surface::WlSurface, ()> for Probe {
     fn event(
         p: &mut Self,
@@ -804,17 +721,17 @@ impl Dispatch<wl_shm::WlShm, ()> for Probe {
     }
 }
 
-impl Dispatch<wl_buffer::WlBuffer, Arc<AtomicUsize>> for Probe {
+impl Dispatch<wl_buffer::WlBuffer, AtomicUsize> for Probe {
     fn event(
         _: &mut Self,
         _: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        releases: &Arc<AtomicUsize>,
+        releases: &AtomicUsize,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
-            releases.fetch_add(1, Ordering::SeqCst);
+            releases.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -854,14 +771,19 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for Probe {
 impl Dispatch<wl_pointer::WlPointer, ()> for Probe {
     fn event(
         p: &mut Self,
-        _: &wl_pointer::WlPointer,
+        pointer: &wl_pointer::WlPointer,
         event: wl_pointer::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } = event {
-            p.button_serial = Some(serial);
+        match event {
+            wl_pointer::Event::Enter { serial, .. } => p.pointer_enter = Some((pointer.clone(), serial)),
+            wl_pointer::Event::Leave { .. } => p.pointer_enter = None,
+            wl_pointer::Event::Button { serial, state: WEnum::Value(wl_pointer::ButtonState::Pressed), .. } => {
+                p.button_serial = Some(serial);
+            }
+            _ => {}
         }
     }
 }
@@ -1018,16 +940,17 @@ fn gamma_control_is_offered_and_refused_where_there_is_no_gamma() {
 /// one damages only a patch; the screenshot must show each in its colours.
 fn frames_keep_their_colours(renderer_name: &str) {
     use wl_shm::Format::{Abgr8888, Argb8888, Xbgr8888, Xrgb8888};
-    let c = Compositor::start(Options { renderer: Some(renderer_name), ..Default::default() });
+    let (c, _) = start_with_renderer(renderer_name);
     let mut a = Client::new(&c, "org.example.formats");
     let w = c.window("org.example.formats").unwrap();
     let (x0, y0) = (w.geometry.x, w.geometry.y);
     // (format, colour, patch: x, y, width, height)
     type Patch = Option<(i32, i32, i32, i32)>;
-    let steps: [(wl_shm::Format, u32, Patch); 6] = [
+    let steps: [(wl_shm::Format, u32, Patch); 7] = [
         (Xbgr8888, 0xd02010, None),
         (Xbgr8888, 0x1040e0, Some((20, 20, 60, 40))),
         (Abgr8888, 0x20b040, Some((100, 20, 60, 40))),
+        (Xbgr8888, 0xe090a0, Some((180, 100, 60, 40))),
         (Argb8888, 0xe0a020, Some((180, 20, 60, 40))),
         (Abgr8888, 0x9030c0, Some((20, 100, 60, 40))),
         (Xrgb8888, 0x30c0c0, Some((100, 100, 60, 40))),
@@ -1038,8 +961,7 @@ fn frames_keep_their_colours(renderer_name: &str) {
         let b = {
             // Draw the history into one buffer of this format.
             let (w, h) = (300, 200);
-            let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"aizome-formats".as_ptr(), 0)) };
-            let mut file = std::fs::File::from(fd);
+            let mut file = memfd(c"aizome-formats");
             let mut layers = drawn.clone();
             layers.push((color, patch));
             let mut data = Vec::with_capacity((w * h * 4) as usize);
@@ -1053,14 +975,18 @@ fn frames_keep_their_colours(renderer_name: &str) {
                     }
                     let (r, g, b) = ((c >> 16) as u8, (c >> 8) as u8, c as u8);
                     data.extend_from_slice(&match format {
-                        Abgr8888 | Xbgr8888 => [r, g, b, 0xff],
+                        // An X channel must stay opaque even if the last
+                        // texture of this size used that byte for alpha.
+                        Xbgr8888 => [r, g, b, 0],
+                        Xrgb8888 => [b, g, r, 0],
+                        Abgr8888 => [r, g, b, 0xff],
                         _ => [b, g, r, 0xff],
                     });
                 }
             }
             file.write_all(&data).unwrap();
             let pool = a.shm.create_pool(file.as_fd(), w * h * 4, &a.qh, ());
-            let buf = pool.create_buffer(0, w, h, w * 4, format, &a.qh, Arc::default());
+            let buf = pool.create_buffer(0, w, h, w * 4, format, &a.qh, AtomicUsize::default());
             pool.destroy();
             buf
         };

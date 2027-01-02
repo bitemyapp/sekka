@@ -1,0 +1,14 @@
+--- /tmp/sekka-r7-tree-proposal/source-baseline/desktop/aizome/smithay/src/wayland/compositor/tree.rs	2027-01-02 07:57:47.000000000 -0600
++++ /tmp/sekka-r7-tree-proposal/source-proposal/desktop/aizome/smithay/src/wayland/compositor/tree.rs	2027-01-02 08:47:29.274364654 -0600
+@@ -623,10 +623,7 @@
+                         index
+                     }];
+                     if let Some(entry) = entry {
+-                        let Some(data) = entry.upgrade_data() else {
+-                            continue;
+-                        };
+-                        let child = data.udata.surface();
++                        let child = &entry.child;
+                         if !Self::map(
+                             child,
+                             &t,

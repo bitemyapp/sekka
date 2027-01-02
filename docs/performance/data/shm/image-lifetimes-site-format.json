@@ -1,0 +1,10 @@
+{
+  "baseline_revision": "3a52060a",
+  "baseline_sha256": "bbe8fd3c5d08c937f29c5c0641b39cf4589ae81886db5a08b948483f19cbf49d",
+  "candidate_sha256": "16fa94e8fc65136027b57ad92dbc15c8b8c5d64159bc5f168c5dd26c5be010e7",
+  "outside_changed_region_byte_identical": true,
+  "changed_region_byte_identical_to_rustfmt": true,
+  "baseline_whole_file_check_exit": 1,
+  "candidate_whole_file_check_exit": 1,
+  "scope": "Only the current SHM stage block changed. Its formatting is exact rustfmt output; inherited outside formatting remains unchanged."
+}

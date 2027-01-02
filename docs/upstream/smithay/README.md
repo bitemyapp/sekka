@@ -1,24 +1,23 @@
 # Smithay
 
-Aizome's compositor (`desktop/aizome/crates/aizome-comp-core`) is built on
-Smithay 0.7.0 from crates.io (`desktop/aizome/Cargo.toml`). Sekka carries no
-patched copy of Smithay: there's no `[patch]`, vendored source or Nix patch for
-it. Where Smithay has a bug, Aizome works around it in its own code. This page
-lists those bugs, where each stands upstream, and what Aizome can drop once
-Smithay has the fix in a release that Aizome uses. Smithay hasn't released
-since 0.7.0, so "fixed upstream" here means fixed on `master` only.
+Aizome builds the [in-tree Smithay fork](../../../desktop/aizome/smithay/SEKKA.md)
+based on the 0.7.0 crate. It owns [SHM buffer release](../../../desktop/aizome/docs/compositor.md#shared-memory-buffer-lifetime).
+The table below records the upstream status of other issues at the time
+of the survey, with local fork fixes noted. An upstream fix must also be
+present in the fork before Aizome can use it; custom handlers are retired
+separately.
 
 Checked on 2026-11-10 against Smithay's `master` at d09642cc (committed
 2026-11-09), 515 commits after 0.7.0. The patches here were made on 65aa86fa
 (2026-11-03), two commits before it.
 
-| Bug | Aizome's workaround, to drop once fixed | Upstream, 2026-11-10 |
+| Bug | Aizome's handling | Upstream, 2026-11-10 |
 | --- | --- | --- |
 | [The hardware cursor copy runs past the cursor plane](#hardware-cursor-copy) | Client cursor surfaces kept off the cursor plane ([`render.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/render.rs), since #326) | Open, not reviewed: [Smithay#2265](https://github.com/Smithay/smithay/pull/2265), sent from Sekka. A maintainer cited the AI policy on its description ([status](#sent-from-sekka)) |
 | [`set_modifier_state` resets the layout](#set_modifier_state-resets-the-layout) | None: the layout is set after a new keymap either way. A comment on the order of the two calls goes ([`keyboards.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/keyboards.rs)) | Open, not reviewed: [Smithay#2266](https://github.com/Smithay/smithay/pull/2266), sent from Sekka. A maintainer cited the AI policy on its description and the unticked DCO box ([status](#sent-from-sekka)) |
 | [Drag sources never hear `target`](#drag-sources-never-hear-target) | None. The drag test can check `target` ([`tests/protocols.rs`](../../../desktop/aizome/crates/aizome-comp/tests/protocols.rs)) | Open, not reviewed: [Smithay#2267](https://github.com/Smithay/smithay/pull/2267), sent from Sekka. A maintainer cited the AI policy on its description and the unticked DCO box ([status](#sent-from-sekka)) |
 | [Stale input method commits are discarded](#stale-input-method-commits) | Aizome handles `zwp_input_method_v2.commit` itself ([`handlers.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/handlers.rs)) | Open since 2026-10-13, not reviewed: [Smithay#2215](https://github.com/Smithay/smithay/pull/2215), from another compositor's author |
-| [xdg-toplevel-icon disconnects Chromium and Electron](#xdg-toplevel-icon) | Aizome's own xdg-toplevel-icon ([`protocols/toplevel_icon.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_icon.rs)) | Fixed on `master`: [Smithay#1963](https://github.com/Smithay/smithay/pull/1963) |
+| [xdg-toplevel-icon disconnects Chromium and Electron](#xdg-toplevel-icon) | Hook fix present in the fork; Aizome's own xdg-toplevel-icon remains in use for desktop-entry icons ([`protocols/toplevel_icon.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_icon.rs)) | Fixed on `master`: [Smithay#1963](https://github.com/Smithay/smithay/pull/1963) |
 | [A toplevel's description replaces its tag](#xdg-toplevel-tag) | Aizome keeps the tag from the handler ([`protocols/toplevel_tag.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_tag.rs)) | Fixed on `master`: [Smithay#2045](https://github.com/Smithay/smithay/pull/2045) |
 | [An input method's keyboard grab keeps its first keymap](#input-method-keymaps) | A documented limitation ([`docs/compositor.md`](../../../desktop/aizome/docs/compositor.md)) | Fixed on `master`: [Smithay#2213](https://github.com/Smithay/smithay/pull/2213) |
 | [Releasing an input method's grab ends a menu's](#input-method-grab-release) | Menus never replace the input method's grab ([`focus.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/focus.rs), from bitemyapp/aizome#77 and bitemyapp/aizome#79) | Reported by a cosmic-comp user, with no reply: [Smithay#2263](https://github.com/Smithay/smithay/issues/2263) |
@@ -137,10 +136,17 @@ whose ID didn't match. An icon's hook stayed, so a buffer destroyed after its
 icon, as Chromium and Electron do, raised `no_buffer` on the dead icon and the
 client was disconnected. Aizome implements xdg-toplevel-icon-v1 itself.
 [Smithay#1963](https://github.com/Smithay/smithay/pull/1963) fixed the
-comparison on `master`; with it,
-[`desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_icon.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_icon.rs)
-can give way to Smithay's `XdgToplevelIconManager`, keeping
-[`desktop/aizome/crates/aizome-comp/tests/chromium.rs`](../../../desktop/aizome/crates/aizome-comp/tests/chromium.rs).
+comparison on `master`. The in-tree fork also removes the matching hook
+([`shm/mod.rs`](../../../desktop/aizome/smithay/src/wayland/shm/mod.rs)), so this
+bug no longer requires the custom handler.
+
+Aizome still uses
+[`protocols/toplevel_icon.rs`](../../../desktop/aizome/crates/aizome-comp-core/src/protocols/toplevel_icon.rs):
+it checks buffer liveness at `set_icon`, makes the icon immutable and drops
+its buffers. Aizome shows the app's desktop-entry icon and keeps no client
+icon data. Replacing this handler with Smithay's `XdgToplevelIconManager`
+is separate integration work; preserve that icon policy and
+[`tests/chromium.rs`](../../../desktop/aizome/crates/aizome-comp/tests/chromium.rs).
 
 ### xdg-toplevel-tag
 

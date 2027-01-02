@@ -1,0 +1,138 @@
+Applied-trees measured implementation, 2 January 2027 UTC
+Production source: 52e9a884f3baef1ae466f64700137c2f65ada745
+Implementation label: Applied trees
+Historical PR revision: https://github.com/bitemyapp/sekka/pull/604/commits/52e9a884f3baef1ae466f64700137c2f65ada745
+Portable source-content records: sources.md and sources/applied-trees-aizome.sha256
+Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+The later evidence/documentation commit is distinct from measured production.
+
+All builds/tests/measurements ran through ssh wx-workstation using the root
+flake's Aizome shell export /tmp/sekka-shm.9NoR3ccU/env, SHA-256
+793f1c848241ba12e4cd25b806563a0712b682baf882731af5133041aa35200a.
+RUSTFLAGS='-C link-arg=-fuse-ld=mold'. Workspace release profile: opt-level 3,
+no LTO, four codegen units, line-tables-only debug information.
+applied-trees-compiler.txt records rustc -vV, Cargo/LLVM/tool versions,
+compiler executable hashes, environment-export hash and locked inputs.
+Compiler executables and environment export passed SHA-256 checks after timing.
+
+The exact clean runtime was captured with git archive before evidence edits.
+All 5,949 extracted regular files and symlinks matched that archive's contents,
+executable modes and symlink targets before and after timing, with no extra files.
+The production/source archive hash, source manifest, and post-timing comparisons
+are preserved with the durable raw evidence. The source domain and direct replay
+chain in sources.md identify contents/modes/symlinks without ancestry assumptions.
+
+All three production images used the SAME bin-only command in SEPARATE targets:
+  cargo build --locked --release -j 24 \
+    --manifest-path SOURCE/desktop/aizome/Cargo.toml \
+    --target-dir PRODUCTION_TARGET -p aizome-comp --bin aizome
+Baseline targets under /tmp/sekka-604-perf.UHAMincb:
+  main-production-target, pr600-production-target.
+Current target under /tmp/sekka-604-applied-trees.RWW1aXDN:
+  production-target (new directory, built from the archived runtime).
+applied-trees-baseline-reuse.tsv checks all six baseline binary/library identities
+plus the main animation client against the preceding Validated commits record;
+all seven hashes match. The unchanged baseline source-archive identities are
+retained in applied-trees-identities.tsv.
+
+Common timing driver from 52e9a884f3baef1ae466f64700137c2f65ada745,
+kept separate from production to avoid dev-dependency feature unification:
+  cargo test --locked --release -j 24 \
+    --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-applied-trees.RWW1aXDN/driver-target \
+    -p aizome-comp --test protocols --no-run
+Common main animation client was originally built in another separate target:
+  cargo build --locked --release -j 24 \
+    --manifest-path /tmp/sekka-shm.9NoR3ccU/bench/main/desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/main-client-target \
+    -p aizome-comp --example sidestep_client
+The preserved client source verification matched all 5,552 regular files/symlinks
+in the full ede121c1 archive with zero mismatches. Its unchanged ELF served every
+build. The shared-buffer client was the same current protocol driver for all
+three variants. Workload and order scripts were byte-identical to Validated commits.
+
+All three measured images were freshly copied together from their respective
+production release directories to compare-main, compare-pr600 and compare-successor:
+  cp --remove-destination --reflink=never \
+    RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+The client was copied likewise to compare-main/examples/sidestep_client.
+The helper prefixes the selected image directory to LD_LIBRARY_PATH before
+inherited Cargo paths, selecting each image's own core/logic libraries.
+
+applied-trees-identities.tsv records 17 identities: measured binaries/libraries,
+common client, common timing driver and its libraries, source archives, and the
+Aizome regular-file content manifest. Recreate that manifest inside the extracted
+production source tree's repository root with:
+  find desktop/aizome -type f -print0 | sort -z | xargs -0 sha256sum
+All 17 recorded identities, including the 13 measured/client/driver ELFs, stayed
+unchanged after timing. Prior stages and unfavorable observations are retained.
+
+Actual measurement command, without any other coordinated workstation builds/tests:
+  cd /tmp/sekka-604-applied-trees.RWW1aXDN/source
+  tests/performance/lock-measure bash /tmp/sekka-604-applied-trees.RWW1aXDN/measure.sh
+The lock covered both CPU snapshots and all six balanced orders.
+The invoked script follows.
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+perf=$PWD
+source /tmp/sekka-shm.9NoR3ccU/env
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+cd source
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/results.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/record-identities.py" "$perf" > "$perf/identities-after.tsv"
+cmp "$perf/identities-before.tsv" "$perf/identities-after.tsv" > "$perf/identity-comparison.txt"
+sha256sum --check "$perf/source-all.sha256" > "$perf/source-after-timing-check.txt"
+sha256sum --check "$perf/compiler-env-before.sha256" > "$perf/compiler-env-after-check.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/verify-source-archive.py" "$perf" > "$perf/source-archive-after-check.txt"
+
+UTC interval:
+2027-01-02T08:32:05Z
+2027-01-02T08:36:27Z
+
+Environment and topology:
+Linux 7.3.1
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+0.46.4
+cpu24 siblings=24,88
+cpu24 energy_performance_preference=balance_performance
+cpu27 siblings=27,91
+cpu27 energy_performance_preference=balance_performance
+cpu29 siblings=29,93
+cpu29 energy_performance_preference=balance_performance
+cpu31 siblings=31,95
+cpu31 energy_performance_preference=balance_performance
+The four SMT siblings averaged 0.0286435194% busy (idle and iowait excluded).
+applied-trees-cpu.tsv preserves the first eight /proc/stat counter deltas.
+
+No new mapping follow-up was required: combined-PSS medians differed from either
+baseline by at most 0.83203125 MiB. Current GLES shared PSS ranged from 234.1259765625
+to 235.634765625 MiB; one retained Main trial reached 237.8193359375 MiB.
+
+The original executed verification helpers record-identities.py and
+verify-source-archive.py remain unchanged in the durable stage bundle.
+The published applied-trees-record-identities.py and
+applied-trees-verify-source.py use explicit fail-closed checks, including
+raw symlink target equality. Their default/-O follow-up reproduced all 17
+identities and the complete 5,949-source receipt byte for byte; owned
+negative controls and original/hardened code identities are recorded in
+replay-helper-validation.txt. Full raw receipts and source
+archive remain in the durable PR #604 final-performance evidence bundle.
+
+Before the next measured stage reused the production and driver target caches,
+all 13 selected production/client/driver ELFs were preserved in the durable
+pr604-applied-trees-selected-elfs.tar.gz archive. Every selected member matched
+this run's unchanged identity record. The archive SHA-256 is
+60d2d23f5b5f3fff840ae4073c794702c8d57cb94dff56d85bd128662b9add06;
+its complete hash matched after transfer. The original source archive, regular
+file manifests, source-mode/symlink checks and raw pre/post receipts remain in
+the same durable bundle. Reused target paths later change contents; this archive
+retains the selected bytes independently of those mutable cache directories.

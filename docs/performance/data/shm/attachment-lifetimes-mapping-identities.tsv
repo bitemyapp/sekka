@@ -1,0 +1,14 @@
+artifact	sha256	bytes
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-main/aizome	230bab2c3d6d905898e9b1e62b588d794959c8f03a61be62531e1532fae7a895	12864
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-main/libaizome_comp_core.so	5feee1fe2e0d2b7a3e28e769793a12e3f9c26230e01deea54b28b53ac16073c5	180569200
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-main/libaizome_comp_logic.so	e053cedcd0eaccc533a056757446546eaf22c3bac287e747641028e403639876	7545432
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-pr600/aizome	ea80dc54ab3ce62185caf0e0fe78d76d2ea7584651aa575e784aef918d6500c5	12864
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-pr600/libaizome_comp_core.so	fff11ee9862ab5e6d68ecba0b687fb864f6fe75fcaecfb1fa084a390be88fc85	180457160
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-pr600/libaizome_comp_logic.so	4f7cc46238aa87856ab6349ff6ce538d0fcf635288deaa4cf5fcbbe4ca7fdf08	7532616
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-lifetimes/aizome	424fb6e0cf673c4ce196bd4f9f03179a69a06948eb654813b883cefc8bef9b55	12864
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-lifetimes/libaizome_comp_core.so	b73cbf6eb830d09ae02570ef2f3483a2d1ecc2030a1af22395cf715ba3612da4	180788896
+/tmp/sekka-604-perf.UHAMincb/lifetimes-mapping-lifetimes/libaizome_comp_logic.so	8d66d615306c043783d4437b0d99f0cd9de5829e66ce9832eb9700a8644d15ec	7664064
+/tmp/sekka-604-perf.UHAMincb/compare-main/examples/sidestep_client	a6b5b8af58633f9e43fbe07d623a9b5a267a8c6f5cf99bd2be2c6cb04e19bd37	65261120
+/tmp/sekka-604-perf.UHAMincb/mapping-driver-target/release/build/aizome-comp/f809a69017a7de32/out/protocols-f809a69017a7de32	06d3025f8e78a463be240931954450bf536a00005843612c2cf8aa1674fa345b	3690912
+/tmp/sekka-604-perf.UHAMincb/mapping-driver-target/release/libaizome_comp_core.so	94dc76319f7c7fe9d4b939933a2344e9f6acff3b83b4431b7f8097f95f740208	181176560
+/tmp/sekka-604-perf.UHAMincb/mapping-driver-target/release/libaizome_comp_logic.so	536874a41f1cdb35af0afceaf5293575b3c1e84c66c5c6f5180578ccb8a2c401	7664392

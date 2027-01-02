@@ -4,3 +4,7 @@
 docs/test-results/*.log -whitespace
 installer/genkan/LICENSES/* -whitespace
 *.tsv -whitespace
+
+# Exclude the in-tree forks from repository language statistics.
+desktop/aizome/smithay/** linguist-vendored
+desktop/aizome/wayland-backend/** linguist-vendored

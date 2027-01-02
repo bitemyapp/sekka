@@ -1,0 +1,21 @@
+   Compiling smithay v0.7.0 (/tmp/sekka-tree-r7-final-refresh/sources/final/desktop/aizome/smithay)
+   Compiling wayland-backend v0.3.17 (/tmp/sekka-tree-r7-final-refresh/sources/final/desktop/aizome/wayland-backend)
+   Compiling wayland-server v0.31.14
+   Compiling wayland-client v0.31.15
+   Compiling wayland-protocols v0.32.13
+   Compiling wayland-protocols-wlr v0.3.12
+   Compiling wayland-protocols-misc v0.3.12
+warning: method `borrow` is never used
+  --> /tmp/sekka-tree-r7-final-refresh/sources/final/desktop/aizome/smithay/src/wayland/shm/usage.rs:54:8
+   |
+42 | impl Usage {
+   | ---------- method in this implementation
+...
+54 |     fn borrow(&mut self) -> bool {
+   |        ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `smithay` (lib) generated 1 warning
+   Compiling tree-walk-lookup-r7-final v0.1.0 (/tmp/sekka-tree-r7-final-refresh/lookup)
+    Finished `release` profile [optimized + debuginfo] target(s) in 13.87s

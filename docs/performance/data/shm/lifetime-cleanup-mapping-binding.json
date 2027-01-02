@@ -1,0 +1,23 @@
+{
+  "measured_production_source": "ed9d779be6df4165330cbcd6676218fb698a1b42",
+  "held_source": "exact ed9 plus held-driver.patch only",
+  "workload_unchanged_ed9_f533_sha256": "3a40d1dc7be436235621f2956b9e5350c6b997ee7a04d14a9b2f517a41b1efc0",
+  "held_workload_sha256": "dc9ae64e3b71d0ef377e50299a5340875a024252696d8d7efdb6e458eab0c258",
+  "patch_sha256": "5f2b2bee332da1f6b1e20959443c1c43e70f8eede54762e87feb0dc7be7c550b",
+  "normal_shell_exports_equal_primary": true,
+  "shell_drv_equal_primary": true,
+  "primary_source_and_18_identities_unchanged": true,
+  "held_source_6122_entries_verified": true,
+  "raw_archive": "c9d6e0df5e841e5ac02b57b2d21d913719e629dad954ba4332bc6a639f0d4e60  pr604-lifetime-cleanup-shm-mappings.tar.gz",
+  "held_driver_archive": "08a80d03b80e16da3b596b8befb538b7d5d2abb5665f67f9dc90d8a4788e5882  pr604-lifetime-cleanup-held-driver-elfs.tar.gz",
+  "code_sha256": {
+    "capture.py": "3294bc45cf92459094f38bf12d8731998c5d9163c777640963094b81f70cb680",
+    "summarize.py": "18fba0b9244cc35e16ece5847b5a3eb8deb07f283ed0e391fae25bfb7b5f386a",
+    "measure.sh": "0f36e3d07110621bc5c5be131653934eff4298e9d67041b365b1370a65cbe093",
+    "verify-held-source.py": "ea2105a83210b0c522b6b38489eb6f126ce5e8b5db8dfdcec00a4836d1c0b1ff",
+    "validate-captures.py": "6ab2108117aa70ceb7991b0b652c21cdd8c28fcb766965d0d5b0b320c495abee",
+    "validate-captures-initial.py": "688b2b36f654ba2ce6cf1d1a626ba0dbee542b25e621092de9f3d195e4f7ddd5"
+  },
+  "initial_validator_exit": 1,
+  "initial_validator_correction": "Direct logic-path assumption corrected to per-process private-cache mapping; no observations changed."
+}

@@ -1,0 +1,60 @@
+{
+  "logical_main": "e756c762deaac48052273be633d3d324e5b658f4",
+  "original_main_elf_client_source": "ede121c1cacdee1efe1e1bd3c3125ccce3535f60",
+  "pr600_source": "a8c13206c55c293cf244c5cdee22a4c1e914e0e3",
+  "measured_and_current_elf_compile_source": "ed9d779be6df4165330cbcd6676218fb698a1b42",
+  "environment_build_binding": {
+    "measured_and_current_elf_compile_source": "ed9d779be6df4165330cbcd6676218fb698a1b42",
+    "root_tree": "ad560a09655f15cad3d1771e5ece92972de5a40d",
+    "aizome_tree": "df75ef1f7109bdc583cf3c3ff6ed72da980e6216",
+    "selected_exports_equal_f533": true,
+    "shell_drv": "/nix/store/8xys8ihdliz863vfs2k9vcavxx9vclaj-nix-shell.drv",
+    "raw_shell_drv_sha256": "d05fc5d9f0300d7027beb390f982dce94fad5e5e6e773b319830441910e9da51",
+    "prior_verified_store_root_count": 57,
+    "current_runtime_closure_count": 398,
+    "runtime_closure_sha256": "bdd69a0c216a53bb75ac71e69d713719e52051a3962a04e670a660fcc0473dfc",
+    "actual_compiler_tool_hash_lines_equal_native": true,
+    "compiler_tool_hash_lines": [
+      "687a81284a0c61fe9a60f31098be8dfe100021028c86e8d99ea272ca1780aca0  /nix/store/c46schzqhspi9mwzyr64xyn4blb6w67y-rustc-wrapper-1.100.1/bin/rustc",
+      "081fceef1925f8a04379bb29e61a4e9f2ee1753c18a103248acc33f14233eb35  /nix/store/iqlnslasiklamy4r7i1wxm187b4z4lms-cargo-1.100.1/bin/cargo",
+      "53ee2ef4ac99106771588b67f45d058064697fc8627b3481e4b141d5b7cfe17b  /nix/store/795crp5dkq1p6bjrafw289mmrjqww363-clang-wrapper-23.1.7/bin/clang",
+      "261da60ed87676007b027804aa7e1c51ba54a3c9943c5b92f25f67acfcdb3289  /nix/store/5j2bd3l6wsk13qi0ky9xixjakp2lbz3c-mold-unwrapped-wrapper-3.0.0/bin/mold",
+      "d168d8dd0dc9cd9bf5a4438cc666c689086419a1bb04c024ef22b6bd8ed2fdef  /nix/store/cwcq026jnqrfc3gf7rcakakncyqw3wfd-rustc-1.100.1/bin/rustc"
+    ],
+    "profiles": {
+      "main": {
+        "archive_sha256": "2e43b0c1e5bc1a1c2164150195d11e54fa6535e41fdef6dd784fd96eeb585591",
+        "manifest_sha256": "61e955ef66e460e8fe6411e24b9a4b1d6f440844566acd7deac7abf25657305b",
+        "release_profile": {
+          "debug": "line-tables-only",
+          "lto": false,
+          "codegen-units": 4
+        }
+      },
+      "pr600": {
+        "archive_sha256": "21c9070a04aa94f33f5e815c70974458b86bac1b28abc94e7895ebf13856e3c8",
+        "manifest_sha256": "61e955ef66e460e8fe6411e24b9a4b1d6f440844566acd7deac7abf25657305b",
+        "release_profile": {
+          "debug": "line-tables-only",
+          "lto": false,
+          "codegen-units": 4
+        }
+      },
+      "current": {
+        "archive_sha256": "62766166ec68ffc8e00080edba8c5f2ebecffb70045f8b34e9ad080b761ae635",
+        "manifest_sha256": "e8dfe88d7ac623553c908f8c63f33090fa0a08baafeecaa2f65298ddc383c34b",
+        "release_profile": {
+          "debug": "line-tables-only",
+          "lto": false,
+          "codegen-units": 4
+        }
+      }
+    },
+    "scope": "Fresh exact allowlisted normal-root exports, raw shell derivation, closure and compiler executable hashes extend the historical 57-root/398-path proof. Prior registered-content verification is linked, not claimed rerun. Full shell dumps stay wx-only."
+  },
+  "baseline_reuse_sha256": "421ff83490c7f4fb6071c9797b342c9e9c2949389a8f2c392b1bab3e0e7d64f9",
+  "selected_exports_sha256": "2ff9b6dfdec0027d95433eb11ce5d8fca87b6aa5a17baf4d40f6eeb9359cbe1b",
+  "historical_main_binding": "lifecycle-traversal-baseline-binding.json",
+  "historical_registered_content_verification": "lifecycle-traversal-env-integrity.json",
+  "ambient_before": "Linux 7.3.1\nModel name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores\nNVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08\n0.46.4\ncpu24 siblings=24,88\ncpu24 energy_performance_preference=balance_performance\ncpu27 siblings=27,91\ncpu27 energy_performance_preference=balance_performance\ncpu29 siblings=29,93\ncpu29 energy_performance_preference=balance_performance\ncpu31 siblings=31,95\ncpu31 energy_performance_preference=balance_performance\n"
+}

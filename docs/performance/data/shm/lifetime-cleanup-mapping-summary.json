@@ -1,0 +1,995 @@
+{
+  "main": {
+    "server": {
+      "normal_sample_pss_kib": {
+        "median": 223853.0,
+        "min": 223729,
+        "max": 227817
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 223853.0,
+        "min": 223729,
+        "max": 227817
+      },
+      "rss_kib": {
+        "median": 229724.0,
+        "min": 229600,
+        "max": 233688
+      },
+      "pss_anon_kib": {
+        "median": 82852.0,
+        "min": 82728,
+        "max": 86816
+      },
+      "pss_file_kib": {
+        "median": 140753.0,
+        "min": 140753,
+        "max": 140753
+      },
+      "pss_shmem_kib": {
+        "median": 248.0,
+        "min": 248,
+        "max": 248
+      },
+      "private_clean_kib": {
+        "median": 112680.0,
+        "min": 112680,
+        "max": 112680
+      },
+      "private_dirty_kib": {
+        "median": 107684.0,
+        "min": 107560,
+        "max": 111648
+      },
+      "shared_clean_kib": {
+        "median": 9344.0,
+        "min": 9344,
+        "max": 9344
+      },
+      "shared_dirty_kib": {
+        "median": 16.0,
+        "min": 16,
+        "max": 16
+      },
+      "smaps_pss_kib": {
+        "median": 223838.0,
+        "min": 223714,
+        "max": 227802
+      },
+      "core_pss_kib": {
+        "median": 27672.0,
+        "min": 27672,
+        "max": 27672
+      },
+      "logic_pss_kib": {
+        "median": 1056.0,
+        "min": 1056,
+        "max": 1056
+      },
+      "heap_pss_kib": {
+        "median": 50300.0,
+        "min": 50176,
+        "max": 54264
+      },
+      "nvidia_named_pss_kib": {
+        "median": 77984.0,
+        "min": 77984,
+        "max": 77984
+      },
+      "unnamed_pss_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "unnamed_anonymous_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 67746.0,
+        "min": 67746,
+        "max": 67746
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 6032.0,
+        "min": 6032,
+        "max": 6032
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 58248.0,
+        "min": 58248,
+        "max": 58248
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 6032.0,
+        "min": 6032,
+        "max": 6032
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 9324.0,
+        "min": 9324,
+        "max": 9324
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 5844.0,
+        "min": 5844,
+        "max": 5844
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 5844.0,
+        "min": 5844,
+        "max": 5844
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 24592.0,
+        "min": 24592,
+        "max": 24592
+      }
+    },
+    "client": {
+      "normal_sample_pss_kib": {
+        "median": 17061.0,
+        "min": 17061,
+        "max": 17061
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 17061.0,
+        "min": 17061,
+        "max": 17061
+      },
+      "rss_kib": {
+        "median": 20964.0,
+        "min": 20964,
+        "max": 20964
+      },
+      "pss_anon_kib": {
+        "median": 2248.0,
+        "min": 2248,
+        "max": 2248
+      },
+      "pss_file_kib": {
+        "median": 14813.0,
+        "min": 14813,
+        "max": 14813
+      },
+      "pss_shmem_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "private_clean_kib": {
+        "median": 11548.0,
+        "min": 11548,
+        "max": 11548
+      },
+      "private_dirty_kib": {
+        "median": 2248.0,
+        "min": 2248,
+        "max": 2248
+      },
+      "shared_clean_kib": {
+        "median": 7168.0,
+        "min": 7168,
+        "max": 7168
+      },
+      "shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "smaps_pss_kib": {
+        "median": 17057.0,
+        "min": 17057,
+        "max": 17057
+      },
+      "core_pss_kib": {
+        "median": 11604.0,
+        "min": 11604,
+        "max": 11604
+      },
+      "logic_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "heap_pss_kib": {
+        "median": 60.0,
+        "min": 60,
+        "max": 60
+      },
+      "nvidia_named_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "unnamed_pss_kib": {
+        "median": 384.0,
+        "min": 384,
+        "max": 384
+      },
+      "unnamed_anonymous_kib": {
+        "median": 384.0,
+        "min": 384,
+        "max": 384
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 16545.0,
+        "min": 16545,
+        "max": 16545
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 11548.0,
+        "min": 11548,
+        "max": 11548
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 7152.0,
+        "min": 7152,
+        "max": 7152
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "combined_pss_kib": {
+      "median": 240914.0,
+      "min": 240790,
+      "max": 244878
+    }
+  },
+  "pr600": {
+    "server": {
+      "normal_sample_pss_kib": {
+        "median": 223224.0,
+        "min": 223134,
+        "max": 226770
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 223224.0,
+        "min": 223134,
+        "max": 226770
+      },
+      "rss_kib": {
+        "median": 229090.0,
+        "min": 229000,
+        "max": 232636
+      },
+      "pss_anon_kib": {
+        "median": 82706.0,
+        "min": 82616,
+        "max": 86252
+      },
+      "pss_file_kib": {
+        "median": 140270.0,
+        "min": 140270,
+        "max": 140270
+      },
+      "pss_shmem_kib": {
+        "median": 248.0,
+        "min": 248,
+        "max": 248
+      },
+      "private_clean_kib": {
+        "median": 112196.0,
+        "min": 112196,
+        "max": 112196
+      },
+      "private_dirty_kib": {
+        "median": 107538.0,
+        "min": 107448,
+        "max": 111084
+      },
+      "shared_clean_kib": {
+        "median": 9340.0,
+        "min": 9340,
+        "max": 9340
+      },
+      "shared_dirty_kib": {
+        "median": 16.0,
+        "min": 16,
+        "max": 16
+      },
+      "smaps_pss_kib": {
+        "median": 223208.0,
+        "min": 223118,
+        "max": 226754
+      },
+      "core_pss_kib": {
+        "median": 27224.0,
+        "min": 27224,
+        "max": 27224
+      },
+      "logic_pss_kib": {
+        "median": 1056.0,
+        "min": 1056,
+        "max": 1056
+      },
+      "heap_pss_kib": {
+        "median": 50154.0,
+        "min": 50064,
+        "max": 53700
+      },
+      "nvidia_named_pss_kib": {
+        "median": 77968.0,
+        "min": 77968,
+        "max": 77968
+      },
+      "unnamed_pss_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "unnamed_anonymous_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 67314.0,
+        "min": 67314,
+        "max": 67314
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 6032.0,
+        "min": 6032,
+        "max": 6032
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 57816.0,
+        "min": 57816,
+        "max": 57816
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 6032.0,
+        "min": 6032,
+        "max": 6032
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 9320.0,
+        "min": 9320,
+        "max": 9320
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 5808.0,
+        "min": 5808,
+        "max": 5808
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 5808.0,
+        "min": 5808,
+        "max": 5808
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 24592.0,
+        "min": 24592,
+        "max": 24592
+      }
+    },
+    "client": {
+      "normal_sample_pss_kib": {
+        "median": 17061.0,
+        "min": 17061,
+        "max": 17061
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 17061.0,
+        "min": 17061,
+        "max": 17061
+      },
+      "rss_kib": {
+        "median": 20964.0,
+        "min": 20964,
+        "max": 20964
+      },
+      "pss_anon_kib": {
+        "median": 2248.0,
+        "min": 2248,
+        "max": 2248
+      },
+      "pss_file_kib": {
+        "median": 14813.0,
+        "min": 14813,
+        "max": 14813
+      },
+      "pss_shmem_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "private_clean_kib": {
+        "median": 11548.0,
+        "min": 11548,
+        "max": 11548
+      },
+      "private_dirty_kib": {
+        "median": 2248.0,
+        "min": 2248,
+        "max": 2248
+      },
+      "shared_clean_kib": {
+        "median": 7168.0,
+        "min": 7168,
+        "max": 7168
+      },
+      "shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "smaps_pss_kib": {
+        "median": 17057.0,
+        "min": 17057,
+        "max": 17057
+      },
+      "core_pss_kib": {
+        "median": 11604.0,
+        "min": 11604,
+        "max": 11604
+      },
+      "logic_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "heap_pss_kib": {
+        "median": 60.0,
+        "min": 60,
+        "max": 60
+      },
+      "nvidia_named_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "unnamed_pss_kib": {
+        "median": 384.0,
+        "min": 384,
+        "max": 384
+      },
+      "unnamed_anonymous_kib": {
+        "median": 384.0,
+        "min": 384,
+        "max": 384
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 16545.0,
+        "min": 16545,
+        "max": 16545
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 11548.0,
+        "min": 11548,
+        "max": 11548
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 7152.0,
+        "min": 7152,
+        "max": 7152
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "combined_pss_kib": {
+      "median": 240285.0,
+      "min": 240195,
+      "max": 243831
+    }
+  },
+  "successor": {
+    "server": {
+      "normal_sample_pss_kib": {
+        "median": 224178.0,
+        "min": 223872,
+        "max": 227576
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 224178.0,
+        "min": 223872,
+        "max": 227576
+      },
+      "rss_kib": {
+        "median": 230034.0,
+        "min": 229728,
+        "max": 233432
+      },
+      "pss_anon_kib": {
+        "median": 82822.0,
+        "min": 82604,
+        "max": 82996
+      },
+      "pss_file_kib": {
+        "median": 141020.0,
+        "min": 141020,
+        "max": 144604
+      },
+      "pss_shmem_kib": {
+        "median": 248.0,
+        "min": 248,
+        "max": 248
+      },
+      "private_clean_kib": {
+        "median": 112440.0,
+        "min": 112440,
+        "max": 112440
+      },
+      "private_dirty_kib": {
+        "median": 108254.0,
+        "min": 107948,
+        "max": 111652
+      },
+      "shared_clean_kib": {
+        "median": 9324.0,
+        "min": 9324,
+        "max": 9324
+      },
+      "shared_dirty_kib": {
+        "median": 16.0,
+        "min": 16,
+        "max": 16
+      },
+      "smaps_pss_kib": {
+        "median": 224163.0,
+        "min": 223857,
+        "max": 227561
+      },
+      "core_pss_kib": {
+        "median": 27452.0,
+        "min": 27452,
+        "max": 27452
+      },
+      "logic_pss_kib": {
+        "median": 1136.0,
+        "min": 1136,
+        "max": 1136
+      },
+      "heap_pss_kib": {
+        "median": 50266.0,
+        "min": 50048,
+        "max": 50440
+      },
+      "nvidia_named_pss_kib": {
+        "median": 78452.0,
+        "min": 78452,
+        "max": 82036
+      },
+      "unnamed_pss_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "unnamed_anonymous_kib": {
+        "median": 21544.0,
+        "min": 21544,
+        "max": 21544
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 67545.0,
+        "min": 67545,
+        "max": 67545
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 6036.0,
+        "min": 6036,
+        "max": 6036
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 58048.0,
+        "min": 58048,
+        "max": 58048
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 6036.0,
+        "min": 6036,
+        "max": 6036
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 9304.0,
+        "min": 9304,
+        "max": 9304
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 5848.0,
+        "min": 5848,
+        "max": 5848
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 5848.0,
+        "min": 5848,
+        "max": 5848
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 25104.0,
+        "min": 25104,
+        "max": 28688
+      }
+    },
+    "client": {
+      "normal_sample_pss_kib": {
+        "median": 17025.0,
+        "min": 17021,
+        "max": 17025
+      },
+      "freeze_minus_sample_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "pss_kib": {
+        "median": 17025.0,
+        "min": 17021,
+        "max": 17025
+      },
+      "rss_kib": {
+        "median": 20920.0,
+        "min": 20916,
+        "max": 20920
+      },
+      "pss_anon_kib": {
+        "median": 2204.0,
+        "min": 2200,
+        "max": 2204
+      },
+      "pss_file_kib": {
+        "median": 14821.0,
+        "min": 14821,
+        "max": 14821
+      },
+      "pss_shmem_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "private_clean_kib": {
+        "median": 11564.0,
+        "min": 11564,
+        "max": 11564
+      },
+      "private_dirty_kib": {
+        "median": 2204.0,
+        "min": 2200,
+        "max": 2204
+      },
+      "shared_clean_kib": {
+        "median": 7152.0,
+        "min": 7152,
+        "max": 7152
+      },
+      "shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "smaps_pss_kib": {
+        "median": 17021.0,
+        "min": 17017,
+        "max": 17021
+      },
+      "core_pss_kib": {
+        "median": 11604.0,
+        "min": 11604,
+        "max": 11604
+      },
+      "logic_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "heap_pss_kib": {
+        "median": 60.0,
+        "min": 60,
+        "max": 60
+      },
+      "nvidia_named_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "unnamed_pss_kib": {
+        "median": 340.0,
+        "min": 336,
+        "max": 340
+      },
+      "unnamed_anonymous_kib": {
+        "median": 340.0,
+        "min": 336,
+        "max": 340
+      },
+      "rollup_pss_change_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_private_vma_pss_kib": {
+        "median": 16553.0,
+        "min": 16553,
+        "max": 16553
+      },
+      "file_private_vma_anonymous_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_private_clean_kib": {
+        "median": 11564.0,
+        "min": 11564,
+        "max": 11564
+      },
+      "file_private_vma_private_dirty_kib": {
+        "median": 1736.0,
+        "min": 1736,
+        "max": 1736
+      },
+      "file_private_vma_shared_clean_kib": {
+        "median": 7136.0,
+        "min": 7136,
+        "max": 7136
+      },
+      "file_private_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_anonymous_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_private_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_clean_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "file_shared_vma_shared_dirty_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      },
+      "device_vma_pss_kib": {
+        "median": 0.0,
+        "min": 0,
+        "max": 0
+      }
+    },
+    "combined_pss_kib": {
+      "median": 241203.0,
+      "min": 240893,
+      "max": 244601
+    }
+  }
+}

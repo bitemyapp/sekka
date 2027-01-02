@@ -127,7 +127,7 @@ to close, respects save prompts, and starts the result even if the app
 was not already running. It changes this running instance; subsequent
 desktop launches use the installed version. Run it again after more edits.
 
-`aizome-dev` (in the package) builds a checkout the way the running
+`aizome-dev` (`crates/aizome-dev`, installed with Aizome) builds a checkout the way the running
 session was built and hands the result to the session:
 
 ```sh
@@ -142,6 +142,10 @@ aizome-dev env                        # how the session was built, and the cargo
 
 - a file of the logic → rebuild it (about 6 s for a one-line change
   here) and swap it in;
+- a Smithay source file, manifest, build script or GBM probe, or a file
+  in `aizome-typestate` → rebuild the compositor and check the new logic
+  against the running core. If the core's fingerprint changes, the
+  reload is refused and the change takes effect at the next login.
 - a file of the shell → rebuild it and restart the shell beside the old
   one;
 - a file of an app → rebuild it and, if it's running, close it and start

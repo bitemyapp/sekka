@@ -1,0 +1,74 @@
+--- /tmp/sekka-r7-tree-proposal/source-baseline/desktop/aizome/smithay/src/wayland/compositor/handlers.rs	2027-01-02 07:57:47.000000000 -0600
++++ /tmp/sekka-r7-tree-proposal/source-proposal/desktop/aizome/smithay/src/wayland/compositor/handlers.rs	2027-01-02 08:47:29.273364653 -0600
+@@ -5,7 +5,7 @@
+ };
+ 
+ use wayland_server::{
+-    backend::{ObjectId, WeakHandle},
++    backend::ObjectId,
+     protocol::{
+         wl_callback::{self, WlCallback},
+         wl_compositor::{self, WlCompositor},
+@@ -586,8 +586,7 @@
+         }
+         let positions = std::mem::take(&mut states.cached_state.get::<Self>().current().0);
+         for (role, location) in positions {
+-            let Some(data) = role.upgrade_data() else { continue };
+-            let child = data.udata.surface();
++            let child = &role.child;
+             // During a destruction callback the backend may still resolve
+             // the old role, but its parent link has already been removed.
+             if PrivateSurfaceData::subsurface_parent(child, &role.id).as_ref() != Some(parent) {
+@@ -604,24 +603,25 @@
+     }
+ }
+ 
+-// A weak reference to a Smithay-owned subsurface resource. Resolving data
+-// through the backend validates its generation and liveness in one lookup.
++// Experimental proposal: remember the child surface and generational role identity.
++// The child association validates parent and role identity at use time.
+ #[derive(Clone)]
+ pub(super) struct SubsurfaceHandle {
+     pub(super) id: ObjectId,
+-    handle: WeakHandle,
++    pub(super) child: WlSurface,
+ }
+ 
+ impl SubsurfaceHandle {
+     fn new(role: &WlSubsurface) -> Self {
+         Self {
+             id: role.id(),
+-            handle: role.handle().clone(),
++            child: role.data::<SubsurfaceUserData>().unwrap().surface().clone(),
+         }
+     }
+ 
++    #[cfg(test)]
+     pub(super) fn upgrade_data(&self) -> Option<Arc<ResourceData<WlSubsurface, SubsurfaceUserData>>> {
+-        let data = self.handle.upgrade()?.get_object_data_any(self.id.clone()).ok()?;
++        let data = self.child.handle().upgrade()?.get_object_data_any(self.id.clone()).ok()?;
+         Some(
+             data.downcast::<ResourceData<WlSubsurface, SubsurfaceUserData>>()
+                 .unwrap_or_else(|_| panic!("Smithay subsurface resource data has an unexpected type")),
+@@ -680,9 +680,7 @@
+             // not restore its historical weak entries when it finally applies.
+             self.children.retain(|entry| {
+                 entry.as_ref().is_none_or(|entry| {
+-                    entry.upgrade_data().is_some_and(|data| {
+-                        PrivateSurfaceData::subsurface_parent(data.udata.surface(), &entry.id).is_some()
+-                    })
++                    PrivateSurfaceData::subsurface_parent(&entry.child, &entry.id).is_some()
+                 })
+             });
+             *into = self;
+@@ -732,9 +730,7 @@
+         let index_of = |needle: &WlSurface| {
+             self.children.iter().position(|entry| match entry {
+                 None => needle == parent,
+-                Some(entry) => entry
+-                    .upgrade_data()
+-                    .is_some_and(|data| data.udata.surface() == needle),
++                Some(entry) => &entry.child == needle,
+             })
+         };
+         let mine = index_of(surface).ok_or(())?;

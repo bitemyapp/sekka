@@ -9,9 +9,9 @@ the fix.
 Each `.patch` file here is `git format-patch` output for the upstream commit
 its document names, so `git am` applies it there. Sekka's other local patches
 are described in [DEVELOPERS.md](../../DEVELOPERS.md) with the component they
-change. Aizome takes Smithay from crates.io and carries no copy of it, so for
-Smithay it works around each bug in its own code instead;
-[smithay/README.md](smithay/README.md) says which workaround each fix retires.
+change. Aizome carries [its own Smithay fork](../../desktop/aizome/smithay/SEKKA.md).
+[smithay/README.md](smithay/README.md) tracks the compositor workarounds
+that a future update of the fork could retire.
 
 | Project | Patch | What it fixes | Upstream |
 | --- | --- | --- | --- |

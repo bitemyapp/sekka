@@ -1,0 +1,14 @@
+{
+  "captures": 18,
+  "balanced_round_arm_identities": true,
+  "all_process_threads_stopped": true,
+  "selected_server_exes_and_core_maps_match": true,
+  "held_client_exes_match": true,
+  "logic_private_cache_path_matches_loader_and_server_pid": true,
+  "logic_cache_copy_bytes_not_separately_captured": true,
+  "stable_frozen_rollup_pairs": 36,
+  "normal_sample_equals_frozen_pss_count": 36,
+  "normal_frozen_pss_deltas": [],
+  "smt_sibling_average_busy_percent": 0.023481940523194654,
+  "diagnostic_elf_hashes_unchanged": true
+}

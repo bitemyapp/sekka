@@ -1,0 +1,151 @@
+Rejected-attachments measured implementation, 2 January 2027 UTC
+Production source: 81a21f63af3372e9a844c29cde669a9d9090ece9
+Root tree: 502d5a4aef6feee731d62c4e94bd1c00b372711e
+Aizome tree: 4d8cfe836b4b9b36e8d91705d6af0261c6d80bdf
+Historical PR revision: https://github.com/bitemyapp/sekka/pull/604/commits/81a21f63af3372e9a844c29cde669a9d9090ece9
+Implementation label: Rejected attachments
+Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+The later evidence/documentation commit is distinct from measured production.
+
+All builds, tests and measurements ran through ssh wx-workstation in the root
+flake Aizome shell export /tmp/sekka-shm.9NoR3ccU/env. Its SHA-256 is
+793f1c848241ba12e4cd25b806563a0712b682baf882731af5133041aa35200a.
+RUSTFLAGS='-C link-arg=-fuse-ld=mold'. The workspace release profile uses
+opt-level 3, no LTO, four codegen units and line-tables-only debug information.
+rejected-attachments-compiler.txt preserves exact compiler/tool paths, hashes,
+versions and locked inputs. Compiler executables and environment export passed
+the post-timing SHA-256 checks.
+
+The clean committed runtime was captured with git archive before evidence edits.
+All 5,975 source regular files/symlinks matched that immutable archive's contents,
+executable modes and raw symlink targets before compilation, after compilation
+and after timing, with no extra files. The source-content inventory and direct
+reconstruction bridge in sources.md identify the declared payload independently
+of commit ancestry. The nine-payload chain adds no unmeasured source anchor.
+
+Before reusing the exclusive production/driver caches, all 17 preceding 09174ba1
+identities were checked again against its unchanged record. Its selected 13 ELFs
+were already preserved in pr604-surface-keys-selected-elfs.tar.gz, SHA-256
+044653389a23d4d5eed3dde49b987bcadbdb3d6ab077c203907bbf08342f1513.
+The archive's complete hash was freshly verified before this build. Original
+091 observations, identities, helpers, selected ELF archive and source remain
+unchanged in the durable final-performance/surface-keys bundle.
+
+All three production images use the SAME bin-only command in separate targets:
+  cargo build --locked --release -j 24 \
+    --manifest-path SOURCE/desktop/aizome/Cargo.toml \
+    --target-dir PRODUCTION_TARGET -p aizome-comp --bin aizome
+The immutable baseline targets under /tmp/sekka-604-perf.UHAMincb are
+main-production-target and pr600-production-target. All six baseline ELFs and
+the common main client passed rejected-attachments-baseline-reuse.tsv against
+the 091 record before build. Their unchanged source-archive identities are
+also retained in rejected-attachments-identities.tsv.
+
+The current production cache is
+/tmp/sekka-604-applied-trees.RWW1aXDN/production-target.
+The independent current protocol-driver cache is
+/tmp/sekka-604-applied-trees.RWW1aXDN/driver-target, rebuilt with:
+  cargo test --locked --release -j 24 \
+    --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-applied-trees.RWW1aXDN/driver-target \
+    -p aizome-comp --test protocols --no-run
+The new run directory has production-target/driver-target symlink aliases to
+these exclusive caches; production and driver remain separate to avoid
+dev-dependency feature unification. Both were rebuilt from this exact source.
+
+The common main animation client was originally built in its own target:
+  cargo build --locked --release -j 24 \
+    --manifest-path /tmp/sekka-shm.9NoR3ccU/bench/main/desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/main-client-target \
+    -p aizome-comp --example sidestep_client
+Its preserved full-main source verification matched all 5,552 files/symlinks
+without mismatches. The same unchanged client ELF served all three variants;
+the same current protocol driver served the shared-buffer workload. Workload
+and order scripts were unchanged from the preceding measured implementation.
+
+All three measured images were freshly copied with reflink disabled:
+  cp --remove-destination --reflink=never \
+    RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+The main client was copied likewise to compare-main/examples/sidestep_client.
+The compositor helper prefixes the chosen image's directory to LD_LIBRARY_PATH,
+so every image uses its own selected core/logic libraries before inherited paths.
+
+The identity record preserves 17 source/artifact hashes, including all 13
+measured production/client/driver ELFs. Every identity stayed unchanged after
+timing. The regular Aizome manifest was generated from the extracted root with:
+  find desktop/aizome -type f -print0 | sort -z | xargs -0 sha256sum
+Published rejected-attachments-record-identities.py and
+rejected-attachments-verify-source.py are byte-identical to the executed helpers.
+They use explicit failures and raw os.readlink target equality. Fresh default/-O
+positive and owned negative controls reproduce the complete receipts; code
+hashes and exact argv are recorded in rejected-attachments-validation.txt.
+
+Measurement ran only after explicit root and Nix-worker idle confirmations;
+no coordinated builds/tests ran until the complete window and checks finished:
+  cd /tmp/sekka-604-rejected-attachments.TYyKIWlW/source
+  tests/performance/lock-measure bash /tmp/sekka-604-rejected-attachments.TYyKIWlW/measure.sh
+The lock covered both CPU snapshots and all six balanced orders. The actual
+script follows.
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+perf=$PWD
+source /tmp/sekka-shm.9NoR3ccU/env
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export SHM_BENCH_TARGET=/tmp/sekka-604-applied-trees.RWW1aXDN/driver-target
+export CARGO_BUILD_JOBS=24
+cd source
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/results.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/record-identities.py" "$perf" > "$perf/identities-after.tsv"
+cmp "$perf/identities-before.tsv" "$perf/identities-after.tsv" > "$perf/identity-comparison.txt"
+sha256sum --check "$perf/source-all.sha256" > "$perf/source-after-timing-check.txt"
+sha256sum --check "$perf/compiler-env-before.sha256" > "$perf/compiler-env-after-check.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/verify-source-archive.py" "$perf" > "$perf/source-archive-after-check.txt"
+
+UTC interval:
+2027-01-02T09:52:40Z
+2027-01-02T09:57:01Z
+
+Environment and topology:
+Linux 7.3.1
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+0.46.4
+cpu24 siblings=24,88
+cpu24 energy_performance_preference=balance_performance
+cpu27 siblings=27,91
+cpu27 energy_performance_preference=balance_performance
+cpu29 siblings=29,93
+cpu29 energy_performance_preference=balance_performance
+cpu31 siblings=31,95
+cpu31 energy_performance_preference=balance_performance
+The four SMT siblings averaged 0.0354229694% busy (idle and iowait excluded).
+rejected-attachments-cpu.tsv preserves the first eight /proc/stat counter deltas.
+
+All 72 observations remain, including the current high Pixman shared cost
+2.86474609375 us/child with 49 rendered frames. Main snapshot shared highs
+were 2.890087127685547 us/child with 50 frames on Pixman and
+9.886566162109375 us/child with 146 frames on GLES. Fullscreen GLES current
+median CPU was 1.3% above Main snapshot, with overlapping observed ranges.
+No trial was removed from the data, medians or ranges.
+
+Current combined-PSS medians differed from either baseline by at most
+0.794921875 MiB. Current GLES shared ranged from 233.818359375 to
+234.7060546875 MiB. No new mapping set was warranted by the sub-MiB median
+gap. Historical mapping captures identify only their own production sources
+and cannot identify this timing run's uncaptured mappings.
+
+Full source archives, original/executed helper code, raw pre/post receipts and
+selected ELF archives are preserved in the durable PR #604 final-performance/
+rejected-attachments bundle. Prior stages and all unfavorable observations
+remain intact.
+
+The selected 13 current ELFs were also archived and verified against this
+run's unchanged identities in pr604-rejected-attachments-selected-elfs.tar.gz.
+Its complete SHA-256 is c778c026c9daaeaf6f29c219b500503f095e4be055d4d55ab35c64b73d4c535d;
+the complete hash matched after durable transfer.

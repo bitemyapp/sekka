@@ -1,0 +1,200 @@
+Source replay helper validation, 2 January 2027 UTC
+
+Executed through ssh wx-workstation after the final benchmark lock window.
+Runner command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/validate-replay.py /tmp/sekka-604-surface-keys.V9zJ7ukT
+
+PASS: default, python -O, poisoned Git environment; hash/tree failures stay closed under -O; outside owned repository, index and refs unchanged.
+
+Code and input SHA-256 identities:
+{
+  "reconstruct-sources.py": "29268187225e5d273721bab555bb16bf2f4e28acb514355f933f2cd27d72f475",
+  "source.tar": "e8db51ab541b9cef2b2f84dc19e21e07e4d236bf965cb2a22e2a3f2f16d84dab",
+  "SHA256SUMS": "9cd42af9d82f6138e04a59956dc19e2cd8cf3f7e0e5fbdaade6de9ea6ec9b24c",
+  "validate-replay.py": "4de331b65090a2e19081be3cf668aad733199f5abf4bd4b8cff653cceae9584c"
+}
+
+Raw child commands, selected Git environment and exit status:
+[
+  {
+    "name": "default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/reconstruct-sources.py /tmp/sekka-604-surface-keys.V9zJ7ukT/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/reconstruct-sources.py /tmp/sekka-604-surface-keys.V9zJ7ukT/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/reconstruct-sources.py /tmp/sekka-604-surface-keys.V9zJ7ukT/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.mymwctk1/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.mymwctk1/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "invalid-record-hash",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.mymwctk1/invalid-record-hash/reconstruct-sources.py /tmp/sekka-604-surface-keys.V9zJ7ukT/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "invalid-tree-inventory",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.mymwctk1/invalid-tree-inventory/reconstruct-sources.py /tmp/sekka-604-surface-keys.V9zJ7ukT/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  }
+]
+
+Owned outside repository/index/refs snapshots:
+0c074d0b51ac4d21ac049f47366fedadde7ab38fd84778ca2f19e8524c2e06c3  outside-before.json
+0c074d0b51ac4d21ac049f47366fedadde7ab38fd84778ca2f19e8524c2e06c3  outside-after.json
+51e081fb6f3691778acbeaa418ffbf40c21123f23cfa55a468f663a5c381c405  outside-refs-before.txt
+51e081fb6f3691778acbeaa418ffbf40c21123f23cfa55a468f663a5c381c405  outside-refs-after.txt
+
+The before/after file/mode snapshots and refs were byte-identical. All controls
+used disposable owned paths; no external user repository or index was used.
+Full stdout/stderr, control snapshots and validation runner are retained in the
+durable PR #604 final-performance/surface-keys/helper-validation bundle.
+
+Published identity/source verification helpers follow-up
+
+Original benchmark-executed helpers remain unchanged in the durable 52 and 091
+stage bundles. Published copies replace assertion-based checks with explicit
+failures and compare raw symlink target strings with os.readlink, preserving
+the distinction between ./target and target. No compositor, workload or
+benchmark was changed or rerun for these helper-only checks.
+
+Runner command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/validate-published-helpers.py /tmp/sekka-604-surface-keys.V9zJ7ukT
+
+PASS: all four hardened published helpers reproduce the original 17-identity TSVs and all 5,949-source receipts under default Python and -O. Owned changed-source, raw-symlink-alias and multiple-driver controls fail closed under -O. Original executed versions remain unchanged in durable stage bundles.
+
+Original executed and hardened published code SHA-256 identities:
+{
+  "published/applied-trees-record-identities.py": "7e1dea9f99abe3563fd04ba701c58586e97b2c8c39be23d08cc9c5b4e74d4c44",
+  "original-executed/applied-trees-record-identities.py": "a5192ea63643692c86e65d18344e31e3530e598e76b70c428753c16512eb10d9",
+  "published/applied-trees-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/applied-trees-verify-source.py": "b4386e2a98ff2f9d6dd9ba2282c59f6988195b931f1819161ece57e71ba67393",
+  "published/surface-keys-record-identities.py": "7e1dea9f99abe3563fd04ba701c58586e97b2c8c39be23d08cc9c5b4e74d4c44",
+  "original-executed/surface-keys-record-identities.py": "a5192ea63643692c86e65d18344e31e3530e598e76b70c428753c16512eb10d9",
+  "published/surface-keys-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/surface-keys-verify-source.py": "b4386e2a98ff2f9d6dd9ba2282c59f6988195b931f1819161ece57e71ba67393",
+  "validation-runner": "3335e26b1f80caf2f6bbcd97a01e13ec2f4e033466f2b2579286fe506c59e4cd"
+}
+
+Exact child argv and exit status:
+[
+  {
+    "name": "applied-trees-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-record-identities.py /tmp/sekka-published-helper-controls._4gk5_30/preserved-52-identities",
+    "exit": 0
+  },
+  {
+    "name": "applied-trees-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-verify-source.py /tmp/sekka-604-applied-trees.RWW1aXDN",
+    "exit": 0
+  },
+  {
+    "name": "applied-trees-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-record-identities.py /tmp/sekka-published-helper-controls._4gk5_30/preserved-52-identities",
+    "exit": 0
+  },
+  {
+    "name": "applied-trees-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-verify-source.py /tmp/sekka-604-applied-trees.RWW1aXDN",
+    "exit": 0
+  },
+  {
+    "name": "applied-trees-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-verify-source.py /tmp/sekka-published-helper-controls._4gk5_30/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "applied-trees-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-verify-source.py /tmp/sekka-published-helper-controls._4gk5_30/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "applied-trees-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/applied-trees-record-identities.py /tmp/sekka-published-helper-controls._4gk5_30/multiple-drivers",
+    "exit": 1
+  },
+  {
+    "name": "surface-keys-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-record-identities.py /tmp/sekka-604-surface-keys.V9zJ7ukT",
+    "exit": 0
+  },
+  {
+    "name": "surface-keys-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-verify-source.py /tmp/sekka-604-surface-keys.V9zJ7ukT",
+    "exit": 0
+  },
+  {
+    "name": "surface-keys-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-record-identities.py /tmp/sekka-604-surface-keys.V9zJ7ukT",
+    "exit": 0
+  },
+  {
+    "name": "surface-keys-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-verify-source.py /tmp/sekka-604-surface-keys.V9zJ7ukT",
+    "exit": 0
+  },
+  {
+    "name": "surface-keys-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-verify-source.py /tmp/sekka-published-helper-controls._4gk5_30/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "surface-keys-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-verify-source.py /tmp/sekka-published-helper-controls._4gk5_30/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "surface-keys-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-surface-keys.V9zJ7ukT/verification-helpers/surface-keys-record-identities.py /tmp/sekka-published-helper-controls._4gk5_30/multiple-drivers",
+    "exit": 1
+  }
+]
+
+All 17 TSV identities and each 5,949-file/symlink source receipt were
+byte-identical to the original measurements. The 52 identity replay used
+its preserved production/client copies and archived driver bytes, never
+the subsequently reused driver cache. Full stdout/stderr, runner and
+published code copies are retained in the durable final-performance/
+surface-keys/verification-helpers bundle.

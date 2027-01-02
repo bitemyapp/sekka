@@ -1,0 +1,2 @@
+cpu5 total_jiffies=3495 idle_jiffies=4 busy_percent=99.885551
+cpu69 total_jiffies=3494 idle_jiffies=3493 busy_percent=0.028620

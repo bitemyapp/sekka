@@ -1468,7 +1468,7 @@ pub fn adopt_windows(st: &mut State) {
     for id in ids {
         let Some(m) = st.az.windows.get(&id) else { continue };
         let toplevel = m.toplevel().clone();
-        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.buffer().is_some()).unwrap_or(false);
+        let has_buffer = with_renderer_surface_state(toplevel.wl_surface(), |s| s.is_mapped()).unwrap_or(false);
         if !has_buffer {
             continue;
         }

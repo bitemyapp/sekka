@@ -1,0 +1,95 @@
+Validated-commits measured implementation, 2 January 2027 UTC
+Production source: 3fd2b2eff582662c68783b5719e46248a3ec31ce
+Implementation label: Validated commits
+Historical PR revision: https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce
+Portable source-content records: sources.md and sources/validated-commits-aizome.sha256
+Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+The later evidence/documentation commit is distinct from measured production.
+
+All builds/tests/measurements ran through ssh wx-workstation in the root
+flake's Aizome shell, reusing /tmp/sekka-shm.9NoR3ccU/env from its dev sibling.
+RUSTFLAGS='-C link-arg=-fuse-ld=mold'. Workspace release profile: opt-level 3,
+no LTO, four codegen units, line-tables-only debug information.
+validated-commits-compiler.txt records rustc -vV, Cargo/LLVM/tool versions,
+compiler executable hashes, environment-export hash and locked inputs.
+
+Sources were extracted with git archive REV | tar -xf - -C SOURCE.
+All three production images used the SAME bin-only command in SEPARATE targets:
+  cargo build --locked --release -j 24 \
+    --manifest-path SOURCE/desktop/aizome/Cargo.toml \
+    --target-dir PRODUCTION_TARGET -p aizome-comp --bin aizome
+Targets under /tmp/sekka-604-perf.UHAMincb:
+  main-production-target, pr600-production-target, production-target.
+The baselines were originally rebuilt with this production command and independent
+targets; their exact selected ELFs were reused. validated-commits-baseline-reuse.tsv
+checks all six baseline binary/library identities plus the main animation client
+against the preceding Attachment lifetimes record; all seven hashes match.
+The current production image was rebuilt from the exact frozen source above.
+
+Common timing driver from 3fd2b2eff582662c68783b5719e46248a3ec31ce,
+kept separate from production to avoid dev-dependency feature unification:
+  cargo test --locked --release -j 24 \
+    --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/driver-target \
+    -p aizome-comp --test protocols --no-run
+Common main animation client, built in another separate target:
+  cargo build --locked --release -j 24 \
+    --manifest-path /tmp/sekka-shm.9NoR3ccU/bench/main/desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/main-client-target \
+    -p aizome-comp --example sidestep_client
+The original client source verification matched all 5,552 regular files/symlinks
+in the full ede121c1 archive with zero mismatches. Its unchanged ELF served every
+build. The shared-buffer client was the same current protocol driver for all
+three variants. Workload and order scripts were unchanged from Attachment lifetimes.
+
+All three measured images were freshly copied together from their respective
+production release directories, with:
+  cp --remove-destination --reflink=never \
+    RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+The client was copied likewise to compare-main/examples/sidestep_client.
+The helper prefixes the selected image directory to LD_LIBRARY_PATH before
+inherited Cargo paths, selecting each image's own core/logic libraries.
+
+validated-commits-identities.tsv records 17 identities: measured binaries/libraries,
+common client, common timing driver and its libraries, source archives, and the
+Aizome regular-file content manifest. Recreate that manifest inside the extracted
+production source tree's repository root with:
+  find desktop/aizome -type f -print0 | sort -z | xargs -0 sha256sum
+All 13 measured/client/driver ELF identities and the source manifest were unchanged
+after timing. The source domain and direct replay chain in sources.md identify
+contents/modes/symlinks independently of commit ancestry after a squash merge.
+Prior measured stages retain their own data; this run did not replace them.
+
+Actual measurement command, from source-final in the dev shell:
+  tests/performance/lock-measure /tmp/sekka-604-perf.UHAMincb/measure.sh
+The invoked script follows. The lock covered both CPU snapshots and all six
+balanced orders. Other coordinated workstation builds/tests were paused.
+#!/usr/bin/env bash
+set -euo pipefail
+perf=/tmp/sekka-604-perf.UHAMincb
+cd "$perf/source-final"
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/review-fixes.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+
+UTC interval:
+2027-01-02T06:56:39Z
+2027-01-02T07:01:01Z
+
+Environment and topology:
+Linux 7.3.1, rustc 1.100.1, cargo 1.100.0, Pixman 0.46.4.
+AMD Ryzen Threadripper PRO 9985WX 64-Cores.
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, driver 615.78.08.
+cpu_affinity=24,27,29,31; one physical core per CPU, sharing one L3 cache.
+cpu24 siblings=24,88
+cpu27 siblings=27,91
+cpu29 siblings=29,93
+cpu31 siblings=31,95
+All four measured cores: energy_performance_preference=balance_performance.
+The four SMT siblings averaged 0.0325387% busy (idle and iowait excluded).
+validated-commits-cpu.tsv preserves the first eight /proc/stat counter deltas.

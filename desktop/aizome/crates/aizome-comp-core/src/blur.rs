@@ -30,7 +30,7 @@ use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, Unde
 use smithay::backend::renderer::gles::{Capability, GlesError, GlesFrame, GlesRenderer, GlesTexture, ffi};
 use smithay::backend::renderer::pixman::PixmanRenderer;
 use smithay::backend::renderer::utils::{CommitCounter, with_renderer_surface_state};
-use smithay::backend::renderer::{BufferType, Frame, Renderer, buffer_type};
+use smithay::backend::renderer::{Frame, Renderer};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::backend::ObjectId;
@@ -80,8 +80,7 @@ impl BlurElement {
     /// unless it shows a shared-memory buffer (its pixels mask the blur).
     pub fn new(surface: &WlSurface, loc: Point<i32, Physical>, output: &str, scale: f64) -> Option<BlurElement> {
         let (view, buffer_scale, size) = with_renderer_surface_state(surface, |s| {
-            let b = s.buffer()?;
-            if !matches!(buffer_type(b), Some(BufferType::Shm)) || s.buffer_transform() != Transform::Normal {
+            if !s.is_shm() || s.buffer_transform() != Transform::Normal {
                 return None;
             }
             Some((s.view()?, s.buffer_scale(), s.buffer_size()?))

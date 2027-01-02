@@ -42,9 +42,8 @@ usage: aizome-dev [COMMAND] [WHAT...] [--checkout PATH] [--optimised]
                    default it builds quicker, at opt-level 1)
 
 It talks to the session at $AIZOME_SOCKET (or the one for $WAYLAND_DISPLAY).
-Changes to the compositor's core (aizome-comp-core, aizome-ipc,
-aizome-config, aizome-theme, Sukumo) can't reload: they run at the next
-login.
+Changes to the compositor's core or its dependencies (including Smithay
+and Sukumo) take effect at the next login.
 ";
 
 fn main() -> ExitCode {
@@ -513,7 +512,7 @@ impl Dev {
             }
             return Err(format!(
                 "the logic was built against another compositor core than the session's \
-                 (session: {}; this build: {parts}).{what} The core changed (its sources, Sukumo, \
+                 (session: {}; this build: {parts}).{what} The core changed (its sources, Smithay, Sukumo, \
                  the lock file, the toolchain or the flags): that runs at the next login",
                 self.core_str("abi_parts"),
             ));
@@ -608,6 +607,14 @@ fn plan(changed: &[PathBuf], checkout: &Path) -> BTreeSet<What> {
         let s = p.to_string_lossy();
         if p.starts_with("../../apps/yukimi") {
             out.insert(What::App("yukimi".into()));
+            continue;
+        }
+        // Only the compositor depends on the fork and its state machine.
+        if p.starts_with("smithay")
+            || p == Path::new("scripts/smithay-inputs.txt")
+            || p.starts_with("crates/aizome-typestate")
+        {
+            out.insert(What::Logic);
             continue;
         }
         let crate_dir = p.components().nth(1).map(|c| c.as_os_str().to_string_lossy().into_owned());
@@ -788,8 +795,30 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 /// Every source file's modification time, relative to the checkout.
 fn snapshot(checkout: &Path) -> BTreeMap<PathBuf, SystemTime> {
     let mut out = BTreeMap::new();
-    for top in ["crates", "apps", "sukumo/crates", "Cargo.toml", "Cargo.lock"] {
+    for top in ["crates", "apps", "sukumo/crates", "Cargo.toml", "Cargo.lock", "scripts/smithay-inputs.txt"] {
         walk(checkout, &checkout.join(top), &mut out);
+    }
+    // Read the checkout's list so an installed aizome-dev also sees newly
+    // added inputs. Older checkouts use the list this command was built with.
+    let inputs = std::fs::read_to_string(checkout.join("scripts/smithay-inputs.txt"))
+        .unwrap_or_else(|_| include_str!("../../../scripts/smithay-inputs.txt").into());
+    for input in inputs.lines().filter(|s| !s.is_empty()) {
+        walk(checkout, &checkout.join("smithay").join(input), &mut out);
+    }
+    // A path patch changes every library that links it, including the
+    // compositor's ABI. Match the build script's generic package inputs.
+    for dir in path_patches(checkout) {
+        for input in ["Cargo.toml", "build.rs", "src"] {
+            walk(checkout, &dir.join(input), &mut out);
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().is_some_and(|ext| ext == "c" || ext == "h") && p.is_file() {
+                    walk(checkout, &p, &mut out);
+                }
+            }
+        }
     }
     if checkout.parent().and_then(Path::parent).is_some_and(|root| root.join("desktop/aizome") == checkout) {
         for top in ["../../apps/yukimi/crates", "../../apps/yukimi/Cargo.toml"] {
@@ -797,6 +826,23 @@ fn snapshot(checkout: &Path) -> BTreeMap<PathBuf, SystemTime> {
         }
     }
     out
+}
+
+fn path_patches(checkout: &Path) -> Vec<PathBuf> {
+    let Some(manifest) =
+        std::fs::read_to_string(checkout.join("Cargo.toml")).ok().and_then(|s| s.parse::<toml::Table>().ok())
+    else {
+        return Vec::new();
+    };
+    manifest
+        .get("patch")
+        .and_then(|p| p.get("crates-io"))
+        .and_then(|p| p.as_table())
+        .into_iter()
+        .flat_map(|patches| patches.values())
+        .filter_map(|spec| spec.get("path").and_then(|p| p.as_str()))
+        .map(|path| checkout.join(path))
+        .collect()
 }
 
 fn walk(root: &Path, p: &Path, out: &mut BTreeMap<PathBuf, SystemTime>) {
@@ -833,6 +879,7 @@ mod tests {
         let checkout = Path::new("/nonexistent");
         let p = |s: &[&str]| plan(&s.iter().map(PathBuf::from).collect::<Vec<_>>(), checkout);
         assert_eq!(p(&["crates/aizome-comp-logic/src/wm/mod.rs"]), BTreeSet::from([What::Logic]));
+        assert_eq!(p(&["crates/aizome-typestate/src/machine.rs"]), BTreeSet::from([What::Logic]));
         assert_eq!(p(&["crates/aizome-shell/src/shell.rs"]), BTreeSet::from([What::Shell]));
         assert_eq!(p(&["apps/hako/src/main.rs"]), BTreeSet::from([What::App("hako".into())]));
         assert_eq!(p(&["crates/aizome-kit/src/app.rs"]), BTreeSet::from([What::Logic, What::Shell]));
@@ -844,13 +891,90 @@ mod tests {
         assert_eq!(p(&["../../apps/yukimi/Cargo.toml"]), BTreeSet::from([What::App("yukimi".into())]));
     }
 
-    #[test]
-    fn resolves_the_current_worktree_and_its_own_dev_shell() {
-        let root = std::env::temp_dir().join(format!(
-            "aizome-dev-checkout-{}-{}",
+    fn temp_root(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "aizome-dev-{name}-{}-{}",
             std::process::id(),
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
-        ));
+        ))
+    }
+
+    #[test]
+    fn watches_smithay_build_inputs_for_logic_only() {
+        let checkout = temp_root("smithay");
+        let inputs = [
+            "smithay/Cargo.toml",
+            "smithay/build.rs",
+            "smithay/src/wayland/shm/usage.rs",
+            "smithay/test_gbm_bo_create_with_modifiers2.c",
+            "smithay/test_gbm_bo_get_fd_for_plane.c",
+        ]
+        .map(PathBuf::from);
+        let before = snapshot(&checkout);
+        for path in &inputs {
+            let file = checkout.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+        std::fs::write(checkout.join("smithay/README.md"), "").unwrap();
+        std::fs::create_dir_all(checkout.join("smithay/examples")).unwrap();
+        std::fs::write(checkout.join("smithay/examples/minimal.rs"), "").unwrap();
+        let changed = changed_files(&before, &snapshot(&checkout));
+        assert_eq!(changed, inputs);
+        assert_eq!(plan(&changed, &checkout), BTreeSet::from([What::Logic]));
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+
+    #[test]
+    fn watches_new_smithay_inputs_from_the_checkout_manifest() {
+        let checkout = temp_root("new-smithay-input");
+        std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+        std::fs::create_dir_all(checkout.join("smithay")).unwrap();
+        let manifest = "scripts/smithay-inputs.txt";
+        let probe = "smithay/new_build_probe.c";
+        std::fs::write(checkout.join(manifest), "new_build_probe.c\n").unwrap();
+        let before = snapshot(&checkout);
+        std::fs::write(checkout.join(probe), "int main(void) {}\n").unwrap();
+        let changed = changed_files(&before, &snapshot(&checkout));
+        assert_eq!(changed, [PathBuf::from(probe)]);
+        assert_eq!(plan(&changed, &checkout), BTreeSet::from([What::Logic]));
+        assert_eq!(plan(&[PathBuf::from(manifest)], &checkout), BTreeSet::from([What::Logic]));
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+
+    #[test]
+    fn watches_path_patch_sources_and_build_inputs() {
+        let checkout = temp_root("path-patch");
+        std::fs::create_dir_all(checkout.join("vendor/backend/src")).unwrap();
+        std::fs::write(
+            checkout.join("Cargo.toml"),
+            "[patch.crates-io]\nwayland-backend = { path = 'vendor/backend' }\nignored = { git = 'https://example.invalid' }\n",
+        )
+        .unwrap();
+        let inputs = [
+            "vendor/backend/Cargo.toml",
+            "vendor/backend/build.rs",
+            "vendor/backend/probe.c",
+            "vendor/backend/probe.h",
+            "vendor/backend/src/server.rs",
+        ]
+        .map(PathBuf::from);
+        let before = snapshot(&checkout);
+        for path in &inputs {
+            std::fs::write(checkout.join(path), "").unwrap();
+        }
+        std::fs::write(checkout.join("vendor/backend/README.md"), "").unwrap();
+        std::fs::create_dir_all(checkout.join("vendor/backend/tests")).unwrap();
+        std::fs::write(checkout.join("vendor/backend/tests/unrelated.rs"), "").unwrap();
+        let changed = changed_files(&before, &snapshot(&checkout));
+        assert_eq!(changed, inputs);
+        assert_eq!(plan(&changed, &checkout), BTreeSet::from([What::Logic, What::Shell]));
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+
+    #[test]
+    fn resolves_the_current_worktree_and_its_own_dev_shell() {
+        let root = temp_root("checkout");
         let checkout = root.join("desktop/aizome");
         let core = checkout.join("crates/aizome-comp-core");
         std::fs::create_dir_all(&core).unwrap();

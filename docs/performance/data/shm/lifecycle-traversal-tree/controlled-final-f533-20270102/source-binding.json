@@ -1,0 +1,1294 @@
+{
+  "final_runtime": "f5332e636ad0e9d11814053810def8e1fe85e10e",
+  "canonical_source": "wx-workstation:/tmp/sekka-final7-f5332e63.RwfoVGFQ/dev",
+  "main_code": "ede121c1cacdee1efe1e1bd3c3125ccce3535f60",
+  "candidate_code": "adeb76308ddea437d713aa9a55b394502df3c7cc",
+  "baseline_context": "Main code is unchanged in e756c762deaac48052273be633d3d324e5b658f4; old baseline images are copied byte-for-byte without rebuilding. Typed377 images/results remain in the original evidence directory.",
+  "harness_sha256": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d",
+  "profile": {
+    "opt_level": 3,
+    "lto": false,
+    "codegen_units": 4,
+    "debug": "line-tables-only",
+    "features": "wayland_frontend; system arm additionally smithay/use_system_lib"
+  },
+  "compiler_receipt_sha256": "e2e5a52f04a60c333360088a0cde303fd51e39e07777b9bea39397964682b739",
+  "compiler_receipt_matches_baselines": true,
+  "tool_path_and_binary_receipts": [
+    "compiler-path.txt",
+    "cargo-path.txt",
+    "tool-binaries.sha256"
+  ],
+  "shell_equivalence": "Root independently verified raw dev-shell derivation, actual exported environment/native store inputs/tool bytes identical across old and final canonical environments.",
+  "binaries": {
+    "main-rust-final": "e1d7cf82bc773a1e7d9ca0d1d6b02f36501636f5366bf220f24bf2795f74f8c4",
+    "candidate-rust-final": "e9c603f65ed6a873c8d567b13468454b18bb436ae66f6530f82d94539366d3f8",
+    "lookup-rust-final": "135f1a873146246a667f1398f2a3446f299788f55d4e38f469853f485fb7fe7b",
+    "main-system-final": "06a66070c4b5a0cca2a5490ac0f6be735d6e0b2b389e2723e1da8dfd6cdc10a4",
+    "candidate-system-final": "c0e3f3d28a04bacd4f7f57dc1ee2e8f53ea19384561f0fe523e1d50c08bf8014",
+    "lookup-system-final": "f4e675ff07331ab7a57013692ab0ebbe429aca154d97574fbb0d0245d0f75340"
+  },
+  "committed_source_files": {
+    "desktop/aizome/crates/aizome-typestate/Cargo.toml": {
+      "git_blob": "26c290539d6468650ce97a6f16e63f2870613f98",
+      "sha256": "c01324701944a1f9a4c64892bba7e2bf852826506973005b106de53ad69af6ac"
+    },
+    "desktop/aizome/crates/aizome-typestate/src/confirm.rs": {
+      "git_blob": "58245ba209fed11c00b075718c1e0c517771a805",
+      "sha256": "26e55f1543a39cc64890e950937514e64109c4dc9ecfaba7a31cf2aa3ea9d87f"
+    },
+    "desktop/aizome/crates/aizome-typestate/src/generation.rs": {
+      "git_blob": "1b4eb1b80ac7f74006e1ba84fd83cbd3bd953f41",
+      "sha256": "851fbe8b25f3e2e040f2f9a38d9a1e40eb9162ac3c661556ea19f8e5dfbd90ac"
+    },
+    "desktop/aizome/crates/aizome-typestate/src/lib.rs": {
+      "git_blob": "0db3032597c417e777c1c8a224ad586676d988cb",
+      "sha256": "c209f214bc76ebd5544d381a4ae348b7483a91505970cbcb99418cea5e2da2e3"
+    },
+    "desktop/aizome/crates/aizome-typestate/src/machine.rs": {
+      "git_blob": "a88177d7e3b9626c70105a2c277fa10a26fb3668",
+      "sha256": "5b4a17f62b7ba59caadc3cc8181b80ca0e668e478657446d373fdcd8e0f9cf7f"
+    },
+    "desktop/aizome/crates/aizome-typestate/src/settle.rs": {
+      "git_blob": "92edab7f9328dcff40d6e27822db9c42041e899c",
+      "sha256": "0b121989b798036cd57348721530a6da55df935f8daf399f5f2d12cd02f13e9d"
+    },
+    "desktop/aizome/smithay/.rustfmt.toml": {
+      "git_blob": "284d219685e70d8ef3bd03f9303738c2fda54a98",
+      "sha256": "dd70402f4c840303db9ec2afce7480a63198f972d1ae7b4cb07327511b4da4fa"
+    },
+    "desktop/aizome/smithay/CHANGELOG.md": {
+      "git_blob": "32cadb57db2496b918dcd76145a7e6d85c26075e",
+      "sha256": "2f3906d5b1d337cb8dc5576409d23f2156ae57d76e30beee693e49fb312b9c09"
+    },
+    "desktop/aizome/smithay/Cargo.toml": {
+      "git_blob": "0f2064e5c701eb0f8cc5a07654399b8ed4f12c07",
+      "sha256": "555c3c55af5ffb028ded0dbec04de4333c3f4720b4a5bc31ba7f88abe465b8b0"
+    },
+    "desktop/aizome/smithay/LICENSE.txt": {
+      "git_blob": "5a8cb6738dc6aa9a8384cbfab1beed8c4b8f902c",
+      "sha256": "331891ba7afe9ea12e7f9834bdb37db7abd9131183ed85215f6b4109b0303877"
+    },
+    "desktop/aizome/smithay/README.md": {
+      "git_blob": "ba10b12d534066e9fb5db40e545ba20593129bd1",
+      "sha256": "7662f8b6ae5875d3c02706f7ad62420c2b8aa20c29d160014adb3aef53d20677"
+    },
+    "desktop/aizome/smithay/SEKKA.md": {
+      "git_blob": "e506ffed123b20046bb5b83dbfad717137c6bc69",
+      "sha256": "2c05c91f75ab32bdcf42db904a18ffe83a202d53df7fb589ce40195203fa0110"
+    },
+    "desktop/aizome/smithay/benches/benchmark.rs": {
+      "git_blob": "15e44ddd388114ec4a037fcf1baa4dfb6c2011f8",
+      "sha256": "9e4bfe755bdfede18c4f0641e589bbc822b90536700689821d1c6a0461dcf9b7"
+    },
+    "desktop/aizome/smithay/benches/geometry.rs": {
+      "git_blob": "5e121dab3ef57f343527955a49d92bba94787885",
+      "sha256": "b3a31f4139f70a8998d4f92cdce9efaa7d6bb5c412868465571f6a54114205b2"
+    },
+    "desktop/aizome/smithay/build.rs": {
+      "git_blob": "de70214942e7edf107a9835af08515e165873212",
+      "sha256": "dd63e0aa180658dbb115d47f2b1aefab144a91d5897b0aae0f972d6731c5a7ea"
+    },
+    "desktop/aizome/smithay/clippy.toml": {
+      "git_blob": "cd4c75d5580a83ebf7e6969ad0d16a569d9f9324",
+      "sha256": "ab134b05ac7c6edca7d10484cacb66f39d229cdc851e97767cb911f9684f9f04"
+    },
+    "desktop/aizome/smithay/examples/buffer_test.rs": {
+      "git_blob": "034c64ba84b2dda786846563553170897719f3e6",
+      "sha256": "e5fbf69c24d9e7fae78790695bc46a489153e982a2a9b96ef4516218fba345d1"
+    },
+    "desktop/aizome/smithay/examples/compositor.rs": {
+      "git_blob": "0a82929377e15e7c0a3ba31f0c02c1384b4d19bc",
+      "sha256": "a5a60615926854e99c5628b451221aa9e2c22088b41637a68380474fa5a5ff5e"
+    },
+    "desktop/aizome/smithay/examples/minimal.rs": {
+      "git_blob": "310a66d8753e2f8497efda8166fd8adcbb4fa9b8",
+      "sha256": "24c5c7e8d26091fe772312b3fa3bf4218ae32caa0bb7b1b5c16c5901c698178b"
+    },
+    "desktop/aizome/smithay/examples/seat.rs": {
+      "git_blob": "9bc89a68e8279b4d8c405b6d9479dbc701583cfd",
+      "sha256": "f46999abec2d4f524576854fcb51f96e589a89ecdf076e4f95cccd57d7df9049"
+    },
+    "desktop/aizome/smithay/examples/vulkan.rs": {
+      "git_blob": "424ed7adb2e0794d5adc55479f4641a7b224f02c",
+      "sha256": "ba42de3f784adbf4ebf60c85a525b9995adeeadcca7cfa49912ca114d89f6176"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/dmabuf.rs": {
+      "git_blob": "3a5e18ad4ae7681fe95514bda17da6b18b989024",
+      "sha256": "12e65ad3584f712ee76d7d71cfd6a9c372b71ce9f655ef16282a24e299414ebf"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/dumb.rs": {
+      "git_blob": "a9d37401c46849bf09f5e41db5500f5a5f2d9198",
+      "sha256": "ea7c46413312752dd060afc1ed2761a3860c69e190969fbbf9ed3fa780619e3e"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/format.rs": {
+      "git_blob": "f15e3810a1b2f67950ab8778e1f44744839519f5",
+      "sha256": "4db7fff09a317d695552fd091cba61f81f02c881d3d9b14f9a39bf7f28e26fbe"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/gbm.rs": {
+      "git_blob": "dad2d801ea53ce958b8064a73f08e940b27405ed",
+      "sha256": "683e70fd24ce9ee60dd45af6dbcc9f4ed0cf79d9fc771d70b6d374833e3d16bb"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/mod.rs": {
+      "git_blob": "6c56f54a58ad2d97c081c2275c721f9134de4942",
+      "sha256": "19da4f75e1c494004bd1a3a431fa6a2b559cc9b285c287a1da36eb2a26c6ef27"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/swapchain.rs": {
+      "git_blob": "300200116fe3f37cfc65abb1b8c0fdd11193aa39",
+      "sha256": "3eb4b8d09ef1b8e2e6275621793e3e09160bbe09336f29566fafaf841e6e42a7"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/vulkan/format.rs": {
+      "git_blob": "c0f7538ca6e717c9ba61fd6e277e2033bb351070",
+      "sha256": "7c94fb5713a62d25be34fc3221d176c89853bca778c64e4ae102ff0b1ad764d9"
+    },
+    "desktop/aizome/smithay/src/backend/allocator/vulkan/mod.rs": {
+      "git_blob": "f8e3c40405e686190fa6898396f888abd6c8f8e7",
+      "sha256": "4f47fa2be24e96fed8893c1d852a27f599f9dbe110f0ad4de9327dc7f9f042f8"
+    },
+    "desktop/aizome/smithay/src/backend/drm/compositor/elements.rs": {
+      "git_blob": "d0c793854d1de7b20d33baac9592bd1b753a87e1",
+      "sha256": "ef09fac5ae759c448747e923039e8eceaa90edc83fcabbf34fdf7d87911d24db"
+    },
+    "desktop/aizome/smithay/src/backend/drm/compositor/frame_result.rs": {
+      "git_blob": "2ca9a11824a6adf99aebc1b00c11fe225cec3d0d",
+      "sha256": "847bd2a594d7628e1073d4c41c1b40dc80aeb732add01776d2d97741a790774f"
+    },
+    "desktop/aizome/smithay/src/backend/drm/compositor/mod.rs": {
+      "git_blob": "9bb18952d596b301442dd3cdf9a57e0bec0b06fd",
+      "sha256": "bb629c402ee55b615763ccea405bc085f967b89cf9ee6f31e458d9ed2e0a534a"
+    },
+    "desktop/aizome/smithay/src/backend/drm/device/atomic.rs": {
+      "git_blob": "e8f524906ed3b47cdf3df93fc380e98674de6b50",
+      "sha256": "5676ddb5a560eeafc2ed2511df221666e2813cd01a14eb088b0f1115fce3b2af"
+    },
+    "desktop/aizome/smithay/src/backend/drm/device/fd.rs": {
+      "git_blob": "27a8b3ab2403cea2709acfd10efcfce260a47de2",
+      "sha256": "eafcca88e15bb44d7e55eeee20277699eb03a8d7e1a30f3e351b2bc3c6f0212e"
+    },
+    "desktop/aizome/smithay/src/backend/drm/device/legacy.rs": {
+      "git_blob": "fa0564614ae419efb67e50cc951aa7e2981554b4",
+      "sha256": "32c5404efdd6d4e6a80580be1f218198d5f8a058e213847b8bc49c2ffd10812b"
+    },
+    "desktop/aizome/smithay/src/backend/drm/device/mod.rs": {
+      "git_blob": "c6148b23b018ca996b76222a90c8dfe82c7c5d7d",
+      "sha256": "5895527a4d23360e06c7ee5ba564fd0b26c2cf117cc1567ef56dce9029581e46"
+    },
+    "desktop/aizome/smithay/src/backend/drm/dumb.rs": {
+      "git_blob": "44c9e6bc5979b5ddfb9254d6873500fec1ee59cb",
+      "sha256": "61608d5647460f05e273fe110092aa28e7e63c3934d03189e416634dd323c203"
+    },
+    "desktop/aizome/smithay/src/backend/drm/error.rs": {
+      "git_blob": "08cb9f5d7a753cedb5c966acde6d0e4fc4fe2501",
+      "sha256": "de606083c099a85b593b47242abcdd7df5792709f6ed04a0895999450a20706c"
+    },
+    "desktop/aizome/smithay/src/backend/drm/exporter/dumb.rs": {
+      "git_blob": "7543bfeb32775f7936de619b2f830c9adbaddea7",
+      "sha256": "241fd0008765b9d6344f3f723faa9e954704306ec8b25c3ade998dd08a5f6444"
+    },
+    "desktop/aizome/smithay/src/backend/drm/exporter/gbm.rs": {
+      "git_blob": "9b6746680244c7302a3d5ea712f8cc1e44795e60",
+      "sha256": "b3f7dad2563f09d4662af58c17f85f651abe9e17774cb36fcdcfface587003be"
+    },
+    "desktop/aizome/smithay/src/backend/drm/exporter/mod.rs": {
+      "git_blob": "cca24584600aa6da8b5994c4e47d7216820b654a",
+      "sha256": "e5fdb66838095a1b60175e5f314e4006d52f7538c6dd79f963b790a7c0b89d6d"
+    },
+    "desktop/aizome/smithay/src/backend/drm/gbm.rs": {
+      "git_blob": "dd8b45e71bf6e018bed1a381fbf99cc205cb6d8a",
+      "sha256": "82a5cb70d5e0fc98b58ca81d742782eeae4e8d6475f3adff897445b7ca518302"
+    },
+    "desktop/aizome/smithay/src/backend/drm/mod.rs": {
+      "git_blob": "2ccec8dcec3efdc711dd02bf1efc5381961ab353",
+      "sha256": "92b0f03e0ed6fa3f843ba5603a5d3227363159005275958f1ba07e37e4b30dae"
+    },
+    "desktop/aizome/smithay/src/backend/drm/output.rs": {
+      "git_blob": "b6df44e0b2990bc05f9dde1869ac1061414daa8e",
+      "sha256": "e448dc063da2e00d94fdbd9460080186ba9bff616f6664d56e0eb707bc953a1c"
+    },
+    "desktop/aizome/smithay/src/backend/drm/surface/atomic.rs": {
+      "git_blob": "f6c0f762bfa3b1a125bfd559d468d6544881520c",
+      "sha256": "9fb5e2ec3c08883d004df372d4f06596fd25da0ebb73c3f2b44851a3b2e0ee0a"
+    },
+    "desktop/aizome/smithay/src/backend/drm/surface/gbm.rs": {
+      "git_blob": "d7cf30dff99231bb9aef9ebf971f369de442a461",
+      "sha256": "037a99411a1a690aab2e1026d076b99d74a55bd07739bd7f0bb8166e0853f241"
+    },
+    "desktop/aizome/smithay/src/backend/drm/surface/legacy.rs": {
+      "git_blob": "f4ba7f2a5fba250071de99f4e3fdd4b3d521c9e8",
+      "sha256": "a9d6b97af0566d41a7f7296718c5db93ff8edf38f25e1aa71eb373b008306107"
+    },
+    "desktop/aizome/smithay/src/backend/drm/surface/mod.rs": {
+      "git_blob": "61ebe7dd8ce6eeed0d57864289266da9bd5c0ce8",
+      "sha256": "557c919be1d8cb0c3ef7e9bf70060ae195a66ff5a049c2650b25c5b5e20405f3"
+    },
+    "desktop/aizome/smithay/src/backend/egl/context.rs": {
+      "git_blob": "8d5ec6c6f55cc588754259b6cb2866814033242a",
+      "sha256": "f4aa93728fa23cdc275c55ffc5f7947d758c082449025124e6d8dd2567e51417"
+    },
+    "desktop/aizome/smithay/src/backend/egl/device.rs": {
+      "git_blob": "c572b7be3076cdb12f8262bf264232667790333c",
+      "sha256": "c419517bdf5f663920fab47400a415c291f43b0740a05fa208d4a75b79e3fe7a"
+    },
+    "desktop/aizome/smithay/src/backend/egl/display.rs": {
+      "git_blob": "f4e6637b7e3eeb9c7c58f5f9a567c58f279325f4",
+      "sha256": "3f67b264fb139235435024c00af3bf9aedb176b7567f81e45cd8726197209fbf"
+    },
+    "desktop/aizome/smithay/src/backend/egl/error.rs": {
+      "git_blob": "eb52195892d77d040c46d4d3f27ca2434570aff4",
+      "sha256": "99cb56dd0e83779d3d40bc2d41ba3ef5037fc802782a3494af50fb8021966e07"
+    },
+    "desktop/aizome/smithay/src/backend/egl/fence.rs": {
+      "git_blob": "e579e95a95595933299f500302e60de9106fcdff",
+      "sha256": "f26cb876d411fde8bcb61a6e196f96499c6422386af9dff6914c44a22bbd5278"
+    },
+    "desktop/aizome/smithay/src/backend/egl/ffi.rs": {
+      "git_blob": "c53eef0e32390330334b5ecf33cece4bc0acdb69",
+      "sha256": "6bf665849cad396d22f85cb43db32d6a28fee05537c54baf55f98e83cd376167"
+    },
+    "desktop/aizome/smithay/src/backend/egl/mod.rs": {
+      "git_blob": "b25766638dd0149e99dbbe50b29f163964d6a236",
+      "sha256": "f1f765f8370cc14f655bc976120bc40aaf21c65d356e97e0ea1637fe1cd318b6"
+    },
+    "desktop/aizome/smithay/src/backend/egl/native.rs": {
+      "git_blob": "67fa595caeb6448ffa028b3367457d5502319fb3",
+      "sha256": "df4c64a690424fc2600ab10235c014b1d2a84a4f3e988425a4ddc7db46dda098"
+    },
+    "desktop/aizome/smithay/src/backend/egl/surface.rs": {
+      "git_blob": "9683e527f088b427b53880d49319bde9ea7b9285",
+      "sha256": "0c0a1092d0811e67cf34758dc18d9e60af1dcd7c515d2d3eda17277ef70f4434"
+    },
+    "desktop/aizome/smithay/src/backend/input/mod.rs": {
+      "git_blob": "17c60ac6f676dd4a4ccaf23bf393f23fa985c0c3",
+      "sha256": "3adb698dfb5b790ad83cf5dd2cec5d2955f7460c225e2a1e2f8ed5adb0ce26db"
+    },
+    "desktop/aizome/smithay/src/backend/input/tablet.rs": {
+      "git_blob": "f65a2ef85b4dc482210079a719e2bfdc8302261b",
+      "sha256": "ec548c41c31c09a1160e0e2f8c958e4c4b066d54b5f528eabe434b4fa806f081"
+    },
+    "desktop/aizome/smithay/src/backend/libinput/mod.rs": {
+      "git_blob": "d06f9d93ece30a15af5619a67b24bab0d1c7108d",
+      "sha256": "17a376d4e06242c3ce870e5c68df492ea49d2c993cef2c18dc81500e9424b048"
+    },
+    "desktop/aizome/smithay/src/backend/libinput/tablet.rs": {
+      "git_blob": "94df33af337a88012e3fa17aa072d415cba75506",
+      "sha256": "c136d7504eb8f9bc09b1894d2866334b24fd1fe32c24c74573c70eb0b4c171ff"
+    },
+    "desktop/aizome/smithay/src/backend/mod.rs": {
+      "git_blob": "b827971995f90fe8f1f3f51a031dc7947bd5b7df",
+      "sha256": "d0405dd2ecae4b28036422f1b5ea0371f603c5b0d51a413864b37effb59dea35"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/color.rs": {
+      "git_blob": "60970b80a907fc7a79783aa5ae8c39c29125f8b3",
+      "sha256": "13c9b8c20f97dddf2a62bca4c34b97df7a17c0521042023a52c2523156e00373"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/damage/mod.rs": {
+      "git_blob": "5e9f454dabc520115b22da5eb9eab2eb6a49e58a",
+      "sha256": "ff978274136b134b4e2e04dd6f185d81a8f47432e494d9548aed1ded138d3802"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/damage/shaper.rs": {
+      "git_blob": "c83ed03c626e12a7a2a21c24f4ea43599c752b9a",
+      "sha256": "50bdcb43a69bd07ec8821c8f0ecc453600a46dd5e5feaad3aac02c2adc8b884e"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/memory.rs": {
+      "git_blob": "995ce60630028cdcc309b110c97365f80070a50f",
+      "sha256": "a0cf6c2d0ff9a701770c00696bc78ca8fa74895c686806d2c2cc9cc22684299f"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/mod.rs": {
+      "git_blob": "b956afaafd0b3e856c3b40bbc63731dd0e00dda2",
+      "sha256": "624105cc1ff5ede6df4067e5dd5b832f76daabc0bdaa7dbaf5eefca66a2b08aa"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/solid.rs": {
+      "git_blob": "ac6baa827f1ceb84692f00daecfc4ac607fe342b",
+      "sha256": "5ce41e1e803511c08f7249d091dce7dfad9d2790c337712edb407bfe45897732"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/surface.rs": {
+      "git_blob": "a07f1bcd0b16685291c087e295009a3f00908eac",
+      "sha256": "66d5b52005de5c4af5c17c4b5383a3071f1f34c2529f0fc009d64336ac58e915"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/tests.rs": {
+      "git_blob": "ccbbf6e965eb89d0798138608d045074c38ce8d3",
+      "sha256": "f6ea930a4bd4638d1bb344bb2a4d70f85c872d42d605e8de7fa2312a69ec6c60"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/texture.rs": {
+      "git_blob": "16664614147f9ae22924bb4bb6e4e24f9ad1b1ae",
+      "sha256": "41e5127a09218e7a7d4b9143d05edeb2f8fabe074d840e235c48a3662c8e4c4f"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/utils/elements.rs": {
+      "git_blob": "607909a0aacfbd1cfdb4e363f06c2f670b1ba6d7",
+      "sha256": "2546a44ff214afd694a02a89d3acce79bf78517d807485176448926e3385c495"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/utils/mod.rs": {
+      "git_blob": "d97af5b81ec18a44542173ead5cb589f3f2c420a",
+      "sha256": "b2165f6e20f356d9b8329f768f6c0c44876c8b0552876b2c579a4e8002fe15f4"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/element/utils/wayland.rs": {
+      "git_blob": "8c040b52433269d2401eae617c93ac58d52fc749",
+      "sha256": "b85f42ecaa81c82227016568eff34c0c0902f4edaabfc7721ea25d523d18d37a"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/element.rs": {
+      "git_blob": "cd8cf00490a04a71babf63080b2aa5f6f5d1b1b7",
+      "sha256": "5d6af1f090465f34c2cff8e434e34e52d01711c242bf1076b0f3f969ad4548b0"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/error.rs": {
+      "git_blob": "faec5c584c6cbaff0a39798ad412567782299f11",
+      "sha256": "492baff0a1782f6b637487c35f9b8e65e4f55e48583dba341fe2e8000d8d00dc"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/format.rs": {
+      "git_blob": "1c6047d8329a1d3c8e989f4c6f04555a2f64658c",
+      "sha256": "cbb36b2262642b3c9aad0fa2aa1eca9c2af4beef12937ff811354d8d570717e5"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/mod.rs": {
+      "git_blob": "541f9a9a319ac6ab64e1f29d1257f4552a9a2b68",
+      "sha256": "d3a9de0334f2dcccdcbe045d54107a5c6d0d98ef121a933a0927bc40293b06d9"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/implicit/mod.rs": {
+      "git_blob": "2667306b82fb71860368bc07077126475bf3d637",
+      "sha256": "def0469231e3ee67866a30c3d072648f3e98f37e5a06c78b959b2a94ea646631"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/implicit/solid.frag": {
+      "git_blob": "e14d2ad88bf629f4a79e664e24a933c1c5c3d502",
+      "sha256": "3f76f5c2b26bf9221129e4892922f9bc24c56019e32e8a1e64c77827dee6f8d4"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/implicit/solid.vert": {
+      "git_blob": "b4fde1690f5bf8733211c84169f50121852d4e7e",
+      "sha256": "49d82b79c292cbde5b1f4bfb989a4f9210de3a81764aa1db087e9a33183a1f19"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/implicit/texture.frag": {
+      "git_blob": "67574967a5a3e312c4a7dde5a6a10ae77d720fb6",
+      "sha256": "152df86e55f1118c3d141f7c8f804126b118717fb7a1dd0824c7a6e631e172af"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/implicit/texture.vert": {
+      "git_blob": "0bf5524519c1e929923b3d0664943e8c01e7dc9c",
+      "sha256": "1063230882bccd2b49d6089d95ad4c87504bd47e33d68499140142ac21e84138"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shaders/mod.rs": {
+      "git_blob": "dbee86dc1a523025ecc50b0c094c9c5d6217376a",
+      "sha256": "0cbc92031e3ffc2e5e31d7cdb51519a2d76af254c52d577ecbe381016b78dec5"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/shm_import_tests.rs": {
+      "git_blob": "c826a60d588eab8becbc2fdf90453110479d7b80",
+      "sha256": "c060d5c79ae8912a7cc73c776960a024687fdbd8475f120b58032b6572a061e1"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/texture.rs": {
+      "git_blob": "dd8253e056e3ee7bc88b5f0e058c72dc1d2a380e",
+      "sha256": "9dbdbb08b00e0be6b0de3c5fbaaf3b9702fda51983d2410e5954d44888bbd3f0"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/uniform.rs": {
+      "git_blob": "ae212f41005b6fe4a726be6a655a484c67a10d3c",
+      "sha256": "383683fb2dd7667867e7e80126de32f8e2db2e245601a2fb64c638946bc78dc7"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/gles/version.rs": {
+      "git_blob": "735a6e71bf3b3329514281e1a6556d3d2509e28e",
+      "sha256": "8d7885ac67d455a08c01bcc394dde1e82fb947af9f6af1658b5bc384a593a080"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/glow.rs": {
+      "git_blob": "15d940ea6ea7317dd18a1e591e30dbc5f1e3aefc",
+      "sha256": "55e1be2685e7539e9e149d1619383ee5caf40e89fd6fc147e21408d678396561"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/mod.rs": {
+      "git_blob": "4a4378f05e5c48386f54a5f5797d3f25ca2c142f",
+      "sha256": "41218997ab9d8f69c23b4a7c104021ec74d236183d59af647de3cb1b31962a78"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/multigpu/early_import_tests.rs": {
+      "git_blob": "afc1af4133d505d7932a902b772cd91528fcc2d0",
+      "sha256": "7200f7436e8e1ec42a36e77be4041c9971103aea880b86eeb21ba2d14a5f9ccc"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/multigpu/gbm.rs": {
+      "git_blob": "32e75a1c2bca0ba09410ba728cda3790afd824d8",
+      "sha256": "11a08662a4a4519b5416d38f7e102dd6812cccf1c0cf19c090b2a4c6000454d1"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/multigpu/mod.rs": {
+      "git_blob": "72bffbab9bf533a2ef6e5d51ecff395d14b99670",
+      "sha256": "de795e9d43fa18f8bfad38b42900b8c4d8f9ea873652981186dc11ab8a5fffab"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/pixman/error.rs": {
+      "git_blob": "222c4572f881895f4c52d869528971a1dcdeb9c4",
+      "sha256": "8bb489534d7483669b97df882152c73eba1deaa64d611145c39ea25b32b9c991"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/pixman/mod.rs": {
+      "git_blob": "046d06eab39b814ea7c2533691a698fa39a79d78",
+      "sha256": "86a9aa7bbf13c33f811cfbca65a69bf8b053b1d0f274861d06a9ba327a0ae96e"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/sync/egl.rs": {
+      "git_blob": "27d71575587ccf1ed4b1002f3b159a293f166589",
+      "sha256": "8d6d86a6cf7372768d12ac539dbfd7795d3c91c24dea232dc54d1a6253326abd"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/sync/mod.rs": {
+      "git_blob": "aad60899e99f1d4002ffaf1867093dc6330ad65f",
+      "sha256": "987c21a103f940a97d34399757b7c5c990987423043434913b94f1db18a1eb80"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/test.rs": {
+      "git_blob": "a81930f5e814e73dde00b4a5317d6360eee7a0cf",
+      "sha256": "5a147d28315a4f3b735f199d343fd7d1a97ba5cd28a5d367fdae223f5cc16740"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/utils/mod.rs": {
+      "git_blob": "6c5b72b403b2d1d0a72ecc98e5ae3be46aeb9c8c",
+      "sha256": "699d9825eb35b1d9e07a988c9342d279030920f44d37462715df22a5ce53b5b7"
+    },
+    "desktop/aizome/smithay/src/backend/renderer/utils/wayland.rs": {
+      "git_blob": "33e3d6faef337628c514451c910328632c5dc28f",
+      "sha256": "55c2974ddf830839e43d4371ad2ef8185908dbd3929f78277832a789a2c998a1"
+    },
+    "desktop/aizome/smithay/src/backend/session/libseat.rs": {
+      "git_blob": "66db22d60e6c15ad4922f03f5959a6df6f8e797b",
+      "sha256": "b755e06e069d5565e1ccad33bf734da0a88c395412c1b9d1b27eb9d18e4130aa"
+    },
+    "desktop/aizome/smithay/src/backend/session/mod.rs": {
+      "git_blob": "9c65ec1776713e1487135241bbb8fd6773f5af84",
+      "sha256": "5a6f7140a1f44a477e0af368144a2523adea716d23ca6c023342010f19c10003"
+    },
+    "desktop/aizome/smithay/src/backend/udev.rs": {
+      "git_blob": "faefa84aeef60aa67345683e1d677e1062490959",
+      "sha256": "0a40363cf333bb45df630968481ebb5d7ba80a89e0a7c299eafcd4eb78d1653b"
+    },
+    "desktop/aizome/smithay/src/backend/vulkan/inner.rs": {
+      "git_blob": "a43c5a889388917dbc9bcf1801c8a893435e4dfa",
+      "sha256": "520829ebb47d43dcc4d380d03d9d6a7c4a030e19943adc850895f6060639a43d"
+    },
+    "desktop/aizome/smithay/src/backend/vulkan/mod.rs": {
+      "git_blob": "1c119293bfa1ed8896e85dfb7814963aed7b8866",
+      "sha256": "b039f91ac584d23e9caa05e9c097bc62bc697fc4780f71e07995b102f4d32b59"
+    },
+    "desktop/aizome/smithay/src/backend/vulkan/phd.rs": {
+      "git_blob": "640e0ec3e3310491829ab10163896c1d7aed5cba",
+      "sha256": "01995b2b771d69730bd570714413e9268fd8fdc9b0e91f17f3e19e03d3bac448"
+    },
+    "desktop/aizome/smithay/src/backend/vulkan/version.rs": {
+      "git_blob": "d98b3c9c4d6260b7bdd6018fe21516484aea42e5",
+      "sha256": "694a0ec077d7bab8e99585705fe2da5a4af688c01d7110d384330537d4fc211e"
+    },
+    "desktop/aizome/smithay/src/backend/winit/input.rs": {
+      "git_blob": "b08da9067f57cf9cfade5dea9fc28e95794f291e",
+      "sha256": "3a37908b18c1cc8dbbe6632a03e361c55424a3400ada477ea0f5308db4717b5d"
+    },
+    "desktop/aizome/smithay/src/backend/winit/mod.rs": {
+      "git_blob": "8a53c29bc1d9677841a4e5993c7024f8ddecc9f6",
+      "sha256": "9630745773441f9a47b9a24c4c107a261b1c190dcf58e27391c965effb82bc7d"
+    },
+    "desktop/aizome/smithay/src/backend/x11/buffer.rs": {
+      "git_blob": "3a1fc1aedcbac50e56af04dac0c82ac3b7db7914",
+      "sha256": "e605bb078e91a93a06b2bfd7a185ea485de254bfe24d475476c63061901058d0"
+    },
+    "desktop/aizome/smithay/src/backend/x11/error.rs": {
+      "git_blob": "9fda844d0688b1a55ef2efccc6171d5e1a8addf8",
+      "sha256": "570041f6c6af219113b7b1d3be8eb053d13496a6acce8a50d180682ba5e0f49d"
+    },
+    "desktop/aizome/smithay/src/backend/x11/extension.rs": {
+      "git_blob": "bf6aa43374f5b28b5ad66b081d2b5885c01d97d3",
+      "sha256": "79ed54f9fbf7339460b974044977254858f6d92527675b53956060fb1340fed8"
+    },
+    "desktop/aizome/smithay/src/backend/x11/input.rs": {
+      "git_blob": "48b7beccc89522052da1caf8ac1bd14a617561de",
+      "sha256": "115cadce1c9ce4112a56e1469a237b29c0865d4b9342ef2a39e90dcf3d0b6b2b"
+    },
+    "desktop/aizome/smithay/src/backend/x11/mod.rs": {
+      "git_blob": "dcf1bbaa9cefaeaf365322dae143299589f942a8",
+      "sha256": "3a884a4e92c11a3cb58a2ad09f3350b437457a514ccc44479ff142b5ca37aecd"
+    },
+    "desktop/aizome/smithay/src/backend/x11/surface.rs": {
+      "git_blob": "ff38648c59fc48ac97f73698e15253c5dbe8ffb5",
+      "sha256": "aecbf41422d834d5a9da8911ab1d50e484b40338722aa214c1cd5a9673e53c86"
+    },
+    "desktop/aizome/smithay/src/backend/x11/window_inner.rs": {
+      "git_blob": "bfb3d4b9f4446c7333b14ebeb2fde4d1abe1b092",
+      "sha256": "d7344b849b551338459e177dc4e39376724764de5ff918710acc782d5f3b12a2"
+    },
+    "desktop/aizome/smithay/src/desktop/mod.rs": {
+      "git_blob": "efd73c2195397cd2123d8834ebf9a9bb9598247a",
+      "sha256": "012e1d8219f8d98023b5a365ce355340e7fd8cfd3ce9eaf63086a382d40237ad"
+    },
+    "desktop/aizome/smithay/src/desktop/space/element/mod.rs": {
+      "git_blob": "ef4469a13833407bcd160ef2c53775c00286097e",
+      "sha256": "1cbdccbdf0003656142c058c29cecbd0fc6dc4365395595630a65719fea79b27"
+    },
+    "desktop/aizome/smithay/src/desktop/space/element/wayland.rs": {
+      "git_blob": "59f05745a5f51429ae7aed18595c1e8c08d47ef0",
+      "sha256": "e3c2e4beb610164b16c7d235d15ff4bb70d7b7063daf069bdcc19c8ec5918310"
+    },
+    "desktop/aizome/smithay/src/desktop/space/mod.rs": {
+      "git_blob": "a2dad8a0297d72d847ca72142229902e697bb84a",
+      "sha256": "b675c568fb35e082d4f99144001adfa7f300db3998e5d799fde55427cfda5d02"
+    },
+    "desktop/aizome/smithay/src/desktop/space/output.rs": {
+      "git_blob": "1c443133bf4a92454bcda3a1cb939dcf895e43f5",
+      "sha256": "49757f31dd73339090854ea8dae504d221bdf85270acdaf7107745955d4c8e64"
+    },
+    "desktop/aizome/smithay/src/desktop/space/utils.rs": {
+      "git_blob": "22a2add4bd5094dbdb4d24c5b947f1cdd3b45353",
+      "sha256": "a34943084fe5ca8a669ef54400a7771f3c348e01038a0eac96e71dcf916df323"
+    },
+    "desktop/aizome/smithay/src/desktop/space/wayland/layer.rs": {
+      "git_blob": "4b28fdb0e4f9a7c70d947cee91efb0c0e3daee91",
+      "sha256": "b1650aff34e3cfa7301798d4d2064339ab53345bffbb36b42f32deddb1cb0f77"
+    },
+    "desktop/aizome/smithay/src/desktop/space/wayland/mod.rs": {
+      "git_blob": "ce76ec00f5d4f94b6defc7a764e3e72f2340ae3b",
+      "sha256": "391b1196a9e7f3ca9fcabed7d29f6d40b7bccc1720bf89a8055e223e27e1b959"
+    },
+    "desktop/aizome/smithay/src/desktop/space/wayland/window.rs": {
+      "git_blob": "c85e3007dff154d3dd6de2fc0108bc043ac389ef",
+      "sha256": "d83bbafa1df4e58883d4a6545ca551931c7c9c932ee721a57b2e6c890feaad24"
+    },
+    "desktop/aizome/smithay/src/desktop/space/wayland/x11.rs": {
+      "git_blob": "e82e0d525a9cf4b26169378e39a872258dc4a1cb",
+      "sha256": "f089ecdfa5cce25111409211fb0a8f6f68a3857ed28855baa576584d3f003f51"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/layer.rs": {
+      "git_blob": "b7e8e8f9cd19ff5b8edb9d39b613381b5da0f086",
+      "sha256": "94cb910082b517278401d13508a6869082d00cf1a2abb2f5c2832d46602b962e"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/popup/grab.rs": {
+      "git_blob": "36cfd73451bfd5a8aae0407e4fae04440d943029",
+      "sha256": "8e335e8af50331f85862ffec107447d79b7223eadc27064f02298b498a8f759b"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/popup/manager.rs": {
+      "git_blob": "8a2a0250ab6e3c301d3b1dea4ffc3384d2ccaf1e",
+      "sha256": "e232cc1d556bb1bbb49a34295cbba06e101103ffb56d36160c8367c785a25b98"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/popup/mod.rs": {
+      "git_blob": "6ea9a3957a39a7e1038934a35ed6911a88951deb",
+      "sha256": "822bee73358745eaf79994a79b5619285386b6c12f8857f066614d81715ddca0"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/utils.rs": {
+      "git_blob": "e3a2e00b1edeab08532d9e5af652464a2298a8b4",
+      "sha256": "7247d1f97bd6eb17b1038ef3a5e87ea5dec731270e4733890090554010beff05"
+    },
+    "desktop/aizome/smithay/src/desktop/wayland/window.rs": {
+      "git_blob": "ae5c052c7626accc347bd52342a3a8d5caa5963b",
+      "sha256": "ca7c62ec74e4dee0d1084e4881bf1cbabfb30c9a49b9bdb4f7a2acf3abbddb40"
+    },
+    "desktop/aizome/smithay/src/input/keyboard/keymap_file.rs": {
+      "git_blob": "d59146fa7a38e7f4b4988ce522285ce0ffde940a",
+      "sha256": "573e7e72270af73f4d53e9cf04b92a1febbd6b96c344c4bb6959735ca24dd4c0"
+    },
+    "desktop/aizome/smithay/src/input/keyboard/mod.rs": {
+      "git_blob": "d01e7cf0875e9e64f5b0054341c4ba5297a76c95",
+      "sha256": "6c821a976d055145048bc865dc03c1eb64e508557949ea899f9f2d794c60bb36"
+    },
+    "desktop/aizome/smithay/src/input/keyboard/modifiers_state.rs": {
+      "git_blob": "02f695715d5d2462e47764e3d7d28d7ca791398c",
+      "sha256": "03cecae2f26bbe34ee53f250ab92718e1ff29cb00f354bf44ea329c3874706d6"
+    },
+    "desktop/aizome/smithay/src/input/keyboard/xkb_config.rs": {
+      "git_blob": "393f454e9df4bb296693d088335d3bcb136863c3",
+      "sha256": "8b6273d434248f01018dcfd16ad349d5ea0e8bdc039c4fa80a7af77a1d4140c8"
+    },
+    "desktop/aizome/smithay/src/input/mod.rs": {
+      "git_blob": "c499c69f5f0e931c2973f74f181af51cdcb05d51",
+      "sha256": "3d321cbfd573c6a05b5a561b3f1b5ac200237a6cc90308cadb3d700dd93369ac"
+    },
+    "desktop/aizome/smithay/src/input/pointer/cursor_image.rs": {
+      "git_blob": "3277af72e7873b06750e474893f5e9eae3240889",
+      "sha256": "5520a3e967aa0ab7c4b87fa1d9cc1f9bc1e486a120d5a2ec14f9c994e50ec34d"
+    },
+    "desktop/aizome/smithay/src/input/pointer/grab.rs": {
+      "git_blob": "7fe246a13068e58dbbb980476b8bf78e302210b6",
+      "sha256": "a1feb40ea337e862b9e48e7856ddcb9e2cbd08d09b83e2acf9d781779803c990"
+    },
+    "desktop/aizome/smithay/src/input/pointer/mod.rs": {
+      "git_blob": "9a80c4803f37fa855b717b310aa62c3143c6819e",
+      "sha256": "98652cb691d360d175590786f89ab54225c676f66d88aa5f6143aa335de419dd"
+    },
+    "desktop/aizome/smithay/src/input/touch/grab.rs": {
+      "git_blob": "270ce3f5f5bdac681213b4f056e09fadc3efe7d4",
+      "sha256": "12f2a1801a6b0f5d15afd4d7ec3eebae0dccd3e3de59cb562cdf673dbef15246"
+    },
+    "desktop/aizome/smithay/src/input/touch/mod.rs": {
+      "git_blob": "723148b225d721980fbba12d2b1b77f06ab41d00",
+      "sha256": "c17ba2285e98f7b71bf411086e6355e2939120215d63a88ec1317941399a68f7"
+    },
+    "desktop/aizome/smithay/src/lib.rs": {
+      "git_blob": "16773d7f51879479eb3eb318a560464974498d67",
+      "sha256": "95ab00dbb8018bfd4c4f0ce8b75c87bc519182831f4f7949bd3082ebd531ec18"
+    },
+    "desktop/aizome/smithay/src/output.rs": {
+      "git_blob": "6f7eeee9451dbb3638d26abb8c4f15758d652d17",
+      "sha256": "7bfcb5c49909139c6015d3af835ede04095d9ea0b173d18be2964a2cc46a4b15"
+    },
+    "desktop/aizome/smithay/src/reexports.rs": {
+      "git_blob": "ebe577d32ca595c7716f5360c4bffeb86c1d9d14",
+      "sha256": "706d88e3b281bfdbe5f3451dc37ffad8a48d92f87e78065d3ee6a73452dc4a6c"
+    },
+    "desktop/aizome/smithay/src/utils/alive_tracker.rs": {
+      "git_blob": "aab4a702710c1a3dacacf78944210b37ddea4647",
+      "sha256": "df6b5cb8e241946268cc10ea0a183b15f7e2226d3a595ad9cc057107ed883017"
+    },
+    "desktop/aizome/smithay/src/utils/clock.rs": {
+      "git_blob": "28270009e66be200b8d1a258bb69cf76ff46f7b8",
+      "sha256": "043d5e4071c3172c24219c683747b4a136521fc1afcf15b388dd488c34381917"
+    },
+    "desktop/aizome/smithay/src/utils/fd.rs": {
+      "git_blob": "7d1e51cee3d6bd55266f21f871ab8fe47c0bcb32",
+      "sha256": "3360894a10c632cc70bfe52e206d7d96617effb1cb409610dcbc767dd33bf3bc"
+    },
+    "desktop/aizome/smithay/src/utils/geometry.rs": {
+      "git_blob": "d50acbb5b70772c715ebb3c802cf255b54b8d359",
+      "sha256": "caf476f8d68499b7d0eaa77a04703c3655df0b44eb34494567749879126c28dd"
+    },
+    "desktop/aizome/smithay/src/utils/hook.rs": {
+      "git_blob": "72ac9bc8f67ffc18cb4933c7252eff224832064a",
+      "sha256": "a0cbf0f758a5ba660e33c2a51871874eb594a3d374ba673157e0fce927f8127a"
+    },
+    "desktop/aizome/smithay/src/utils/ids.rs": {
+      "git_blob": "745664aaa2e301a56054ed7a2901f5736bbd4488",
+      "sha256": "2d5c4e9900529985d19a6c6c61963f5854b7f0cb7bfdbd517cd60f4617b33573"
+    },
+    "desktop/aizome/smithay/src/utils/iter.rs": {
+      "git_blob": "25678b29dfed5989fe5db63e38d4737c1d79fd74",
+      "sha256": "91d7a9e1511c9ee985945a0aa8dbfe2852fbaafd3b4da3af0f4e2c79895f9ca8"
+    },
+    "desktop/aizome/smithay/src/utils/mod.rs": {
+      "git_blob": "18c396ace9c39698c6f750f3caa21206917b45bd",
+      "sha256": "a5e172ef6cb6d0f6c9b382af5dbd00fc414372dee38cd3c0666dce8ca5cd56e1"
+    },
+    "desktop/aizome/smithay/src/utils/sealed_file.rs": {
+      "git_blob": "23ba7c01a13ce5a34fa4b0f960b75a6a5bfc151a",
+      "sha256": "1ef302019ec4baaa754749976fd5694e8d78716150c9c5bc6fb825d798401d88"
+    },
+    "desktop/aizome/smithay/src/utils/serial.rs": {
+      "git_blob": "503f8fdfdf4b8c79c1e05febb22097e88b2786bc",
+      "sha256": "e117fc7aeb60b37e8d3b4d3aaa8bf800ab0395961170a52b6089b66c5b604976"
+    },
+    "desktop/aizome/smithay/src/utils/signaling.rs": {
+      "git_blob": "175cb6323ecd3e669ddf90a453a45b53e0a095bc",
+      "sha256": "2d44be032c54cc6532e5dd7242d20b078747912d655fd55f5ba4d859d742a50f"
+    },
+    "desktop/aizome/smithay/src/utils/user_data.rs": {
+      "git_blob": "f1e1137c804928cd30f7e1830cb573c6dc482383",
+      "sha256": "8aa27ec492ac26d9f8704839feddf97dd5dacb5c45a43a0cc7331ee9242a3c7c"
+    },
+    "desktop/aizome/smithay/src/utils/x11rb.rs": {
+      "git_blob": "76a722c2c224205dc49529261e2ae2227815a654",
+      "sha256": "96d8c993869ca50cb85eaa9526d6d2d87907083adca61adf613400bdd0131e07"
+    },
+    "desktop/aizome/smithay/src/wayland/alpha_modifier/dispatch.rs": {
+      "git_blob": "8dd127bfc61a4bf595ee047cfee1987ca3682967",
+      "sha256": "fc7d1a4bed557e45f802d557191a339654e5c6387e354d322b7174996f405844"
+    },
+    "desktop/aizome/smithay/src/wayland/alpha_modifier/mod.rs": {
+      "git_blob": "45f7f3b2779106c669d725cd8add3b4e208f2cf4",
+      "sha256": "21519cd263921956b7213485d03f9a4317925cb3256a8f97929eb765be4ca092"
+    },
+    "desktop/aizome/smithay/src/wayland/buffer/mod.rs": {
+      "git_blob": "79e7b41de9ca014c1c6763f9256d0d0ef7a1fa65",
+      "sha256": "a4c3187e2f29a9600575e3fcef4cbe96e78d573053170605cc4a72b201c56473"
+    },
+    "desktop/aizome/smithay/src/wayland/commit_timing/mod.rs": {
+      "git_blob": "aeba97dfd56bab7fb0fbdea5150d98ea5ebca235",
+      "sha256": "728ccd41be9e335eac432ef9e1cd14822640a440541da97cc849353284e84699"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/buffer_lifecycle_tests.rs": {
+      "git_blob": "5467b559e3c771583d31f7c3de2bb267e89e4721",
+      "sha256": "ea3775670de7e383099ec2f96a5b6d494f6c61b078b2fa10e8d313e73ffa45d2"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/buffer_usage.rs": {
+      "git_blob": "dde91d1b4941264ac18f7f5b4376c6af6c97c95c",
+      "sha256": "e96a3617900ae5a92ce98f2a65386ee703d40b75461733f38945f62569f6b90f"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/cache.rs": {
+      "git_blob": "fe909bda816b194c0210363879478d3d6269ede8",
+      "sha256": "14fe65f0fec29fe103ab402015d35ad2ec77e4a4b18673422868ee590c3329ca"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/handlers.rs": {
+      "git_blob": "14906c1019277fc65ee1a67ca330c2b0375a9e57",
+      "sha256": "5240c8ab5f3170a095dd41c488aef67ea52b52deed27ccd652d27413edf1b7ed"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/mod.rs": {
+      "git_blob": "fe7ff5e9248aeb328ad8a84fdbe0dd2016462367",
+      "sha256": "c2f0a89e3ce65c6227b857f7a5ab5807c5c8c71874d4b2ee743d96ac80957921"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/topology_tests.rs": {
+      "git_blob": "7aa1acec4360733b9ddab59eac51f41b1e006d47",
+      "sha256": "d7134a77692d51df31a053d1e7d85810e37cb15582e9d63e6cef65d3ee3a27b0"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/transaction.rs": {
+      "git_blob": "c3aba251ecfd85fe3d5c8f4c536dd93a4f8ac7ae",
+      "sha256": "389733d8ccb0402b92001b5adb858b453430e15c074f18208b1d010773c5c189"
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/tree.rs": {
+      "git_blob": "008492a64c44b219e3c3e27a5ef66764c49867cf",
+      "sha256": "225fe1c6a6c5ab0aa2a0d882d8c517bdddfbd97eb95fb7e2319aed1d27086333"
+    },
+    "desktop/aizome/smithay/src/wayland/content_type/dispatch.rs": {
+      "git_blob": "9433ee353b30e14b87b80f981fb8e4d2e68711de",
+      "sha256": "d531cbce6ca892e127f9e7d6b5f9aec6a0be66166227a3c90369106b1db92b77"
+    },
+    "desktop/aizome/smithay/src/wayland/content_type/mod.rs": {
+      "git_blob": "8c54be195be24fc97f3cc14d179b85e3fdce3fae",
+      "sha256": "1e686ad9a1c8db477a00bea0e98d6217e2890fdb0d348edfb2e42696b7b6987b"
+    },
+    "desktop/aizome/smithay/src/wayland/cursor_shape.rs": {
+      "git_blob": "df1f3f739cc77e7d78e5142d5e26b5bd514f996f",
+      "sha256": "7fff5f5a9d7cd6f8351739872ad2987e15ef692dddd1d3d94e0b6636dc19a49a"
+    },
+    "desktop/aizome/smithay/src/wayland/dmabuf/dispatch.rs": {
+      "git_blob": "582513453d725ad83073fa599c51b73bd917ac31",
+      "sha256": "f7c90aa9452882384dfe7a6912029841d3d20ccf7d7285697683eb4169f2b638"
+    },
+    "desktop/aizome/smithay/src/wayland/dmabuf/mod.rs": {
+      "git_blob": "2a159621e3b80168e56719226e16ed312a31d4a5",
+      "sha256": "b57d7ad8f1ae0fbc3520ada42a9f268fa19a10b595fda7f2303208506a937edd"
+    },
+    "desktop/aizome/smithay/src/wayland/drm_lease/mod.rs": {
+      "git_blob": "47c57caca5793cbb1a9b9d0605506e9e56211856",
+      "sha256": "7f8302736ae8076d2ccd15122128f87e3b7c2c225b3a92505bbab8ef58307e52"
+    },
+    "desktop/aizome/smithay/src/wayland/drm_syncobj/mod.rs": {
+      "git_blob": "e73aaf6564956baa5be211da453d275dacc24845",
+      "sha256": "e8693c62fc5ed0f8ed4150a27b4ea78fa199fb094a1d6d72dfdf146a61f638df"
+    },
+    "desktop/aizome/smithay/src/wayland/drm_syncobj/sync_point.rs": {
+      "git_blob": "c7d301a431abe658cfee4e9913887b89c526e1c8",
+      "sha256": "de55f159a61fc01b24e0641570b2fa9226d3e4000d5fca24f4d1cb2e4007d3a7"
+    },
+    "desktop/aizome/smithay/src/wayland/fifo/mod.rs": {
+      "git_blob": "632e819c5580c22765432a436e1b5c01ecb98ec8",
+      "sha256": "45712b1cf5fc1b39b752658187540794b664a04377cbe5fb85db84106ba5fbcc"
+    },
+    "desktop/aizome/smithay/src/wayland/foreign_toplevel_list/mod.rs": {
+      "git_blob": "ed6e45457ff4aa9d1f4be576e1fe057688997898",
+      "sha256": "00ffae8501842462cf7bd78af768e11dc90e4fd4f4eea6e8f8f3de860a753a93"
+    },
+    "desktop/aizome/smithay/src/wayland/fractional_scale/mod.rs": {
+      "git_blob": "3f71d97686417acad9c9b8efba266040e07cd509",
+      "sha256": "e2a9bd2f0d1462109cd79311b66d70e0f4b718814d91c2e986769a4d13934e16"
+    },
+    "desktop/aizome/smithay/src/wayland/idle_inhibit/inhibitor.rs": {
+      "git_blob": "a3949f33f074f7cee8eee6e845f06db89fcdbb78",
+      "sha256": "cf3e394b738008db22252394624fbad22c4d7833348ff66d7a0d81602fc98295"
+    },
+    "desktop/aizome/smithay/src/wayland/idle_inhibit/mod.rs": {
+      "git_blob": "ee5d801a15c954b0d3d154056d002643287654e6",
+      "sha256": "ce8dab4e8148fd53d86cae9556d11dde6a1aeec097fafdba0cfc348432168d71"
+    },
+    "desktop/aizome/smithay/src/wayland/idle_notify/mod.rs": {
+      "git_blob": "8f6febe3a09e2b88787dbd491abd0ed7eacf93ba",
+      "sha256": "c4fb695b7c41849ae62ea39911442333175f5c1298a86ad94b62b759e524af80"
+    },
+    "desktop/aizome/smithay/src/wayland/input_method/input_method_handle.rs": {
+      "git_blob": "9644e852842c3d58fcf2dbc87c05da0f6c4a7bc5",
+      "sha256": "4284caeee869d563f513894cf655f1c843d972acf83982bf283d2a61a62c9f5e"
+    },
+    "desktop/aizome/smithay/src/wayland/input_method/input_method_keyboard_grab.rs": {
+      "git_blob": "24ac2a727296a1cd24331f0f49b774bd48409904",
+      "sha256": "cd8369f30ff9d5c974c1caa4fd1fb1a4da878f8c1374118025c26a1d117f160f"
+    },
+    "desktop/aizome/smithay/src/wayland/input_method/input_method_popup_surface.rs": {
+      "git_blob": "d81d8492fc5f16bba8e318088302557dd8664c5f",
+      "sha256": "c8771bc6b8a757a3bfb87673b51e43a3c494774345b2f8894820af4a609f52ce"
+    },
+    "desktop/aizome/smithay/src/wayland/input_method/mod.rs": {
+      "git_blob": "533ce3558cbdd1a7876e234999c67d3efcbea422",
+      "sha256": "33085e8f5a271d9de65feeb106f26e839e3409909ad51d729cc56cf901ff02d7"
+    },
+    "desktop/aizome/smithay/src/wayland/keyboard_shortcuts_inhibit/dispatch.rs": {
+      "git_blob": "1f0367b396751108b6b088a1d5a8c6733cfa3816",
+      "sha256": "e09af8b1b521059257219102626e6a54bbb952660fe1751ccc66988ca36a3108"
+    },
+    "desktop/aizome/smithay/src/wayland/keyboard_shortcuts_inhibit/mod.rs": {
+      "git_blob": "64d872cda1dbe746eb000635ead4e55b1fe8f416",
+      "sha256": "3e37be57c91a047c24808417a456f62f7da52c08ee9e35b5422a623f9140f7df"
+    },
+    "desktop/aizome/smithay/src/wayland/mod.rs": {
+      "git_blob": "70d0df354cd845325edf4f24ee7ef3dd3b330c51",
+      "sha256": "ef86748c2a79aecf0beeac373ae8c861d82c62456e98fc0584a78aff181d259f"
+    },
+    "desktop/aizome/smithay/src/wayland/output/handlers.rs": {
+      "git_blob": "7de80d907370aa6de86ee4d5194851c0217afc62",
+      "sha256": "5532dadfd15270c6e6b74f3372413d9cdf5855eb57c9817028215e9d52c927a8"
+    },
+    "desktop/aizome/smithay/src/wayland/output/mod.rs": {
+      "git_blob": "5a717edec3381b6230fbe6dec8fab1e64b20ed08",
+      "sha256": "ca1441e8ae06ae0b4c389b176a68a46eae18cbd751e12561a7e1a3c005d041f8"
+    },
+    "desktop/aizome/smithay/src/wayland/output/xdg.rs": {
+      "git_blob": "a087021b3882171c37a814fa0a2c558e85a90368",
+      "sha256": "cc989e5c80490106d09e06cad0a1a5bec0ca57e5201d489ecb92cc97fd812e47"
+    },
+    "desktop/aizome/smithay/src/wayland/pointer_constraints.rs": {
+      "git_blob": "59c1bab4cf84f0ba0980c0eb1fd21650a8d4daa5",
+      "sha256": "ca6aadf58810da79dd74cd403a13a283d5ff2c9f82ffc87f54fc0ae26607e62c"
+    },
+    "desktop/aizome/smithay/src/wayland/pointer_gestures.rs": {
+      "git_blob": "320ceccc347065c06c49504a7cbd27ba430dbc37",
+      "sha256": "e7171507c7aa01da0d29cf400f68bde00a6d4e04dfaadbe4078b1d00f04a55c2"
+    },
+    "desktop/aizome/smithay/src/wayland/presentation/mod.rs": {
+      "git_blob": "d648a0e9f05cb5b83a2f4a926306b8509cd96c0b",
+      "sha256": "bc6dca48e4782b2432bfcdd8ce350bcb27603f123a4f54098ac8a05e93ac96ee"
+    },
+    "desktop/aizome/smithay/src/wayland/relative_pointer.rs": {
+      "git_blob": "169af13b62ace4dd46fd2865b80d01e17115dc77",
+      "sha256": "f41f214e88e8db9e94aa410f56328afe3cd651afba25088c4c762321dbfd9303"
+    },
+    "desktop/aizome/smithay/src/wayland/seat/keyboard.rs": {
+      "git_blob": "5312d00c11c04d10b6e38dbf4afba4d10abe3016",
+      "sha256": "a4cf248442833c7aa64004b24efc1ee86f835341617e24e81d9f8a1c6f3c5d67"
+    },
+    "desktop/aizome/smithay/src/wayland/seat/mod.rs": {
+      "git_blob": "0e33ec0e5df69663b576ec4c8abae7ff02628748",
+      "sha256": "9ecc381476d7f866b99674b52dcbb47c4ff7651568622355c604ddb6a807dc75"
+    },
+    "desktop/aizome/smithay/src/wayland/seat/pointer.rs": {
+      "git_blob": "f9246cfb22bedd9d43411eb27c7d3781ceb0bbd4",
+      "sha256": "71b82b19b89768b24ba307471ee8185d2de64906000adfeb303940666c48a5a1"
+    },
+    "desktop/aizome/smithay/src/wayland/seat/touch.rs": {
+      "git_blob": "9d58e1f0de16af6ccc514009d07dbddb362c5660",
+      "sha256": "782b0928e3492f765d9a87e69dfc2e935392e50c1a0310be8dc86eeab7432dd9"
+    },
+    "desktop/aizome/smithay/src/wayland/security_context/listener_source.rs": {
+      "git_blob": "cd6933784ddbb35f5003b63f86e5bf11ffeef1d3",
+      "sha256": "7dc3e718b1cc7c27117c1700477d62492fe6fde6c50aad6facd2708de97b12c1"
+    },
+    "desktop/aizome/smithay/src/wayland/security_context/mod.rs": {
+      "git_blob": "7886f9d14609aa72b83d1180c83d5221ef388944",
+      "sha256": "ff8255d1567e0190acf3baa6e3768c63826d3ce4f749a3a750b84e2a82600443"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/data_device/device.rs": {
+      "git_blob": "5a65527c118e392d99b2f983f8f45c74625f8b2a",
+      "sha256": "1601ddb380e747b262d79bc34bb94fab429f226c243fa7d456e157c46bc450b9"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/data_device/dnd_grab.rs": {
+      "git_blob": "8a909569fce91fc144115281b6f26386006024d3",
+      "sha256": "abb7cef0dd307624ca9299e9c5ad70d448b7b23d6da3936f1a5ac92320c1198a"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/data_device/mod.rs": {
+      "git_blob": "4a7ff7413b6431ec73ed1ded828229ff4613d0d8",
+      "sha256": "291dce183eb25aaa06e0b8afa78b68fcba09e9ca0432463a161a65dcbf7ae674"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/data_device/server_dnd_grab.rs": {
+      "git_blob": "4a618bd85afc136616bcfc77472f8ba11f2ad0eb",
+      "sha256": "8e8f7f30dcdce1d88902fb9fac03911ec2f54f587a9520d70648ec4d14aeb57d"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/data_device/source.rs": {
+      "git_blob": "d11db7893aa625c414785c7ba60fa5bd11dc4ece",
+      "sha256": "594f7c37cd88f87079a613659a4073e9bb489278bd40f0acf6cc2542d85f58aa"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/device.rs": {
+      "git_blob": "27c019d825f86cbddf4f2416588e4ccc23273a2c",
+      "sha256": "f40f06ddacab8fa5d4ef0819e7339fa8fbfbfada1b9fd09bb4c4dc8ad20deacf"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/ext_data_control/device.rs": {
+      "git_blob": "64f82c65707d62151e3bfbeb4f01bd4464f05d96",
+      "sha256": "a0e7a991c716f89addb26634122b217c2e0df2555244a56c85c454b2aed5911a"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/ext_data_control/mod.rs": {
+      "git_blob": "f049f5d0d502be1f48240c4f470304b4b86007c2",
+      "sha256": "8e9e08836f9dfeea36fcb9b4e447bed448f06a8ecaf2db97ee496f0200f25294"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/ext_data_control/source.rs": {
+      "git_blob": "e254d99cc61aac61d27e7ff1f6e8ee2ded8adec5",
+      "sha256": "1d687c136609f3abe1b30d7ef1e49f85a24547f76e773af0c0f274949942008a"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/mod.rs": {
+      "git_blob": "7391a89cdf176910cf57ed6f4c1060f0de54778f",
+      "sha256": "7b71146731d7484b6c2e1e1d37e53cb6ec2aee7702a8457093ead32877df3edd"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/offer.rs": {
+      "git_blob": "f072a5657ae2503d5f76da1ceb898368f65c9124",
+      "sha256": "82b445bd240416076ecb7a8336e92c23d342ae91902f149984d88ed38e7c658e"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/primary_selection/device.rs": {
+      "git_blob": "032e445c3467b52e247064b241848af9eeb667a3",
+      "sha256": "01c49b08ea7c9a917f68102152297670bbab2a089a428aba61730a7a9ea1b0c9"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/primary_selection/mod.rs": {
+      "git_blob": "1840b35ebe8c025fb453e9c1e2a6c7c995dbbade",
+      "sha256": "0aa2cc30bb07104ec2a097920292a0ed0a747ef29c0f89bbb725b2c190f39d6b"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/primary_selection/source.rs": {
+      "git_blob": "328599dbfff013c5c30223d8462d6522ad559188",
+      "sha256": "2f1cfbfdf0df5db6fcf077fe740af7fec58fc79332905ec786b7520aa3e309f4"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/seat_data.rs": {
+      "git_blob": "1b13815341f056a036dd94bf480802dfd958ad0e",
+      "sha256": "9b9b8549b18fcfbbadd689c8d786e9d06ffd94812e4f98b2d70d8b22fa576d53"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/source.rs": {
+      "git_blob": "345e1ff519e2b476ca43933c993e6c1e44eb1ce4",
+      "sha256": "d3fe0e05aa55beecc9c2980844b210862b50cd802264abefdc194a64c181d2d4"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/wlr_data_control/device.rs": {
+      "git_blob": "2cb3914e87db2a104664307e34bb8ae6158af79d",
+      "sha256": "c643c538e5b536330e0294d92686ff450b35b9e798968bdbbf3230904ac81069"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/wlr_data_control/mod.rs": {
+      "git_blob": "0c3b8165edecbea393632369054faa26f593535c",
+      "sha256": "914380369a9508c785b5150489f9f84ef9ad4e692e82521771c1c589ad2b80cf"
+    },
+    "desktop/aizome/smithay/src/wayland/selection/wlr_data_control/source.rs": {
+      "git_blob": "2568f20b048ea1e8241f479cab91f3a4d884ff12",
+      "sha256": "4e3b8328e12cf2291b7456f2cfe41b77bc36b5b5411928287789a734d5741cba"
+    },
+    "desktop/aizome/smithay/src/wayland/session_lock/lock.rs": {
+      "git_blob": "7867e17e511bcb73e7291fc674a4a890857a0bd7",
+      "sha256": "99472ff6f96a9c887397ae5b8c38a22a42b656d252212673cd44b4bc56219387"
+    },
+    "desktop/aizome/smithay/src/wayland/session_lock/mod.rs": {
+      "git_blob": "4981dd080c95b57d544a186183c9928236a1d890",
+      "sha256": "c4bef886de89e384ee50a2996453d4537a8e7b95c343463219fb83c3c3c2013f"
+    },
+    "desktop/aizome/smithay/src/wayland/session_lock/surface.rs": {
+      "git_blob": "8865a88df800703b3d51c89b43f1d6df3ef15f1d",
+      "sha256": "b99add9021f2622af0f72b832bc3d92b13eb6feb7976923e28e88a780a52de12"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/kde/decoration.rs": {
+      "git_blob": "41c3c5f06de538a600283db763743ff373145d3d",
+      "sha256": "8bf472405b20dbd35f9255192bc24e14362cc183b0e136643e4d662838312968"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/kde/handlers.rs": {
+      "git_blob": "2d6d33d5e4595d4c741805c5e33095b8e8f383dd",
+      "sha256": "91177a7daf8ba6d68f6a192c7b1d531db731e9b4eac963b80228a146786b9ee3"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/kde/mod.rs": {
+      "git_blob": "a9598d8b33989d3f5ae20305e53a08cc1cbb225b",
+      "sha256": "93e04f39232e6d67950c1347dab276c49fb3fafb95b664bbb9a6cba4c6fea0b4"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/mod.rs": {
+      "git_blob": "554cbcc9f947f15a18bc16f55bb4d79d7b8628a7",
+      "sha256": "d3f0fde9b9d4839e70f93717a65580fe9a43ae8e22667d6fee0efc3bf17f54d2"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/wlr_layer/handlers.rs": {
+      "git_blob": "f7f978f5938e01ccc6ee626b08ef35eaf2ca4652",
+      "sha256": "76b9ac123bb4b2b94fbf9ecbeedf27263e5163d7a010a49ff0e958ce0a7c9465"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/wlr_layer/mod.rs": {
+      "git_blob": "ce42a3db3f2c038a81be4f6bc479545e217439b4",
+      "sha256": "df2f75b2174512d2f2c46ddd9969304263552fd1a4ae26002f7148651d131d29"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/wlr_layer/types.rs": {
+      "git_blob": "dc9ef270e9b57145dc83e2312b29605b79821f34",
+      "sha256": "2dc1c7fda474800a7f41a3aa38e3120b5a0cce6ad5c5354fd6ae7fad53d576ee"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/decoration.rs": {
+      "git_blob": "627be7a8489a456068703f78857d6b2b07a7a9ed",
+      "sha256": "4984bca818cdc8a466552ec49e7a579e020da506b8f7052b7cd71dfc58baf57a"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/dialog.rs": {
+      "git_blob": "891c8000d879d113e7a85e79132755c640e147e4",
+      "sha256": "8b0287c67cff552add7ba28da7f88ce4d9a7901dbabe4e91fb42e9d78738e494"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers.rs": {
+      "git_blob": "8b14adde01c850858ad572fdaeb73fada414a3cb",
+      "sha256": "c9e11ae8aea520157fb17545812dcd2c80dfddadf0d95bec20a3514d94e03c3a"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers/positioner.rs": {
+      "git_blob": "606b00e4500f4203e9d85324b327235a3c8da3dd",
+      "sha256": "19e34609a758a7fea82a082a432fc94b2e1aa0714a3c18dedd1884b135db0053"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers/surface.rs": {
+      "git_blob": "3ae3a79e954bb201dca41aa805baad2ad7fbc326",
+      "sha256": "70781cbb63cab1c77b76450940d57fa8b85751cb877d23f6adabafdf1e8a6a60"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers/surface/popup.rs": {
+      "git_blob": "227744c909f6764748f9b7064c8d0a96527dbed2",
+      "sha256": "5adb36f60a7a34abcbfa4b05cb5c2e4972a26206adade09b1ca188ee680084f1"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers/surface/toplevel.rs": {
+      "git_blob": "17bd3b9b4d4d2273c00cecb07e0980fdbad6ac5d",
+      "sha256": "96ef225e9ead4abd3a819e4b9b3a3f7535fe910e63bfaa7abadeafed8b7adad1"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/handlers/wm_base.rs": {
+      "git_blob": "3605135fb93616c9bfa9748cb067c41f78891508",
+      "sha256": "625e04c87c29b2f01e0d09b15ff0fe991d7a6e7de55ed3459139ecb634c4bfef"
+    },
+    "desktop/aizome/smithay/src/wayland/shell/xdg/mod.rs": {
+      "git_blob": "4f745753d1cc0ef10860ca2fb74806690bd8de93",
+      "sha256": "d4d7ad046831d69ba0aa4986f38c54a47c86d278b8abbb5b4f75209694cdc4cc"
+    },
+    "desktop/aizome/smithay/src/wayland/shm/handlers.rs": {
+      "git_blob": "59fcc37bba7a00b7816865f29d3346b961912eb0",
+      "sha256": "7d855acd0b371b5279abb178bf14fa9d28a3cc2e77b22272af2331e48a428016"
+    },
+    "desktop/aizome/smithay/src/wayland/shm/mod.rs": {
+      "git_blob": "6d57c0d4d9ee7aeb6e399aee5e96557cbdfb64a3",
+      "sha256": "3a8fafe80e1d5735c77435cbd7db897837458c2a62f20fb6803551e07c4e1808"
+    },
+    "desktop/aizome/smithay/src/wayland/shm/pool.rs": {
+      "git_blob": "5f2bb7246224dc0c71417bf74823f4749800a5e4",
+      "sha256": "4273004cd08b137ff75da606a37da9f007b93223254585a00b38ca0c321acf23"
+    },
+    "desktop/aizome/smithay/src/wayland/shm/usage.rs": {
+      "git_blob": "d3101e2ef4b0d9af26afc91766bedab39da6ec26",
+      "sha256": "3401a0847a1b0a33cd6aaaa7b981c6444779bbef7b186f87614eab90d9467aee"
+    },
+    "desktop/aizome/smithay/src/wayland/single_pixel_buffer/handlers.rs": {
+      "git_blob": "698110e510a6527fb713dd4489c25ac93e774e32",
+      "sha256": "6f1bac98174cc9af25b9b9c943751562cb2c04e14302889a7f7907d1d75322b6"
+    },
+    "desktop/aizome/smithay/src/wayland/single_pixel_buffer/mod.rs": {
+      "git_blob": "1edc47219634766be8045a19d0f05946df59da9b",
+      "sha256": "9081893da4f781d1be7725a4ac9a4d5ee3b8cc4bf93e854121a489580ee71bd7"
+    },
+    "desktop/aizome/smithay/src/wayland/socket.rs": {
+      "git_blob": "f3fed129fa523d189a2f0a7ff09120660c621ed7",
+      "sha256": "2a6d52abe1a4a627e2a157091830ce3aa66013b3fa84f06190992057a11b160a"
+    },
+    "desktop/aizome/smithay/src/wayland/tablet_manager/mod.rs": {
+      "git_blob": "2c7f18db22706409ea72e6f2be87f3015b5a6fd5",
+      "sha256": "2829a4a3357e5f32cc3611af39b97e84f1b788c223bd981fedcf964743a9e8d4"
+    },
+    "desktop/aizome/smithay/src/wayland/tablet_manager/tablet.rs": {
+      "git_blob": "76ff735748f2c41a598bda3fffe08e939be4c72d",
+      "sha256": "86b04b9a7779c0fe927a78b34b043af7a43ab80527deb4146e78289ff7613d17"
+    },
+    "desktop/aizome/smithay/src/wayland/tablet_manager/tablet_seat.rs": {
+      "git_blob": "1bceea5de8caed453d8200adb0464fe46a6e1c0d",
+      "sha256": "d557f0112364a472539d042f8340a0e95526cc5efe5812654b7d728f99562a53"
+    },
+    "desktop/aizome/smithay/src/wayland/tablet_manager/tablet_tool.rs": {
+      "git_blob": "3e0fdea42412fcd4647f46f121b15a8b48e587c2",
+      "sha256": "b93af848c7142e6069e7b8498852d4370d020a8c4bd53fcddba6ac1d057a769f"
+    },
+    "desktop/aizome/smithay/src/wayland/text_input/mod.rs": {
+      "git_blob": "fe707df93b352f5702cb0b1ad2c5e6d92d2948b2",
+      "sha256": "9a9f91803d7e2b72e37d75a9da50d907f4d5a8e7d5b685edf91343423b928fd9"
+    },
+    "desktop/aizome/smithay/src/wayland/text_input/text_input_handle.rs": {
+      "git_blob": "4b4ccd7e483dbd8160b2167fb95314f1f28ba9a1",
+      "sha256": "8ed9e253926aaae0784793e83e33f6c2483f579e5495084a658c392b6b727baf"
+    },
+    "desktop/aizome/smithay/src/wayland/viewporter/mod.rs": {
+      "git_blob": "5516340b12584057a52fc7070887ba19edbad1a8",
+      "sha256": "e7b37e594056b2c2d0fe82376e3cec9ae6026745e6476ba3452e6eb32b049496"
+    },
+    "desktop/aizome/smithay/src/wayland/virtual_keyboard/mod.rs": {
+      "git_blob": "335221e337feb72e9fe8e3a6f6910f0c7f6206b1",
+      "sha256": "534dcadd13699a521c81a6928ed3957542c1e57a1592966bc4e102603d8d6581"
+    },
+    "desktop/aizome/smithay/src/wayland/virtual_keyboard/virtual_keyboard_handle.rs": {
+      "git_blob": "502893fc2962a99329206d22942f919b53f9ccfb",
+      "sha256": "4000a557774234157dcebd016da018eab0f51b65a35a4e87e574b2782e49118a"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_activation/dispatch.rs": {
+      "git_blob": "823207131da8599996009c271a9657391e9dd0c0",
+      "sha256": "a91fb258d4dbda5c07bd233e5a128f80d5d002cac836d9dff2606089d0234615"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_activation/mod.rs": {
+      "git_blob": "03cf6eba8ecd44417b7b84226483612bfb93b6a0",
+      "sha256": "7b295c5a73939278e96a2105d8bc4e1f19efe50c4332c07662a4c883e70da642"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_foreign/handlers.rs": {
+      "git_blob": "b25d0fc1b5340f9ab07c41f8835d9393df099148",
+      "sha256": "9be11c71cd8ef9d1d622c325e883885c28eb4031fa74a1f1d84ee58ca296cb69"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_foreign/mod.rs": {
+      "git_blob": "9c1b19ec84a3f999b287226872a4ee2c03fa297e",
+      "sha256": "38ef6b553114da42ee79d42ba4c76facc8721dbaf5fd9e129a88103a22560b6b"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_system_bell.rs": {
+      "git_blob": "dce6eb06e433597e6543eb07992130d24de90d4d",
+      "sha256": "d6227f9723b1b5a9790aff9942871e9c7989ff5ca63e7ac72f5461fd632bb365"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_toplevel_icon.rs": {
+      "git_blob": "08b6a8b4f448e3bd9cc3ba1eb7a0819a2d2cb4d1",
+      "sha256": "f66da6ee5bfa589278c809100f1c479fab4defc63b31ccac5309991584960762"
+    },
+    "desktop/aizome/smithay/src/wayland/xdg_toplevel_tag.rs": {
+      "git_blob": "df59096ed420a6b2f29699fc3a156f8d979eb4e4",
+      "sha256": "7a89a244a0f872917562cb9f489cbdbbb483a5b68bb9f60bb2761b59474532cc"
+    },
+    "desktop/aizome/smithay/src/wayland/xwayland_keyboard_grab.rs": {
+      "git_blob": "8a9232ab87eba5c5c59e5ddf7c92f57a68fb30c5",
+      "sha256": "f79b692d55fcc854a47ca3d51a054a9b3ae102a654a4ca2fd030832769c68ae9"
+    },
+    "desktop/aizome/smithay/src/wayland/xwayland_shell.rs": {
+      "git_blob": "525102c0a8015c88e3683cbdd3b0f8151fbb16e9",
+      "sha256": "229f7c4d9b1430ed3b898ada5c025c2cb218bc1d64b51b46c5a24519c9a270b4"
+    },
+    "desktop/aizome/smithay/src/xwayland/mod.rs": {
+      "git_blob": "56e054f7ff62e86bffa764c6c9be4b5234dc1594",
+      "sha256": "c90affb819f4ce6929f187bff37c7f8853495b4018bab15980227a2fb742554d"
+    },
+    "desktop/aizome/smithay/src/xwayland/x11_sockets.rs": {
+      "git_blob": "d8698b7bc208a44dec9acc732dfee9ee9501fb8b",
+      "sha256": "83144780c8db4a418d27ffceb02ecda52ce10cbaeee6b43cfe95e38d547775fc"
+    },
+    "desktop/aizome/smithay/src/xwayland/xserver.rs": {
+      "git_blob": "a4d21b467213bf0bcbf9c0bd52090c232c1e73d7",
+      "sha256": "a0a32e66b79c2f55f111d4dab0fff1d880fba638db0f09952af275acac3f9bc3"
+    },
+    "desktop/aizome/smithay/src/xwayland/xwm/mod.rs": {
+      "git_blob": "e28df8c57542ce21f487ace1ca526ef3439c35e2",
+      "sha256": "d2d470dbaa62bab1bedd204074b4c5eab5786c7e6e05cbe331ec373e6cae7faf"
+    },
+    "desktop/aizome/smithay/src/xwayland/xwm/settings.rs": {
+      "git_blob": "2e52e5deb3122a3c285a211b9cd95eb2968eb26f",
+      "sha256": "3734bc7544e98de50c7e13008a18733a4dee5ff343cc2a2f63749089f837a4af"
+    },
+    "desktop/aizome/smithay/src/xwayland/xwm/surface.rs": {
+      "git_blob": "c48dde1d49073448b1552cd2c130a57f0146ec3b",
+      "sha256": "e9cda75f2c40bc247f36e2c61518e284ab01aff7776c37231865260b07c1ddb7"
+    },
+    "desktop/aizome/smithay/test_gbm_bo_create_with_modifiers2.c": {
+      "git_blob": "3fcecc4e227e476b125041963c0c3b0fd6526fcf",
+      "sha256": "7a5291451ffed2f54af12eba410b0c7c4c22975713a31ddb7420485b4b97d189"
+    },
+    "desktop/aizome/smithay/test_gbm_bo_get_fd_for_plane.c": {
+      "git_blob": "62501b0e716ac5b03e465d2c5d96587374b67049",
+      "sha256": "32da33f4a720f81f0d08f366fe03d93504fe92af29a9558c181a7a108b6004be"
+    },
+    "desktop/aizome/wayland-backend/CHANGELOG.md": {
+      "git_blob": "f651563d0335cc4717d583990d711ec58c57f155",
+      "sha256": "bcb74e66c8f379472610228820008215950c4a027f52b6111784549b339a1216"
+    },
+    "desktop/aizome/wayland-backend/Cargo.toml": {
+      "git_blob": "20b7503e859771d75a709d7ccdff5d77155e64ca",
+      "sha256": "79c57236d86680df34771ff5ee39c3921002a9140c3392805fb9a4497c1444df"
+    },
+    "desktop/aizome/wayland-backend/LICENSE.txt": {
+      "git_blob": "0ee195727d4de25b1c9ea4b826fb200dd0460a37",
+      "sha256": "1cb6f4dee8c649f175736380495f0af0c753c87f22d50931692968bb24bf2161"
+    },
+    "desktop/aizome/wayland-backend/README.md": {
+      "git_blob": "3667b625335e6b13becdfc7fe20e9cecff8f41d5",
+      "sha256": "e0fda47494b08b62835d258605e663b34e7d17ed024b685e6d260a6766d5a67d"
+    },
+    "desktop/aizome/wayland-backend/SEKKA.md": {
+      "git_blob": "e7e68766645422c399b9a23e42f1adc30ddfbc02",
+      "sha256": "441caa7512cd376c07ec2ee6a93c73d7ccad602ea77873432d4a953f9d16d9e4"
+    },
+    "desktop/aizome/wayland-backend/build.rs": {
+      "git_blob": "d1b7f9c5074b7edd052cda37d792159bc70effcb",
+      "sha256": "1cfc2d91bcb90aaa03e0ed572ae27efa8e6fcc5e9da0a70ae1885fd964468f5c"
+    },
+    "desktop/aizome/wayland-backend/src/client_api.rs": {
+      "git_blob": "52167d413dab73cd66a879015110e5e6abcf09bf",
+      "sha256": "aaf1bfaf418b897821b856bf614932263e7b4b9d2293908b0b473ab57aab74f6"
+    },
+    "desktop/aizome/wayland-backend/src/core_interfaces.rs": {
+      "git_blob": "bb0330b3cd8c04284c27103d50990c82c303390b",
+      "sha256": "4e8ca1b6b6d98fcd0e2032fe040d5bd753cb94e2ff7fc501b2507388073d9e99"
+    },
+    "desktop/aizome/wayland-backend/src/debug.rs": {
+      "git_blob": "e155d41be1b37e8013e8bf26ad3c5a4b43ae99c3",
+      "sha256": "642b19cb664e4e22c36dafa34c4dd03132f58d8e77fdf72ca805a7313e79cc23"
+    },
+    "desktop/aizome/wayland-backend/src/lib.rs": {
+      "git_blob": "f60f678a72ef67c6e3b5cae3ac5cdff10c8e7d16",
+      "sha256": "77d28cc4fbfeae565eef01aeb59407da13adf574d3dd84f16834dbf3ab68e77d"
+    },
+    "desktop/aizome/wayland-backend/src/protocol.rs": {
+      "git_blob": "107a71efa100810e34811417abfb251f23ea88a9",
+      "sha256": "5eca53f401250ab451a0b69f4f35c8dfc41430db6f77dafbf5385102155eddc2"
+    },
+    "desktop/aizome/wayland-backend/src/rs/client_impl/mod.rs": {
+      "git_blob": "cf3d9d519dba2dc95b7c5753d2fa1e964809cd46",
+      "sha256": "64c30ab1d10773b0940f3ef3063ff66b8923d151a9c5a09c571c38ecf445633c"
+    },
+    "desktop/aizome/wayland-backend/src/rs/map.rs": {
+      "git_blob": "ab1c06801a320c77476a864dff0f314b5f578a6b",
+      "sha256": "4aa55d1e87217a99cbba1bbb1df96880deb52d742dca8c9c7f113c276c67be49"
+    },
+    "desktop/aizome/wayland-backend/src/rs/mod.rs": {
+      "git_blob": "77ca03035df48f96a9a81915a1a68ff45a51faa2",
+      "sha256": "50255ed466bbc89d1b66c9786e45fd6df1675d2b42fa922836ded631e65b369d"
+    },
+    "desktop/aizome/wayland-backend/src/rs/server_impl/client.rs": {
+      "git_blob": "d3ec7b003212fe737b16c87e15bed414e5f8e388",
+      "sha256": "af6e4774be6e26c0e41723192b7dd3c6f91e2971765e07e7bb0224ab794b9f8b"
+    },
+    "desktop/aizome/wayland-backend/src/rs/server_impl/common_poll.rs": {
+      "git_blob": "83b279a9df798610cfd3703e85a7858d2d399bc7",
+      "sha256": "a1fd4d71b41645b242188faca7e9fc8e495b076c34dd0f5e443de1ced7d35e27"
+    },
+    "desktop/aizome/wayland-backend/src/rs/server_impl/handle.rs": {
+      "git_blob": "ab72b991dd33ab09fd954c016969b79d3f2f258b",
+      "sha256": "82ebed47f8afad5fffb9b230f96701665ed1aa196824a87f82b33c017650fc62"
+    },
+    "desktop/aizome/wayland-backend/src/rs/server_impl/mod.rs": {
+      "git_blob": "ac25efc3fcda5f8972893e903e0f94c10a2bc5b9",
+      "sha256": "c0e106c9942a638aabce8d6a384b757146a99c75917e4d5be7423b0cf53b724c"
+    },
+    "desktop/aizome/wayland-backend/src/rs/server_impl/registry.rs": {
+      "git_blob": "57ceeb066782a8354991bdcac29b40444add7621",
+      "sha256": "b7e7aadc37c227f6aafa6d62d85c87733b43465abb402a8a612b1a3145c060bf"
+    },
+    "desktop/aizome/wayland-backend/src/rs/socket.rs": {
+      "git_blob": "07d7e752cc0dd147f831e6f37c7fe743622d02e8",
+      "sha256": "ce61c3e937dfe78f26f5a26676aa6d8500e3ac4cb347e47b3594b57f34357f06"
+    },
+    "desktop/aizome/wayland-backend/src/rs/wire.rs": {
+      "git_blob": "23395f4bed7c17343ac95baa1e6adcec70007be3",
+      "sha256": "e2cba1e22e0ec230f91fb284bdce36c014e8f1abfe772b744162ef89bde9c7f6"
+    },
+    "desktop/aizome/wayland-backend/src/server_api.rs": {
+      "git_blob": "e488e1edb5fc101ba38d19acba4b28048887bc09",
+      "sha256": "4ca40fb3db527aefea7ea3c4e7a167f0ee24a5afcc5fa70aa8c9ef19cc9d7159"
+    },
+    "desktop/aizome/wayland-backend/src/sys/client_impl/log_shim.c": {
+      "git_blob": "ca68a4a33b9f157bf6d20221663d7f91d30283c7",
+      "sha256": "fabef27392212065db9ab4c00f45b31972a532dad1f7b0565926b028055debe8"
+    },
+    "desktop/aizome/wayland-backend/src/sys/client_impl/mod.rs": {
+      "git_blob": "dba67c36018c579b069c2ac209651ac1c8c79989",
+      "sha256": "b7606de09034a7098e7c70733630c6f304caeef94c1fa3e99b7c0f8955d7d632"
+    },
+    "desktop/aizome/wayland-backend/src/sys/mod.rs": {
+      "git_blob": "3e653ea73a99d303d4de25a7e898cf1ee8a540ab",
+      "sha256": "4f2676a13b3288d6835820b8e5819da8607d3c0192ffd332dab6febc081ec444"
+    },
+    "desktop/aizome/wayland-backend/src/sys/server_impl/log_shim.c": {
+      "git_blob": "08279cdb01f48e20566a0a0245bcc147af908cec",
+      "sha256": "a80228f81c3065c37ebe5ba054906c62bcad9193e328d27cbae4b4f4df8d1919"
+    },
+    "desktop/aizome/wayland-backend/src/sys/server_impl/mod.rs": {
+      "git_blob": "22bbc6704ef0008fd1e82c6784c3514277fb5717",
+      "sha256": "41d2255220c2a35ee979829ba34648e7d9d1df95ba9d49a26047594416462714"
+    },
+    "desktop/aizome/wayland-backend/src/test/destroy_object.rs": {
+      "git_blob": "907cdb43300cd87f3b3821759ef8a5af58ee1c92",
+      "sha256": "7e0387fd37d466728eb129b92028c6ab649a1f9255508a17e9b0cef8ab650514"
+    },
+    "desktop/aizome/wayland-backend/src/test/destructors.rs": {
+      "git_blob": "506dcb874c42b9aad1cecf841617c4ba31ac07e5",
+      "sha256": "24a773ffe8ac33721f0a0a07f1a3aa2625bc1dbdeecc34ca99eea8e5f89d73c2"
+    },
+    "desktop/aizome/wayland-backend/src/test/many_args.rs": {
+      "git_blob": "565011a80a4a05679f7a98d9fe0e29ce61a1d5fb",
+      "sha256": "e7df9f48c81ca17fba4c663ebf8e98c75cf25f95a67819f2f35452bc3958aef2"
+    },
+    "desktop/aizome/wayland-backend/src/test/mod.rs": {
+      "git_blob": "36a7984696aebe0bb7dfa60a8cdef8fa08cd546e",
+      "sha256": "41461f237d3d936b1cfbb5109d72eb48d6064d6831abbaf4ebdec81025286ec6"
+    },
+    "desktop/aizome/wayland-backend/src/test/object_args.rs": {
+      "git_blob": "345d8f5191607c33cc46a0feafa87da472392fd1",
+      "sha256": "0647c09a13282d455c2a5e533d93323c3ee65777a64055d6b5e01350d4e64e01"
+    },
+    "desktop/aizome/wayland-backend/src/test/protocol_error.rs": {
+      "git_blob": "992e975248a439a9bd0bd828347c0eac56f5077d",
+      "sha256": "c98daafdb5db76242edbb95f7b89c5bb8825e25a91c84a576b6d690d24b38990"
+    },
+    "desktop/aizome/wayland-backend/src/test/server_created_objects.rs": {
+      "git_blob": "8d67a2b258afbec4caee7bc6c0ff89814fa9f292",
+      "sha256": "e76ab9db49bd5dee74693d1170fb4f6684027307d09e6fd2051e38c2a7173172"
+    },
+    "desktop/aizome/wayland-backend/src/test/sync.rs": {
+      "git_blob": "9797979133c8cb9bcccec0be9aba7330f73df295",
+      "sha256": "db6f40f2b6850b76a0727339aab7bb1963c7bdf8990e860bba155df1888be5eb"
+    },
+    "desktop/aizome/wayland-backend/src/types/client.rs": {
+      "git_blob": "317691a1a22c5024404cde7efe7330a939a80aac",
+      "sha256": "785417576cdd580e8579e5ad4b902f1a02b4a50cee72d41ea37f837fcd42d4e9"
+    },
+    "desktop/aizome/wayland-backend/src/types/mod.rs": {
+      "git_blob": "c07f47e0fd706fd11f55fd0a5cc9cbf96d03f3b6",
+      "sha256": "7184a01dc5c889b0ccc652ca1731c9706ce57e22461906d1ccbc0640ff3244b3"
+    },
+    "desktop/aizome/wayland-backend/src/types/server.rs": {
+      "git_blob": "a0ac53676c53cab79ddae746470c8a8f0cb0b3f4",
+      "sha256": "8c27da9339febc91b3a60edf21034b3cb3f0f2f70c94be84536081dfd662bc60"
+    },
+    "desktop/aizome/wayland-backend/tests/backend_identity.rs": {
+      "git_blob": "30f7ea7a7b320b96d87bf509b5c2f6a1a9dcf5d5",
+      "sha256": "86b159064b7356e6093fbfb8a0044a07ee837dd5c4432a5d04307220f63d11df"
+    }
+  },
+  "committed_files_verified": 314,
+  "source_manifest_sha256": "46a3c4fd4e3fc9a70ccbbb26df306c9bac168a42417b87eec37dc2fa5294ab62",
+  "lookup_manifest_sha256": "74b26c46a62f2784bc7d6ddf3aace17a0763cf257ea37134a6721284c137cc5e",
+  "resolved_lock_sha256": "ddfc55971bc5998b9e631ce4a4a65e50b5f2c5f579ab80aedfafc488c95ca556",
+  "timing_status": "NOT RUN. Must wait for root quiet-window grant."
+}

@@ -3,9 +3,10 @@ resolver = "3"
 # Apps join by name once they have a manifest: an app directory without
 # Cargo.toml would break an "apps/*" glob, and every build, for everyone.
 members = ["crates/*", "apps/yukimi", "apps/kura", "apps/soroban", "apps/settei", "apps/koyomi", "apps/tenki", "apps/tokei", "apps/hako", "apps/tansu", "apps/myaku", "apps/nisshi", "apps/sumi", "apps/shashin", "apps/annai", "apps/fusen", "apps/koe", "apps/shiori", "apps/utsushi", "apps/hotaru", "apps/chanoma"]
-# Sukumo, the toolkit (sukumo/), is a workspace of its own: its crates are
-# path dependencies, not members.
-exclude = ["sukumo"]
+# Sukumo has its own workspace. Keep the Smithay fork's examples, benches
+# and development dependencies outside the Aizome build too, alongside
+# the backend fork's own tests.
+exclude = ["sukumo", "smithay", "wayland-backend"]
 
 [workspace.package]
 version = "0.1.0"
@@ -37,7 +38,7 @@ sidestep-engine = { path = "sukumo/crates/sidestep-engine" }
 # every client) and the logic it loads and reloads at run time.
 aizome-comp-core = { path = "crates/aizome-comp-core" }
 aizome-comp-logic = { path = "crates/aizome-comp-logic" }
-smithay = { version = "0.7.0", default-features = false, features = [
+smithay = { path = "smithay", default-features = false, features = [
     "backend_drm",
     "backend_gbm",
     "backend_egl",
@@ -103,3 +104,6 @@ lto = "thin"
 moxcms = { git = "https://github.com/bitemyapp/moxcms", rev = "b63298023362c19b0ea5499c2c8d35802fc1adac" }
 zune-core = { git = "https://github.com/bitemyapp/zune-image", branch = "scaled-idct" }
 simdutf8 = { path = "../../apps/hotaru/vendor/simdutf8" }
+# Resource identity also includes its backend; preserve that identity across
+# weak handles without keeping a Wayland display alive.
+wayland-backend = { path = "wayland-backend" }

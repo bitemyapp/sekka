@@ -1,0 +1,35 @@
+{
+  "runtime": "f5332e636ad0e9d11814053810def8e1fe85e10e",
+  "observations": 720,
+  "cells": 40,
+  "rounds_per_variant_cell": 6,
+  "raw_summary_independently_recomputed": true,
+  "summary_ratio_method": "median of six paired round ratios; raw time columns are separate medians",
+  "derived_source_entries": 314,
+  "raw_bytes_modes_symlinks_match_git": true,
+  "frozen_binary_hashes_match": 6,
+  "harness_path": "lookup/src/main.rs",
+  "harness_sha256": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d",
+  "exit": 0,
+  "cpu": {
+    "5": {
+      "total_jiffies": 3495,
+      "busy_percent": 99.88555078683834
+    },
+    "69": {
+      "total_jiffies": 3494,
+      "busy_percent": 0.028620492272468656
+    }
+  },
+  "cpu5_sampled_MHz_range": [
+    5398.225,
+    5416.175
+  ],
+  "prepared_binding_timing_status_is_historical": true,
+  "scope": "No rerun. Final controlled tree microbenchmark only; whole-compositor workload is separate. Prepared READY/source binding remain verbatim and their NOT RUN text predates these receipts.",
+  "cpu_and_clock_recomputed": true,
+  "six_balanced_variant_permutations_per_backend": true,
+  "affinity_cpu": 5,
+  "smt_sibling": 69,
+  "raw_before_after_checks_all_ok": true
+}

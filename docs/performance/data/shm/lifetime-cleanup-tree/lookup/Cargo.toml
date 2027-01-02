@@ -1,0 +1,14 @@
+[package]
+name="tree-walk-lookup-r7-final"
+version="0.1.0"
+edition="2021"
+[dependencies]
+smithay={path="../sources/final/desktop/aizome/smithay", default-features=false, features=["wayland_frontend"]}
+wayland-server="=0.31.14"
+wayland-client="=0.31.15"
+[patch.crates-io]
+wayland-backend={path="../sources/final/desktop/aizome/wayland-backend"}
+[profile.release]
+debug="line-tables-only"
+lto=false
+codegen-units=4

@@ -1,0 +1,18 @@
+--- /tmp/sekka-604-perf.UHAMincb/source-final/desktop/aizome/crates/aizome-comp/tests/protocols/shm_bench.rs	2027-01-01 20:49:02.000000000 -0600
++++ /tmp/sekka-604-perf.UHAMincb/source-mapping/desktop/aizome/crates/aizome-comp/tests/protocols/shm_bench.rs	2027-01-01 21:42:32.522349521 -0600
+@@ -123,6 +123,15 @@
+         batches(2048);
+         Some(releases() - before)
+     });
++    // Scratch-only diagnostic: hold the completed workload and its live
++    // Wayland objects while an external observer snapshots both processes.
++    if std::env::var_os("SHM_BENCH_CAPTURE").is_some() {
++        use std::io::Write;
++        println!("capture\t{}\t{}", c.pid(), std::process::id());
++        std::io::stdout().flush().unwrap();
++        // SAFETY: SIGSTOP suspends this disposable diagnostic process.
++        assert_eq!(unsafe { libc::raise(libc::SIGSTOP) }, 0);
++    }
+ }
+ 
+ #[test]

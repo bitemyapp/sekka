@@ -1,0 +1,4 @@
+scaling_governor powersave
+scaling_cur_freq 5384563
+cpuinfo_max_freq 5476289
+cpuinfo_min_freq 1220619

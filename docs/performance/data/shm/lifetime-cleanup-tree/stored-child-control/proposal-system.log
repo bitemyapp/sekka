@@ -1,0 +1,120 @@
+warning: patch `moxcms v0.8.1 (https://github.com/bitemyapp/moxcms?rev=b63298023362c19b0ea5499c2c8d35802fc1adac#b6329802)` was not used in the crate graph
+warning: patch `zune-core v0.5.3 (https://github.com/bitemyapp/zune-image?branch=scaled-idct#13f18bce)` was not used in the crate graph
+help: Check that the patched package version and available features are compatible
+      with the dependency requirements. If the patch has a different version from
+      what is locked in the Cargo.lock file, run `cargo update` to use the new
+      version. This may also occur with an optional dependency that is not enabled.
+   Compiling wayland-backend v0.3.17 (/tmp/sekka-r7-tree-proposal/source-proposal/desktop/aizome/wayland-backend)
+   Compiling wayland-client v0.31.15
+   Compiling wayland-server v0.31.14
+   Compiling wayland-csd-frame v0.3.0
+   Compiling wayland-egl v0.32.11
+   Compiling gbm v0.18.0
+   Compiling wayland-protocols v0.32.13
+   Compiling calloop-wayland-source v0.3.0
+   Compiling wayland-cursor v0.31.14
+   Compiling wayland-protocols-wlr v0.3.12
+   Compiling wayland-protocols-plasma v0.3.12
+   Compiling wayland-protocols-misc v0.3.12
+   Compiling smithay-client-toolkit v0.19.2
+   Compiling winit v0.30.13
+   Compiling smithay v0.7.0 (/tmp/sekka-r7-tree-proposal/source-proposal/desktop/aizome/smithay)
+    Finished `release` profile [optimized] target(s) in 25.78s
+     Running unittests src/lib.rs (/tmp/sekka-r7-tree-proposal/target/release/build/smithay/0028911699f1597f/out/smithay-0028911699f1597f)
+
+running 36 tests
+test wayland::compositor::handlers::topology_tests::all_transaction_states_precede_hooks_and_callbacks ... ok
+test wayland::compositor::handlers::topology_tests::blocked_root_keeps_its_child_claim_after_desync ... ok
+test wayland::compositor::handlers::topology_tests::client_destroyed_child_retries_parent_transaction ... ok
+test wayland::compositor::handlers::topology_tests::client_destroyed_parent_retries_child_transaction ... ok
+test wayland::compositor::handlers::topology_tests::delayed_old_role_snapshots_cannot_reposition_or_restack_a_new_role ... ok
+test wayland::compositor::handlers::topology_tests::delayed_order_does_not_keep_destroyed_role_user_data_alive ... ok
+test wayland::compositor::handlers::topology_tests::delayed_parent_snapshot_does_not_restore_destroyed_child_metadata ... ok
+test wayland::compositor::handlers::topology_tests::destroyed_child_snapshot_cannot_show_a_replacement ... ok
+test wayland::compositor::handlers::topology_tests::destroyed_role_is_absent_during_same_dispatch_parent_commit_hook ... ok
+test wayland::compositor::handlers::topology_tests::detached_descendant_keeps_independent_notification_after_all_states_apply ... ok
+test wayland::compositor::handlers::topology_tests::orphan_cannot_get_another_role_until_its_existing_interface_is_destroyed ... error in client communication (pid 98267)
+wl_subcompositor#4: error 0: Surface already has a role or a wl_subsurface object.
+Protocol error 0 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::orphan_interface_destroy_allows_a_new_binding ... ok
+test wayland::compositor::handlers::topology_tests::orphan_interface_still_rejects_self_stacking ... error in client communication (pid 98267)
+wl_subsurface#7: error 0: Provided surface is not a sibling or parent.
+Protocol error 0 on object wl_subsurface@7
+ok
+test wayland::compositor::handlers::topology_tests::other_deferred_dead_roles_retire_their_own_metadata ... ok
+test wayland::compositor::handlers::topology_tests::proposal_retention_and_representation_diagnostic ... PROPOSAL_SIZE handle=104 option_handle=104 weak_role=48 option_weak_role=48 surface=72 role_id=32
+PROPOSAL_CHILD_ALLOCATION_AFTER_TEARDOWN=true
+PROPOSAL_LIVE_ORDER_COUNTS pending=1 current=1
+PROPOSAL_CHILD_ALLOCATION_AFTER_UNBLOCK=false
+ok
+test wayland::compositor::handlers::topology_tests::recreated_role_outside_applied_tree_gets_independent_notification ... ok
+test wayland::compositor::handlers::topology_tests::role_first_teardown_removes_applied_child_metadata ... ok
+test wayland::compositor::handlers::topology_tests::role_first_teardown_removes_unsubmitted_child_metadata ... ok
+test wayland::compositor::handlers::topology_tests::server_destroyed_child_retries_parent_transaction ... ok
+test wayland::compositor::handlers::topology_tests::server_destroyed_parent_retries_child_transaction ... ok
+test wayland::compositor::handlers::topology_tests::server_destroyed_role_is_absent_before_destructor_dispatch ... 
+thread 'wayland::compositor::handlers::topology_tests::server_destroyed_role_is_absent_before_destructor_dispatch' (98288) panicked at src/wayland/compositor/topology_tests.rs:983:5:
+backend role destruction takes effect before deferred destructor dispatch
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test wayland::compositor::handlers::topology_tests::subsurface_ancestor_cycle_reports_bad_parent ... error in client communication (pid 98267)
+wl_subcompositor#4: error 1: A subsurface parent must not be itself or one of its descendants.
+Protocol error 1 on object wl_subcompositor@4
+error in client communication (pid 98267)
+wl_subcompositor#4: error 1: A subsurface parent must not be itself or one of its descendants.
+Protocol error 1 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_backend_data_replacement_updates_tree_lookup ... 
+thread 'wayland::compositor::handlers::topology_tests::subsurface_backend_data_replacement_updates_tree_lookup' (98290) panicked at src/wayland/compositor/topology_tests.rs:1246:5:
+assertion `left == right` failed: lookup must consult current backend data and validate the role identity
+  left: [WlSurface { id: ObjectId(wl_surface@7), version: 6, data: Some(Any { .. }), handle: WeakHandle { handle: WeakInnerHandle[sys] { .. } } }, WlSurface { id: ObjectId(wl_surface@6), version: 6, data: Some(Any { .. }), handle: WeakHandle { handle: WeakInnerHandle[sys] { .. } } }, WlSurface { id: ObjectId(wl_surface@5), version: 6, data: Some(Any { .. }), handle: WeakHandle { handle: WeakInnerHandle[sys] { .. } } }]
+ right: [WlSurface { id: ObjectId(wl_surface@7), version: 6, data: Some(Any { .. }), handle: WeakHandle { handle: WeakInnerHandle[sys] { .. } } }, WlSurface { id: ObjectId(wl_surface@5), version: 6, data: Some(Any { .. }), handle: WeakHandle { handle: WeakInnerHandle[sys] { .. } } }]
+FAILED
+test wayland::compositor::handlers::topology_tests::subsurface_conflicting_role_reports_bad_surface ... error in client communication (pid 98267)
+wl_subcompositor#4: error 0: Surface already has a role or a wl_subsurface object.
+Protocol error 0 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_existing_interface_reports_bad_surface ... error in client communication (pid 98267)
+wl_subcompositor#4: error 0: Surface already has a role or a wl_subsurface object.
+Protocol error 0 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_handle_keeps_the_original_weak_storage_size ... 
+thread 'wayland::compositor::handlers::topology_tests::subsurface_handle_keeps_the_original_weak_storage_size' (98293) panicked at src/wayland/compositor/topology_tests.rs:1202:5:
+assertion `left == right` failed
+  left: 104
+ right: 48
+FAILED
+test wayland::compositor::handlers::topology_tests::subsurface_invalid_parent_keeps_precedence_over_role_conflicts ... error in client communication (pid 98267)
+wl_subcompositor#4: error 1: A subsurface parent must not be itself or one of its descendants.
+Protocol error 1 on object wl_subcompositor@4
+error in client communication (pid 98267)
+wl_subcompositor#4: error 1: A subsurface parent must not be itself or one of its descendants.
+Protocol error 1 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_lookup_dies_with_display_and_does_not_keep_it_alive ... ok
+test wayland::compositor::handlers::topology_tests::subsurface_lookup_does_not_resolve_a_recreated_role ... ok
+test wayland::compositor::handlers::topology_tests::subsurface_lookup_matches_weak_liveness_through_client_kill ... ok
+test wayland::compositor::handlers::topology_tests::subsurface_lookup_matches_weak_liveness_through_socket_disconnect ... ok
+test wayland::compositor::handlers::topology_tests::subsurface_lookup_reports_unexpected_backend_data_without_poisoning_lock ... 
+thread 'wayland::compositor::handlers::topology_tests::subsurface_lookup_reports_unexpected_backend_data_without_poisoning_lock' (98299) panicked at src/wayland/compositor/handlers.rs:627:37:
+Smithay subsurface resource data has an unexpected type
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_self_parent_reports_bad_parent ... error in client communication (pid 98267)
+wl_subcompositor#4: error 1: A subsurface parent must not be itself or one of its descendants.
+Protocol error 1 on object wl_subcompositor@4
+ok
+test wayland::compositor::handlers::topology_tests::subsurface_valid_nested_tree_is_accepted ... ok
+test wayland::compositor::handlers::topology_tests::surface_first_teardown_removes_applied_child_metadata ... ok
+test wayland::compositor::handlers::topology_tests::surface_first_teardown_removes_unsubmitted_child_metadata ... ok
+
+failures:
+
+failures:
+    wayland::compositor::handlers::topology_tests::server_destroyed_role_is_absent_before_destructor_dispatch
+    wayland::compositor::handlers::topology_tests::subsurface_backend_data_replacement_updates_tree_lookup
+    wayland::compositor::handlers::topology_tests::subsurface_handle_keeps_the_original_weak_storage_size
+
+test result: FAILED. 33 passed; 3 failed; 0 ignored; 0 measured; 136 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `--lib`

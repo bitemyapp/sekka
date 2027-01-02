@@ -19,7 +19,7 @@ let
   sekka = ../../..;
   readManifest = dir: builtins.fromTOML (builtins.readFile (sekka + "/${dir}/Cargo.toml"));
   # The workspace's members, and the path dependencies it takes from
-  # Sukumo, Yukimi's backend and Hotaru's core.
+  # Sukumo, Yukimi's backend, Hotaru's core and the Smithay fork.
   parents = [
     "desktop/aizome/crates"
     "desktop/aizome/apps"
@@ -27,14 +27,16 @@ let
     "apps/yukimi/crates"
     "apps/hotaru/crates"
   ];
-  crates = lib.concatMap (
-    parent:
-    lib.mapAttrsToList (name: _: "${parent}/${name}") (
-      lib.filterAttrs (
-        name: type: type == "directory" && builtins.pathExists (sekka + "/${parent}/${name}/Cargo.toml")
-      ) (builtins.readDir (sekka + "/${parent}"))
-    )
-  ) parents;
+  crates =
+    lib.concatMap (
+      parent:
+      lib.mapAttrsToList (name: _: "${parent}/${name}") (
+        lib.filterAttrs (
+          name: type: type == "directory" && builtins.pathExists (sekka + "/${parent}/${name}/Cargo.toml")
+        ) (builtins.readDir (sekka + "/${parent}"))
+      )
+    ) parents
+    ++ [ "desktop/aizome/smithay" ];
   # Each crate inherits from the nearest of these.
   roots = [
     "desktop/aizome/sukumo"
@@ -98,7 +100,9 @@ let
     }) (discovered ++ build);
 
   # Every first-party crate's manifest, the lockfile, the rustc wrapper
-  # and the vendored simdutf8 that [patch.crates-io] makes everyone's.
+  # and the real path patches that third-party crates compile against.
+  # Unlike first-party leaf crates, these cannot be empty stubs: e.g.
+  # wayland-server needs the backend's exports while dependencies build.
   manifests = lib.fileset.toSource {
     root = sekka;
     fileset = lib.fileset.unions (
@@ -106,6 +110,9 @@ let
         (sekka + "/desktop/aizome/Cargo.lock")
         (sekka + "/desktop/aizome/scripts/rustc-wrapper")
         (sekka + "/apps/hotaru/vendor/simdutf8")
+        (sekka + "/desktop/aizome/wayland-backend/Cargo.toml")
+        (sekka + "/desktop/aizome/wayland-backend/build.rs")
+        (sekka + "/desktop/aizome/wayland-backend/src")
       ]
       ++ map (dir: sekka + "/${dir}/Cargo.toml") (roots ++ crates)
     );

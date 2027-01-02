@@ -58,20 +58,37 @@ let
   # installs.
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../crates
-      ../icons
-      ../etc
-      ../scripts
-      # Sukumo, the toolkit: its workspace manifest, for what its crates
-      # inherit, and the crates.
-      ../sukumo/Cargo.toml
-      ../sukumo/crates
-      (lib.fileset.maybeMissing ../apps)
-      (lib.fileset.maybeMissing ../session)
-    ];
+    fileset = lib.fileset.unions (
+      [
+        ../Cargo.toml
+        ../Cargo.lock
+        ../crates
+        ../icons
+        ../etc
+        ../scripts
+        # Sukumo, the toolkit: its workspace manifest, for what its crates
+        # inherit, and the crates.
+        ../sukumo/Cargo.toml
+        ../sukumo/crates
+        # Forked Smithay compositor library. The same manifest feeds the
+        # core's ABI fingerprint and aizome-dev's source watcher.
+        ../smithay/LICENSE.txt
+        ../smithay/README.md
+        # The local backend patch is also part of the core ABI.
+        ../wayland-backend/Cargo.toml
+        ../wayland-backend/build.rs
+        ../wayland-backend/src
+        ../wayland-backend/LICENSE.txt
+        ../wayland-backend/README.md
+        (lib.fileset.maybeMissing ../apps)
+        (lib.fileset.maybeMissing ../session)
+      ]
+      ++ map (input: ../smithay + "/${input}") (
+        lib.filter (input: input != "") (
+          lib.splitString "\n" (builtins.readFile ../scripts/smithay-inputs.txt)
+        )
+      )
+    );
   };
   # Only the shared backend and its workspace metadata, not the privileged
   # helper. Helper-only edits must not rebuild Aizome.
@@ -164,9 +181,13 @@ let
     nixosModules.default = import ./module.nix { inherit self; };
     nixosModules.aizome = self.nixosModules.default;
 
-    # Boots a VM, logs into the Aizome session and checks the desktop is
-    # up (vm-test.nix).
+    # The GPU-free SHM component check and Aizome's disposable VM checks.
     checks = forAll (pkgs: {
+      shm = pkgs.callPackage ./shm-tests.nix {
+        workspace = pkgs.callPackage ./workspace.nix { };
+        buildInputs = buildInputs pkgs;
+        fonts = self.packages.${pkgs.stdenv.hostPlatform.system}.fonts;
+      };
       session-launcher = import ./session-launcher-test.nix { inherit pkgs; };
       session-launcher-systemd = import ./session-launcher-systemd-test.nix { inherit pkgs; };
       session = import ./vm-test.nix { inherit pkgs self; };
@@ -266,8 +287,9 @@ let
         AIZOME_FONT_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.fonts}";
         HOTARU_FONT_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.hotaruFonts}";
         HOTARU_RESOURCES_DIR = "${../../../apps/hotaru/resources}";
-        HOTARU_TERMINFO_DIR = "${
-          pkgs.runCommand "hotaru-development-terminfo" { nativeBuildInputs = [ pkgs.ncurses ]; } ''
+        HOTARU_TERMINFO_DIR = "${pkgs.runCommand "hotaru-development-terminfo"
+          { nativeBuildInputs = [ pkgs.ncurses ]; }
+          ''
             mkdir -p $out
             tic -x -o $out ${../../../apps/hotaru/resources/hotaru.terminfo}
           ''

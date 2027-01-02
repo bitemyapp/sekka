@@ -1,8 +1,9 @@
 //! /performance/: why Aizome is fast, and how it compares, with the
 //! measurements behind it. Every number here comes from docs/performance/
 //! (its README, design.md, desktops.md, terminals.md, media.md, pdf.md, the
-//! why-*.md analyses, pdf-verdicts.md and their data/), measured on one
-//! desktop on 2 November 2026, with idle-update follow-ups on 6–7 November.
+//! why-*.md analyses, pdf-verdicts.md, shm.md and their data/). Most were
+//! measured on one desktop in November 2026; the SHM comparison was
+//! repeated on a second workstation on 2 January 2027 UTC.
 //! When those records change, change this with them.
 
 use crate::chart::{Bar, Chart, label_width, other, ours};
@@ -243,6 +244,102 @@ fn compositor() -> String {
     )
 }
 
+/// The measured stage shown in both the comparison and its version metadata.
+/// Update this identity together with the stage's recorded measurements.
+struct ShmStage {
+    name: &'static str,
+    revision: &'static str,
+    section: &'static str,
+}
+
+const SHM_STAGE: ShmStage = ShmStage {
+    name: "Image lifetimes",
+    revision: "3a52060ad518a055d60ce757430f9c48a2519004",
+    section: "image-lifetimes",
+};
+
+fn shm_buffers() -> String {
+    let stage = SHM_STAGE.name;
+    let gles_note = format!(
+        "{}; range 8.802–9.385 µs/child; 2,048 releases",
+        &SHM_STAGE.revision[..8]
+    );
+    let gles = [
+        other(
+            "Main snapshot",
+            9.281524658203125,
+            "e756c762; range 9.230–9.327 µs/child; 262,144 releases",
+        ),
+        other(
+            "PR #600",
+            9.582443237304688,
+            "a8c13206; range 9.498–9.661 µs/child; 262,144 releases",
+        ),
+        ours(stage, 8.899221420288086, &gles_note),
+    ];
+    let pixman = [
+        other(
+            "Main snapshot",
+            2.371316909790039,
+            "range 2.366–2.380 µs/child; buffer still in use at timing's end",
+        ),
+        other(
+            "PR #600",
+            2.316143035888672,
+            "range 2.314–2.321 µs/child; buffer still in use at timing's end",
+        ),
+        ours(
+            stage,
+            2.094707489013672,
+            "range 2.088–2.601 µs/child; buffer still in use at timing's end",
+        ),
+    ];
+    format!(
+        r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
+<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This source drops a Pixman image before its backing owner, preserving backing memory through image destruction. These whole-workload observations do not isolate destruction cost or certify callback/backing lifetimes. Logical Main identifies updated-root-lock e756c762; preserved Main ELFs retain their original ede121c1 build origin. Measured source and current ELF compile origin are both 3a52060a. The linked source/profile/environment and artifact records preserve these separate identities and a verified fourteen-payload reconstruction chain. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer at timing's end, so none sent a release.</p>
+<div class="charts">{gles}{pixman}</div>
+<p>Median compositor CPU per child was 4.1% below Main snapshot and 7.1% below PR #600 on GLES, and 11.7% below Main snapshot and 9.6% below PR #600 on Pixman. The current CPU range overlapped Main snapshot on GLES and both baselines on Pixman. The measurement includes parent commits, dispatch and redraws. Rendered frames, median (range): GLES: current 136 (135–137), Main 137 (137–137), PR #600 137 (136–137); Pixman: current 37 (37–46), Main 41 (41–41), PR #600 40 (40–41). These whole-workload observations cannot isolate release accounting or tree traversal. Every observation, including highs, remains available.</p>
+<p>The <a href="https://github.com/bitemyapp/sekka/blob/main/docs/performance/data/shm/lifetime-cleanup-tree/README.md">historical ed9 tree control</a> measured 128-child full-state walks at 2.352× Main on Rust and 1.106× on the system backend. Its 720 observations keep their original ed9 source and limits. They were not rerun for Image lifetimes and do not identify the cause of this run's whole-workload CPU or memory results.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, compositor CPU was 1.1% below Main snapshot and 0.4% below PR #600 on GLES, and 0.2% above Main snapshot and 0.3% below PR #600 on Pixman. The current CPU range overlapped both baselines on GLES and both baselines on Pixman. Frame-rate medians in frames/s were GLES: Main snapshot 59.2, PR #600 59.2, Image lifetimes 59.2; Pixman: Main snapshot 57.0, PR #600 57.0, Image lifetimes 57.0. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
+<tr><th scope="row">Main snapshot</th><td>269.8</td><td>109.8</td><td>234.3</td><td>75.0</td></tr>
+<tr><th scope="row">PR #600</th><td>269.4</td><td>109.3</td><td>233.7</td><td>74.5</td></tr>
+<tr class="ours"><th scope="row">{stage}</th><td>269.4</td><td>109.5</td><td>235.1</td><td>75.1</td></tr>
+</tbody></table></div>
+<p>The largest primary timing-run median PSS difference from either baseline was 1.42 MiB (exactly 1.4150390625 MiB), GLES shared against PR #600. GLES shared was 0.78 MiB above Main snapshot and 1.42 MiB above PR #600, with a current range of 234.49–238.26 MiB. All 72 observations remain in the raw record. No new mapping or tree captures were collected for this source. Historical ed9/f533 mapping and tree controls retain their original measured sources and limits; they do not identify this run's uncaptured mappings or their cause. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
+<p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with a common client and matching optimized bin-only profiles. Current production and driver targets stayed separate; each measured image was freshly copied with reflink disabled. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
+        gles = chart(
+            "shm-gles",
+            "GLES compositor CPU per child commit (lower is better)",
+            "µs",
+            3,
+            &gles,
+            "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."
+        ),
+        pixman = chart(
+            "shm-pixman",
+            "Pixman compositor CPU per child commit (lower is better)",
+            "µs",
+            3,
+            &pixman,
+            "All six observations and rendered-frame counts per arm are retained; this includes redraws and dispatch."
+        ),
+        revision = SHM_STAGE.revision,
+        doc = doc(
+            &format!("shm.md#{}", SHM_STAGE.section),
+            "Full results, identities and reproduction commands."
+        ),
+        earlier = doc(
+            "shm.md#lifetime-cleanup",
+            "Historical stages, mapping captures and tree control."
+        ),
+        sources = doc(
+            "data/shm/sources.md",
+            "Implementation-stage source identities and reconstruction records."
+        ),
+    )
+}
+
 fn budget() -> String {
     let rows = [
         ("Toggle a switch", "0.050", "0.050", "0.23", "6 Nov"),
@@ -475,11 +572,11 @@ fn costs() -> String {
     )
 }
 
-pub fn page(_site: &Site) -> Result<Page> {
+fn body() -> String {
     let mut b = head(
         "Performance",
         &format!(
-            r#"<p class="eyebrow">Performance</p><h1>Fast because it does less.</h1><p class="lead">Aizome only redraws what has changed, and its apps draw on the CPU into memory they share with the compositor, without starting OpenGL or Vulkan. An idle desktop draws only a few frames a minute, and every part of the desktop has a budget of 4 ms to turn an event into a frame. This page has the measurements behind all that, taken on one desktop on 2 November 2026, with idle and update measurements refreshed on 6–7 November, comparing Aizome with GNOME, KDE Plasma and other programs people often use alongside it, including where Aizome loses. Each section links to its full write-up, with the raw data and how to repeat the test.</p>{tiles}"#,
+            r#"<p class="eyebrow">Performance</p><h1>Fast because it does less.</h1><p class="lead">Aizome only redraws what has changed, and its apps draw on the CPU into memory they share with the compositor, without starting OpenGL or Vulkan. An idle desktop draws only a few frames a minute, and every part of the desktop has a budget of 4 ms to turn an event into a frame. This page has the measurements behind all that, mostly taken on one desktop in November 2026, with the SHM comparison repeated on a second workstation on 2 January 2027 UTC, comparing Aizome with GNOME, KDE Plasma and other programs people often use alongside it, including where Aizome loses. Each section links to its full write-up, with the raw data and how to repeat the test.</p>{tiles}"#,
             tiles = stats(&[
                 ("19 ms", r##"for an Aizome app's window to appear, with its content following, where GNOME's and KDE's apps took 66–201 ms as Sekka sets them up (<a href="#apps">apps</a>)"##),
                 ("+221 MiB", r##"of RAM for the whole desktop in a small VM, against +567 for GNOME and +875 for Plasma as Sekka sets them up (<a href="#desktops">desktops</a>)"##),
@@ -494,6 +591,7 @@ pub fn page(_site: &Site) -> Result<Page> {
     b += &win("apps", "Apps", "", &apps());
     b += &win("idle", "An idle desktop", "", &idle());
     b += &win("compositor", "The compositor's frames", "", &compositor());
+    b += &win("shm", "Shared-memory buffers", "", &shm_buffers());
     b += &win("budget", "The 4 ms budget", "", &budget());
     b += &win("updates", "Less work per update", "", &updates());
     b += &win("terminals", "Terminals", "", &terminals());
@@ -506,12 +604,13 @@ pub fn page(_site: &Site) -> Result<Page> {
         "How it was measured",
         "",
         &format!(
-            r#"<div class="cols"><p>Everything was measured on one machine, an AMD Ryzen 7 9800X3D (8 cores, 16 threads) with 62 GiB of RAM, its built-in Radeon graphics, and an NVIDIA RTX 5090 driving a 3840 × 2160 display, running Sekka on Linux 7.3. Every program we compared came from Sekka's own Nixpkgs, at the same versions a Sekka install would get, except Ghostty's main branch, which we built. Each ran with Sekka's default settings unless a section says otherwise.</p><p>Measurements ran one at a time under a benchmark lock; the 6 November latency rerun had unrelated background jobs, which were stopped for the 7 November energy measurements. Programs took turns, with warm-up or settling before measurement, and the figures shown are medians. A desktop has no battery to measure, so power came from the CPU socket's own sensor (PPT, which covers the cores, the Radeon graphics and the I/O die), cross-checked against its RAPL energy counter. The 7 November idle runs read RAPL only at the interval boundaries, without adding a polling loop.</p></div>
-<p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen, and they all come from a single machine. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
+            r#"<div class="cols"><p>The November comparisons were measured on one machine, an AMD Ryzen 7 9800X3D (8 cores, 16 threads) with 62 GiB of RAM, its built-in Radeon graphics, and an NVIDIA RTX 5090 driving a 3840 × 2160 display, running Sekka on Linux 7.3. Every program we compared came from Sekka's own Nixpkgs, at the same versions a Sekka install would get, except Ghostty's main branch, which we built. Each ran with Sekka's default settings unless a section says otherwise.</p><p>Measurements ran one at a time under a benchmark lock; the 6 November latency rerun had unrelated background jobs, which were stopped for the 7 November energy measurements. Programs took turns, with warm-up or settling before measurement, and the figures shown are medians. A desktop has no battery to measure, so power came from the CPU socket's own sensor (PPT, which covers the cores, the Radeon graphics and the I/O die), cross-checked against its RAPL energy counter. The 7 November idle runs read RAPL only at the interval boundaries, without adding a polling loop.</p></div>
+<p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen. The SHM comparison used the second workstation described above. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
 <details class="chart-table"><summary>Versions of everything measured</summary><div class="table-wrap"><table class="numbers versions"><thead><tr><th scope="col">Software</th><th scope="col">Version</th></tr></thead><tbody>
 <tr><th scope="row">Aizome (compositor, shell and apps, including Hotaru, Utsushi and Shiori)</th><td>0.1.0, Sekka d7ecbac (2 Nov); idle/update reruns 2711942e → 553dc6af (6–7 Nov)</td></tr>
+<tr><th scope="row">SHM {shm_stage} stage</th><td><a href="https://github.com/bitemyapp/sekka/pull/604/commits/{shm_revision}">{shm_revision}</a> (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
 <tr><th scope="row">Shiori's renderer, hayro (Aizome's fork), and upstream hayro</th><td>a2e9e62b, 04a801de</td></tr>
-<tr><th scope="row">Sekka's Nixpkgs, where everything else comes from</th><td>26.11 (1c89083)</td></tr>
+<tr><th scope="row">Sekka's Nixpkgs, November comparisons</th><td>26.11 (1c89083)</td></tr>
 <tr><th scope="row">Linux, systemd</th><td>7.3.0 (2 Nov), 7.3.1 (6–7 Nov); systemd 262</td></tr>
 <tr><th scope="row">Mesa (Radeon), NVIDIA driver</th><td>26.2.6, 615.78.08</td></tr>
 <tr><th scope="row">GNOME Shell, Mutter, GDM</th><td>50.4, 50.5, 50.2</td></tr>
@@ -533,14 +632,80 @@ pub fn page(_site: &Site) -> Result<Page> {
 <tr><th scope="row">QEMU (the VMs)</th><td>11.1.2</td></tr>
 </tbody></table></div></details>"#,
             readme = doc("README.md", "dataset's README"),
+            shm_stage = SHM_STAGE.name,
+            shm_revision = SHM_STAGE.revision,
         ),
     );
 
+    b
+}
+
+pub fn page(_site: &Site) -> Result<Page> {
     Ok(Page {
         path: "/performance/".into(),
         title: "Aizome's performance: measured against GNOME, KDE and the rest".into(),
         description: "Why Aizome is fast and light, with the data: the desktop against GNOME and KDE Plasma in a small VM, Aizome's apps against GNOME's and KDE's, Hotaru against Ghostty and others, Utsushi's energy against mpv and VLC, and Shiori's PDF renderer against PDFium.".into(),
         menu: Menu::Performance,
-        body: b,
+        body: body(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn between<'a>(html: &'a str, start: &str, end: &str) -> &'a str {
+        html.split_once(start)
+            .unwrap_or_else(|| panic!("missing {start}"))
+            .1
+            .split_once(end)
+            .unwrap_or_else(|| panic!("missing {end} after {start}"))
+            .0
+    }
+
+    #[test]
+    fn current_shm_comparison_and_versions_describe_the_same_source() {
+        let html = body();
+        let shm = between(&html, r#"aria-labelledby="shm""#, "</section>");
+        let stage = between(shm, "<strong>", "</strong>");
+        let current_row = format!(r#"<th scope="row">{stage}</th>"#);
+        let mut chart_revision = "";
+        for id in ["shm-gles", "shm-pixman"] {
+            let figure = between(shm, &format!(r#"id="{id}">"#), "</figure>");
+            let row = between(figure, &current_row, "</tr>");
+            if id == "shm-gles" {
+                chart_revision = between(row, r#"class="chart-note">"#, ";");
+                assert!(chart_revision.len() >= 8);
+                assert!(chart_revision.bytes().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
+        let pss_row = between(shm, r#"<tr class="ours">"#, "</tr>");
+        assert!(pss_row.starts_with(&current_row), "PSS stage differs");
+
+        let method = between(&html, r#"aria-labelledby="method""#, "</section>");
+        let versions = between(method, r#"class="numbers versions">"#, "</table>");
+        let rows: Vec<_> = versions
+            .split("<tr>")
+            .filter(|row| row.starts_with(r#"<th scope="row">SHM "#))
+            .collect();
+        assert_eq!(rows.len(), 1, "one current SHM source belongs in versions");
+        let version_stage = between(rows[0], r#"<th scope="row">SHM "#, " stage</th>");
+        assert_eq!(
+            version_stage, stage,
+            "versions stage differs from comparison"
+        );
+        let revision = between(rows[0], "/pull/604/commits/", "\"");
+        assert_eq!(revision.len(), 40, "versions must name the full source");
+        assert!(revision.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            revision.starts_with(chart_revision),
+            "versions source differs from chart"
+        );
+        let link = rows[0].split_once("<a href=\"").unwrap().1;
+        assert_eq!(between(link, ">", "</a>"), revision);
+        assert!(
+            shm.contains(&format!("/pull/604/commits/{revision}\"")),
+            "comparison must link to the source named in versions"
+        );
+    }
 }

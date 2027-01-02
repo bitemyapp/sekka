@@ -1,0 +1,97 @@
+{
+  "final_runtime": "ed9d779be6df4165330cbcd6676218fb698a1b42",
+  "root_tree": "ad560a09655f15cad3d1771e5ece92972de5a40d",
+  "aizome_tree": "df75ef1f7109bdc583cf3c3ff6ed72da980e6216",
+  "run_directory": "controlled-final-ed9-20270102",
+  "runner_exit": 0,
+  "started_utc": "2027-01-02T15:10:10,540268539+00:00",
+  "stopped_utc": "2027-01-02T15:10:45,552317462+00:00",
+  "measured_observations": 720,
+  "measured_processes": 36,
+  "warmup_processes": 6,
+  "balanced_variant_orders": [
+    "main candidate lookup",
+    "lookup candidate main",
+    "candidate main lookup",
+    "lookup main candidate",
+    "main lookup candidate",
+    "candidate lookup main"
+  ],
+  "backend_order_alternates": true,
+  "clock_snapshot_count": 26,
+  "clock": "std::time::Instant (Linux monotonic elapsed durations)",
+  "harness_sha256": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d",
+  "hash_check_counts": {
+    "source_before": 315,
+    "source_after": 315,
+    "binary_before": 6,
+    "binary_after": 6,
+    "input_before": 10,
+    "input_after": 10
+  },
+  "independently_rehashed_ELFs": 6,
+  "independently_rehashed_committed_source_files": 315,
+  "binary_hashes": {
+    "main-rust-final": "e1d7cf82bc773a1e7d9ca0d1d6b02f36501636f5366bf220f24bf2795f74f8c4",
+    "candidate-rust-final": "e9c603f65ed6a873c8d567b13468454b18bb436ae66f6530f82d94539366d3f8",
+    "lookup-rust-final": "848dccbd2c8b2c2d8bbe4721e2cf893c772f0d7cdf8e9116852757335f435e4f",
+    "main-system-final": "06a66070c4b5a0cca2a5490ac0f6be735d6e0b2b389e2723e1da8dfd6cdc10a4",
+    "candidate-system-final": "c0e3f3d28a04bacd4f7f57dc1ee2e8f53ea19384561f0fe523e1d50c08bf8014",
+    "lookup-system-final": "2d9f45148fc17c7665091c5a0d31de0b5dfe96786df7075ea2c5589de0257467"
+  },
+  "source_binding_sha256": "cda2be8273e29b7c45d0637724d4d3e5789bd0bc0233a1092a1dc3e2275f91a5",
+  "raw_csv_sha256": {
+    "round0-candidate-rust.csv": "dbf8614d9bcd08f8b8730aefe49373ced0ca229fd9bfba9d10ee3b3bd2be6513",
+    "round0-candidate-system.csv": "fc29bd701f7dcc05acf47bd4c26a397636133868fb503a4d52bbf0b1cf58d8ad",
+    "round0-lookup-rust.csv": "109896e86a2a65a1f2c77d105b4b3bf5ec568aeb5b553e8dc26b2be44207a474",
+    "round0-lookup-system.csv": "88c351772837503fe6c78a1e017ab75ec1ac070d1f780ebc34fb4aad343eddbb",
+    "round0-main-rust.csv": "913f506ea35af35136197677d1e224fa80751c80f5bc542712a483df81f46e33",
+    "round0-main-system.csv": "e4c6845a26ed61e6968aba62172e00a157733987b88300bbb90bb5f3dd77b354",
+    "round1-candidate-rust.csv": "6e149f727d7b493fd0139f60539d4f53be260d4c61ed7eafcb7d2fa1c84507b3",
+    "round1-candidate-system.csv": "1c9ff299f108a2a90a6e70ce711010b88e50f6a0c3618eedd6c52b7afc82db57",
+    "round1-lookup-rust.csv": "f82e5d0e92b7df2af437f0475490e4dee6f9d7e86084ca60ecc52b9dcfab5aa2",
+    "round1-lookup-system.csv": "34e54a6750a65e13d27189c0e5b2f02e404f34438752bd16a93b75a3a334887d",
+    "round1-main-rust.csv": "d4d459d3ad220a2f1d36012b2293df27821777622ae1e3824e2a7fec63bb8a33",
+    "round1-main-system.csv": "55aa195205223599662c6e8582eb2ff53f6db30f851021dca5384f37d89a4523",
+    "round2-candidate-rust.csv": "a61ef58614c1b448b6a13cbd9863113e4b1f73a44f4947b1b50fb9ff5678b5c7",
+    "round2-candidate-system.csv": "08cbf7c7c647351c71dc209c77032aa225a6d2f5157f897e2243f03d9a8f6e3d",
+    "round2-lookup-rust.csv": "36c6b2ae19b5a69929cbdc3b50ad4d7c7d860487457ad4be2da1c21adb1e77e9",
+    "round2-lookup-system.csv": "b08c0f6fbfe8915541ff9e7e5239f69b84fc9762adf26031970379ab100929c5",
+    "round2-main-rust.csv": "67a16376e14abbec665591460bd6c6e7177bfb07cda0b1bff3a5f12722ebdb1b",
+    "round2-main-system.csv": "787ca6b32fc06a3a4c40cbcd017e7c84c849add17cbb971003427efa064e7a13",
+    "round3-candidate-rust.csv": "878112de1fd92401ffc108752feaee22ddcde02e195870976e885744b82cebb5",
+    "round3-candidate-system.csv": "0c31ff45ae5da6a4c2e7a4946a52c88bd8a9a694b734e566d725481e9a420be6",
+    "round3-lookup-rust.csv": "d7cf8d810e9aaefe2d41b129c12512d61265e239c276c06cdd88e6014a81e32a",
+    "round3-lookup-system.csv": "a0a674a69006ab44c2b4428f55155a02fa030db6bf936c6201a83e7bab127306",
+    "round3-main-rust.csv": "e59ee4df34d6fc33bd3c76ca0370c285108b8f5ff72cf42065252b63bb714d6e",
+    "round3-main-system.csv": "f0c38be4f795aa997b1ddd832a759dc750187d5b4ec167c990a93456ee4fef49",
+    "round4-candidate-rust.csv": "5b59ff3bd85b5194cf80c45c1bdeba189250495f859fec9e87850dc5200d31b0",
+    "round4-candidate-system.csv": "ccaff2e2da5611fb32429572af9c400e8b5f22b781abf0690048d3326b88a22e",
+    "round4-lookup-rust.csv": "61b5cc34fd9203ab11ffe52e56d337a2e3fb28524d003df8fb308c603d8d6c2b",
+    "round4-lookup-system.csv": "0ba4cfd8d6d6e14b8a4af4ef6354bc97248fa623ef525d8dcfcc5a2c2cf54d4a",
+    "round4-main-rust.csv": "928aadf7249e243f952a605574585c05ead0dda1d6d91a6c2195108533cadb73",
+    "round4-main-system.csv": "25e6c6b505c53d548733fbb11ab07b69776e859db2faf203a1b9474da6dcefef",
+    "round5-candidate-rust.csv": "88a8b83b4e06b675100806b55d129409b10286cc37533b8239f46ece55329d2e",
+    "round5-candidate-system.csv": "8f01d61beefc0aacd24d6b90d7fc374a2ea71e97e471ff65bfa180f7ceabb805",
+    "round5-lookup-rust.csv": "0f947e7493addd09dc3c2ae604647b6638c2c628d803abc49e93f6093646eecd",
+    "round5-lookup-system.csv": "529b0c9084fa717d57bb25dc8c7da207eac2596366a67f2ba1bb0d3773fdec40",
+    "round5-main-rust.csv": "2fbc2f0b53db53ca061b988666f3b4e73ceb8d6e3a4be0979840c618bf09edf4",
+    "round5-main-system.csv": "785aa75b822c40f9348ef751785504eb5b844572708fcae9c163d919707e3bfe"
+  },
+  "cpu": {
+    "5": {
+      "total_jiffies": 3492,
+      "idle_jiffies": 0,
+      "busy_percent": 100
+    },
+    "69": {
+      "total_jiffies": 3495,
+      "idle_jiffies": 3493,
+      "busy_percent": 0.05722460658083017
+    }
+  },
+  "cpu5_sampled_MHz_range": [
+    5384.589,
+    5413.351
+  ]
+}

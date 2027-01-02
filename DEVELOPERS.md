@@ -2354,6 +2354,57 @@ status-item watcher names only when free or from the shell they replace.
 Service readiness remains independent: headless `Type=notify` services can
 report ready, and `--no-session` suppresses readiness on every backend.
 
+Aizome's [Smithay fork](desktop/aizome/smithay/SEKKA.md) and
+`aizome-typestate` build from the tree under Aizome's lockfile. Changes to
+either affect the core and logic ABI. Smithay's library build inputs live
+in [one manifest](desktop/aizome/scripts/smithay-inputs.txt), consumed by
+the package's source filter, the core's ABI fingerprint and `aizome-dev`'s
+watcher. Add new probes or other library inputs there.
+
+`nix build .#checks.x86_64-linux.aizome-shm` is an automated component gate
+for the compositor [protocol tests](desktop/aizome/crates/aizome-comp/tests/protocols.rs)
+against Pixman, `aizome-dev`'s input watcher, and the fork's complete `src/`
+unit tests. The standalone unit-test manifest keeps the dependency and
+feature closure Aizome activates, omitting upstream dev-dependencies used
+only by examples and benchmarks, so it can use Aizome's existing lockfile
+and vendor closure. A unit test that starts needing one must extend that
+closure deliberately. The feature list comes from Aizome's workspace
+manifest. The check builds its own compositor and logic together, because
+protocol test dependencies can change their ABI; it never replaces the
+shipped package's core or changes its build feature set.
+
+The GLES protocol cases are an additional required local gate for changes
+to SHM uploads or buffer ownership. Run on a machine with a working render
+node; these tests assert that GLES was selected, so a Pixman fallback fails.
+The generic Nix sandbox does not have that device. From the repository root:
+
+```sh
+nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml \
+  -p aizome-comp --test protocols -- --skip _pixman --test-threads=1
+```
+
+The fork's kernel syncobj regressions are another local device gate. Run
+the [standalone library suite](desktop/aizome/smithay/SEKKA.md#testing-the-fork)
+with `SMITHAY_TEST_REQUIRE_SYNCOBJ=1` on a machine with syncobj timeline
+support. The generic component check permits these cases to skip when the
+sandbox has no suitable render node; the explicit flag makes that a failure.
+
+That standalone suite also tests real GLES uploads from truncated SHM
+storage, texture-cache eviction after SIGBUS, and successful partial-upload
+pixel preservation. Set `SMITHAY_TEST_REQUIRE_GLES=1` on a machine with an
+EGL device to require those cases. Without the flag, an unavailable device
+produces an explicit skip diagnostic. Run both strict switches together
+for buffer-ownership changes on a machine supporting GLES and syncobj.
+
+Run the complete protocol suite against both renderers with
+
+```sh
+nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp --test protocols
+```
+
+See [SHM measurements](docs/performance/shm.md) for the optimized
+comparison against main and #600.
+
 The package check phase runs `aizome-comp-process-tests`'s
 `session_environment` against the headless compositor the package installs,
 as built, using pixman, private directories, disconnected buses and recording

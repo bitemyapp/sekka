@@ -1,0 +1,135 @@
+Lifetime cleanup primary SHM comparison, 2 January 2027 UTC
+Measured and current ELF compile source: ed9d779be6df4165330cbcd6676218fb698a1b42
+Root tree: ad560a09655f15cad3d1771e5ece92972de5a40d
+Aizome tree: df75ef1f7109bdc583cf3c3ff6ed72da980e6216
+Logical Main: e756c762deaac48052273be633d3d324e5b658f4
+Actual Main ELF/client source: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+Later evidence/documentation commits are distinct from measured production.
+
+All builds/tests/benchmarks ran through ssh wx-workstation. Exact original Git
+source was archived before evidence edits. All 6,122 files/symlinks matched
+archive bytes, executable modes and raw symlink targets before builds, before
+timing and after timing, no extras. New source inventory/direct bridge restores
+thirteen catalog payloads without historical commit objects or new commits.
+
+New private targets were reflink-warmed without modifying old targets:
+ cp -a --reflink=always /tmp/sekka-604-native-wakeups.rwr1emsm/production-target /tmp/sekka-604-lifetime-cleanup.opInFxGP/production-target
+ cp -a --reflink=always /tmp/sekka-604-native-wakeups.rwr1emsm/driver-target /tmp/sekka-604-lifetime-cleanup.opInFxGP/driver-target
+ rm -rf /tmp/sekka-604-lifetime-cleanup.opInFxGP/driver-target/release/build/aizome-comp
+Actual builds from /tmp/sekka-604-lifetime-cleanup.opInFxGP/source:
+ nix develop .#aizome --no-update-lock-file -c bash /tmp/sekka-604-lifetime-cleanup.opInFxGP/prepare.sh
+ RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+ cargo build --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml --target-dir /tmp/sekka-604-lifetime-cleanup.opInFxGP/production-target -p aizome-comp --bin aizome
+ cargo test --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml --target-dir /tmp/sekka-604-lifetime-cleanup.opInFxGP/driver-target -p aizome-comp --test protocols --no-run
+Production and independent driver succeeded (67s/76s). Separate targets avoid
+dev-dependency feature unification. New current ELF origins identify ed9.
+Environment/build/baseline bindings retain actual profiles/flags/tool hashes;
+fresh allowlisted exports/raw drv/closure equal the prior 57-root/398-path proof.
+Prior registered-content verification is linked, not claimed rerun. Full shell
+dumps/fingerprints stay wx-only; public fields use the strict allowlist.
+
+Baseline reuse is explicit, not a new baseline compilation. Seven unchanged
+Main/#600 production/client hashes match historical receipts. Main logical e756
+and actual ede source have identical Aizome trees but distinct full inventories.
+The independent common client retains its original ede source and 5,552-file
+receipt. All images/common client were freshly copied with reflink disabled:
+ cp --remove-destination --reflink=never RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+Each image loads its own core/logic libraries. All 18 identities (13 ELFs plus
+five manifests/archives) remained unchanged before/after timing.
+
+Root coordinated an exclusive quiet window after all heavy workers stopped;
+no builds, tests or tree microtimings overlapped. Physical cores 24,27,29,31 and
+SMT siblings 88,91,93,95 were retained. CPU 5/69 are additional ambient counters.
+Actual command:
+ cd /tmp/sekka-604-lifetime-cleanup.opInFxGP/source
+ nix develop .#aizome --no-update-lock-file -c tests/performance/lock-measure bash /tmp/sekka-604-lifetime-cleanup.opInFxGP/measure.sh
+Actual measure script:
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+perf=$PWD
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+cd source
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/results.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/record-identities.py" "$perf" > "$perf/identities-after.tsv"
+cmp "$perf/identities-before.tsv" "$perf/identities-after.tsv" > "$perf/identity-comparison.txt"
+sha256sum --check "$perf/source-all.sha256" > "$perf/source-after-timing-check.txt"
+sha256sum --check "$perf/compiler-env-before.sha256" > "$perf/compiler-env-after-check.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/verify-source-archive.py" "$perf" > "$perf/source-archive-after-check.txt"
+
+{
+  uname -sr
+  lscpu | sed -n "/Model name:/p"
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  pkg-config --modversion pixman-1
+  for cpu in 24 27 29 31; do
+    printf "cpu%s siblings=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list"
+    printf "cpu%s energy_performance_preference=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/cpufreq/energy_performance_preference"
+  done
+} > "$perf/environment-after.txt"
+cmp "$perf/environment.txt" "$perf/environment-after.txt" > "$perf/environment-comparison.txt"
+
+UTC interval:
+2027-01-02T15:05:29Z
+2027-01-02T15:09:50Z
+
+Ambient metadata, unchanged after timing:
+Linux 7.3.1
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+0.46.4
+cpu24 siblings=24,88
+cpu24 energy_performance_preference=balance_performance
+cpu27 siblings=27,91
+cpu27 energy_performance_preference=balance_performance
+cpu29 siblings=29,93
+cpu29 energy_performance_preference=balance_performance
+cpu31 siblings=31,95
+cpu31 energy_performance_preference=balance_performance
+
+SMT siblings busy, idle+iowait excluded: 0.0306501300%.
+All 72 rows, six exact balanced orders, rendered-frame counts, releases and
+outliers remain intact. CPU includes all threads. Combined PSS sums server and
+client per trial before medians; raw summary retains full unrounded ranges.
+A later separate 18-capture current-source mapping diagnostic was added; it does
+not replace any primary sample, gap or high and does not identify the primary
+run's uncaptured mappings. See lifetime-cleanup-mappings.md. Native 006 and f533 historical observations
+retain their own source/artifacts. Separate current tree controls are another
+workload, not a causal decomposition of these SHM observations. Presentation
+timestamps, explicit-sync add-on destruction, peak memory/VRAM and GPU-buffer
+throughput need separate measurements. No second primary/mapping timing window
+replaced these observations.
+
+Fresh optimized/poisoned/negative helper controls passed. Site changed-region
+formatting and raw/doc/site metrics were verified on wx. Historical a4 remains
+an unmeasured replay entry, excluded from the thirteen-payload catalog.
+Durable selected ELF archive:
+76c14159a56105237129344e554f552cfb4e5697d76e5046a82db4342b8456b6  pr604-lifetime-cleanup-selected-elfs.tar.gz
+
+Durable source archives, commands/logs, counters, raw rows and controls:
+/home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/final-performance/lifetime-cleanup
+Remote evidence: /tmp/sekka-604-lifetime-cleanup.opInFxGP
+
+Separate matched mapping window (not primary resampling):
+ cd /tmp/sekka-604-lifetime-cleanup.opInFxGP/source
+ nix develop .#aizome --no-update-lock-file -c tests/performance/lock-measure bash /tmp/sekka-604-lifetime-mappings.B7wFi9DO/measure.sh
+UTC: 2027-01-02T15:22:33.418984+00:00–2027-01-02T15:25:02.464123+00:00
+All 18 captures and source/ELF/compiler/ambient postchecks passed. All 36
+ordinary/frozen PSS values matched and all rollup pairs stayed stable. Diagnostic
+median gaps +0.2822265625/+0.896484375 MiB do not replace primary
++2.0380859375/+2.529296875 MiB gaps or its 237.9580078125 MiB current high.
+The diagnostic current high was 238.8681640625 MiB; all raw observations remain.
+VMA categories locate this set's variation, without identifying an originating
+operation or proving avoidable Rust retention or its absence.
+c9d6e0df5e841e5ac02b57b2d21d913719e629dad954ba4332bc6a639f0d4e60  pr604-lifetime-cleanup-shm-mappings.tar.gz
+Held driver archive: 08a80d03b80e16da3b596b8befb538b7d5d2abb5665f67f9dc90d8a4788e5882  pr604-lifetime-cleanup-held-driver-elfs.tar.gz
+Durable diagnostic receipts: /home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/final-performance/lifetime-cleanup/mapping-diagnostic
