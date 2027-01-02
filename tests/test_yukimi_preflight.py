@@ -79,10 +79,13 @@ class Preflight(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix='yukimi-preflight-test-')
         self.root = Path(self.tmp.name)
         for name in ['etc/nixos/dependency', 'etc/nix', 'run/current-system/sw/bin', 'run/lock',
-                     'nix/store', 'nix/var/nix', 'tmp', 'root', 'bin', 'state',
+                     'nix/store/system-old', 'nix/var/nix/profiles', 'tmp', 'root', 'bin', 'state',
                      'var/lib/yukimi/operations/test']:
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / 'var/lib/yukimi/operations/test').chmod(0o700)
+        profiles = self.root / 'nix/var/nix/profiles'
+        (profiles / 'system-1-link').symlink_to('/nix/store/system-old')
+        (profiles / 'system').symlink_to('system-1-link')
         self.config = self.root / 'etc/nixos'
         (self.config / 'flake.nix').write_text(FLAKE)
         (self.config / 'dependency/flake.nix').write_text(DEPENDENCY)

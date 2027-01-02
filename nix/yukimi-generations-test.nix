@@ -313,5 +313,16 @@ pkgs.testers.runNixOSTest {
           assert entries() == [1, 6], entries()
           assert kept() == ["generation-1", "generation-6"], kept()
           machine.fail(f"test -e {pair}")
+
+      with subtest("age cleanup binds confirmation and prunes only missing snapshots"):
+          clean = "yukimi-helper clean --older-than-days 30 --confirmed"
+          machine.succeed("mkdir /var/lib/yukimi/configurations/generation-20")
+          assert "changed" in machine.fail(clean + " 1")
+          assert "generation-20" in kept()
+          machine.succeed(clean)
+          assert kept() == ["generation-1", "generation-6"], kept()
+          assert entries() == [1, 6], entries()
+          machine.succeed("touch /var/lib/yukimi/configurations/generation-20")
+          machine.fail(clean)
     '';
 }

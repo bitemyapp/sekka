@@ -78,8 +78,9 @@ pub enum Operation {
     Choose { choices: Vec<(String, Vec<String>)>, what: String },
     /// Return the system to an earlier generation.
     Rollback { generation: u32 },
-    /// Delete old system generations and collect garbage.
-    Clean { older_than_days: Option<u32> },
+    /// Delete old system generations and collect garbage. A preview binds
+    /// the request to the generations shown, including an empty list.
+    Clean { older_than_days: Option<u32>, confirmed: Option<Vec<u32>> },
     /// Delete particular system generations, and collect garbage now
     /// (`collect`) or leave it for the next clean-up.
     Delete { generations: Vec<u32>, collect: bool },
@@ -293,10 +294,14 @@ impl Operation {
                 push(&["--mode", "auto"]);
             }
             Operation::Rollback { generation } => push(&["rollback", &generation.to_string()]),
-            Operation::Clean { older_than_days } => {
+            Operation::Clean { older_than_days, confirmed } => {
                 push(&["clean"]);
                 if let Some(days) = older_than_days {
                     push(&["--older-than-days", &days.to_string()]);
+                    if let Some(numbers) = confirmed {
+                        push(&["--confirmed"]);
+                        a.extend(numbers.iter().map(u32::to_string));
+                    }
                 }
             }
             Operation::Delete { generations, collect } => {
@@ -531,6 +536,15 @@ mod tests {
     }
 
     #[test]
+    fn clean_passes_the_preview_even_when_it_promises_to_keep_every_generation() {
+        let args = |confirmed| Operation::Clean { older_than_days: Some(30), confirmed }.helper_args(None);
+        assert_eq!(args(None), ["clean", "--older-than-days", "30"]);
+        assert_eq!(args(Some(vec![])), ["clean", "--older-than-days", "30", "--confirmed"]);
+        assert_eq!(args(Some(vec![2, 5])), ["clean", "--older-than-days", "30", "--confirmed", "2", "5"]);
+        assert_eq!(Operation::Clean { older_than_days: None, confirmed: None }.helper_args(None), ["clean"]);
+    }
+
+    #[test]
     fn commands_for_each_operation() {
         let model =
             Model { nixpkgs: Some("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-source".into()), ..Model::default() };
@@ -559,10 +573,6 @@ mod tests {
             ["change", "--sekka", "--mode", "auto"]
         );
         assert_eq!(Operation::Rollback { generation: 7 }.helper_args(None), ["rollback", "7"]);
-        assert_eq!(
-            Operation::Clean { older_than_days: Some(30) }.helper_args(None),
-            ["clean", "--older-than-days", "30"]
-        );
         let delete = Operation::Delete { generations: vec![26], collect: true };
         assert_eq!(delete.helper_args(None), ["delete", "26", "--collect-garbage"]);
         assert_eq!(

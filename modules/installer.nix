@@ -238,6 +238,9 @@ in
     # it in the live store, preparing an installation need not download it.
     system.extraDependencies = [
       sekkaSource
+      # The reference systems use systemd-boot. Preload the BIOS XFS reader too.
+      (pkgs.extend (import ../nix/overlays/grub.nix)).grub2
+      (import ../nix/sekka-grub.nix { inherit pkgs; })
     ];
     environment.etc."calamares-nixos/settings.json".text = settings "latest";
     # Store path lists of the prebuilt reference systems and applications, read

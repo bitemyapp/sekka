@@ -33,51 +33,91 @@ Part of the [implicit state machine catalog](../implicit-state-machines.md), whi
 <a id="yuk-08"></a>
 
 ### YUK-08 — Helper cancellation phase (Working / Stopping / Committed)
-- **Where:** `apps/yukimi/yukimi-helper/src/main.rs:83` (`STATE: (Phase, Option<u32>)`), `:74` (`enum Phase`), `:84` (`INTERRUPTED`)
-- **Encoding:** process-global mutex of phase and current child pid (partially explicit); an async-signal flag polled every 50 ms; a stdin-EOF thread; the low-space watcher's `done`/`low` flags
-- **States:** `Working` → `Stopping` | `Committed`; Committed absorbs stops; pid is Some only while `wait()` runs a child
-- **Transitions:** `stop()` Working→Stopping and SIGTERM to the child (`apps/yukimi/yukimi-helper/src/main.rs:90-100`), called from the signal poll (`:116-123`), stdin EOF (`:132-136`) and low space (`:454-457`); `commit()` Working→Committed or Err when Stopping (`:145-152`), called at `:969`, `:1030`, `:1106`; `wait()` refuses when Stopping, records the pid, checks again after (`:155-169`); the client process reuses the same static to remember a cancel (`apps/yukimi/yukimi-helper/src/transaction.rs:91`)
-- **Hazards:** a stop is only observed at `wait()` boundaries, so in-process steps (file writes, `copy_configuration`) carry on after it; the pid is cleared after `wait_with_output` (`apps/yukimi/yukimi-helper/src/main.rs:165-166`), leaving a recycled-pid window; one static means "phase" in the worker and "cancel requested" in the client; the low-space stop is reported as "Nothing was changed" although `Backup::restore` ignores write errors
-- **Reify:** High — privileged process, three threads and a signal handler mutate it, and it decides whether the configuration is restored
-- **Related:** GUI stop `desktop/aizome/apps/yukimi/src/job.rs:349`; client forwarding `apps/yukimi/yukimi-helper/src/transaction.rs:91-95`
+
+The [helper](../../apps/yukimi/yukimi-helper/src/main.rs) protects the
+phase and current child PID with a mutex. A signal sets an atomic flag.
+The signal watcher, a closed client pipe or low disk space can request a stop.
+
+- While working, `stop()` changes the phase to `Stopping` and sends SIGTERM
+  to the current child. The worker checks before starting a child and after
+  waiting for it. A failed `Backup::restore` reports the files it could
+  not restore.
+- [Systems::begin](../../apps/yukimi/yukimi-helper/src/boot.rs) calls
+  `commit()` after protecting the affected closures and checking links.
+  It refuses if already stopping. Once committed the worker finishes the
+  critical section and remembers any stop request.
+- After deletion, menu refresh and recovery cleanup, `settle()` returns to
+  `Working` or enters `Stopping` if a stop arrived. In the latter case GC
+  never starts. The [client](../../apps/yukimi/yukimi-helper/src/transaction.rs)
+  forwards the request once.
+
+In-process copies and writes can continue until the next stop check.
+The PID remains recorded briefly after the child exits, leaving a window
+for PID reuse.
 
 <a id="yuk-09"></a>
 
 ### YUK-09 — Privileged change transaction (back up, edit, update, build, commit, activate)
-- **Where:** `apps/yukimi/yukimi-helper/src/main.rs:804` (`fn change`), `:234` (`Backup`), `:860` (`backup`), `:861` (`attempt` closure); also `apps/yukimi/nix/module.nix:147`
-- **Encoding:** an in-memory `Backup` of flake.lock, flake.nix, the main file and yukimi.nix; the order of steps in the `attempt` closure; `Phase` (YUK-08); the receipt (YUK-02); the `activation_mode` result; NixOS preSwitchChecks hook
-- **States:** `Validated` → `RunningSnapshotSaved` → `BackedUp` → `SekkaWritten`? → `ConfigWritten`? → `BranchFollowed`? → `InputsUpdated` | `ChannelsUpdated`? → `Built` → `Planned(Live | Boot | Refused)` → `Committed` → `ReceiptActivating` → `ProfileSet` → `NewSnapshotSaved` → `Switched` → `Verified` → `ReceiptActivated | ReceiptPrepared` → `LaunchersRefreshed`; failures `FailedBeforeCommit` (restored) | `FailedAfterCommit` (not restored)
-- **Transitions:** validation (`apps/yukimi/yukimi-helper/src/main.rs:805-845`); save running configuration (`:849-854`); back up (`:855-860`); Sekka flake (`:862-866`); main file and yukimi.nix (`:867-907`); follow (`:908-926`); prepared-lock check or `nix flake update` (`:927-950`); `nix-channel --update` (`:951-957`); build under `with_room` (`:958-960`, `:435-473`); plan, mode, commit (`:963-971`); restore on error (`:972-976`); receipt and activation (`:978-989`, `activate` `:559-568`); verification (`:985-987`); launchers (`:990-992`); post-commit error text (`:1142-1148`); target-side gate `check-activation` refuses live switches for any frontend (`module.nix:147-149`, `apps/yukimi/yukimi-helper/src/main.rs:1175-1187`)
-- **Hazards:** restore is best effort (non-atomic `fs::write`, errors ignored, `apps/yukimi/yukimi-helper/src/main.rs:241-252`) with no on-disk journal, so SIGKILL, OOM or power loss mid-attempt leaves edited files and no marker; `Backup::take` records unreadable files as absent and restore deletes them (`:238`, `:248`); new files get `git add --intent-to-add` (`:269-282`), which restore never undoes; `save_configuration` failures are ignored unless `--sekka` (`:850-853`); post-commit failures keep the edits and an `activating` receipt
-- **Reify:** High — multi-step privileged transaction with an implicit step order, partial rollback and a commit point
-- **Suspected bug:** `--channels` runs `nix-channel --update` (`apps/yukimi/yukimi-helper/src/main.rs:951-956`), but root's channels profile isn't in the backup, so after a failed or stopped build only files are put back: the channels stay advanced, the Updates page calls them current, and the next unrelated change (installing a package) silently rebuilds the whole system on the new channel. (confidence: medium)
-- **Related:** GUI `desktop/aizome/apps/yukimi/src/ops.rs:186` (`helper_args`) and `:289` (prepared lock); CLI `apps/yukimi/yukimi-helper/src/bin/sekka-update.rs:74`
-- **Reproduction:** Confirmed (end-to-end): [summary](reproductions.md#yuk-09)
+[The worker](../../apps/yukimi/yukimi-helper/src/main.rs) validates the
+request, captures the selected, active and booted systems, stages the
+previous configuration and backs up touched files. It edits the configuration
+and builds the target before calling `Systems::begin_activation` in
+[boot.rs](../../apps/yukimi/yukimi-helper/src/boot.rs). A managed planner
+refusal restores staged edits and leaves the profile, snapshots and receipt
+intact. Backup and restoration errors are reported.
+
+The worker stages the proposed snapshot before committing so a failed
+copy can still unwind the edits. After commit it publishes the previous
+snapshot and writes an activating receipt. It publishes the new snapshot
+under the assigned generation number after a successful switch. Native
+and managed operations retain the journal and recovery roots until the
+final receipt is written. Pre-commit file changes still live outside
+that journal. Power loss during staging can leave edits behind.
+The [root channel update hazard](reproductions.md#yuk-09) remains open.
 
 <a id="yuk-10"></a>
 
 ### YUK-10 — Saved per-generation configuration snapshots
-- **Where:** `apps/yukimi/yukimi-helper/src/main.rs:62` (`SAVED`), `:327` (`fn save_configuration`), `:344` (`fn restore_choices`), `:371` (`fn prune_saved`); also `apps/yukimi/crates/yukimi-system/src/lib.rs:38`
-- **Encoding:** `/var/lib/yukimi/configurations/generation-<n>` directories (plus `.new` partials), keyed by profile generation number
-- **States:** per n `Unsaved` → `Saving(.new)` → `Saved` (kept unless `replace`) → `Pruned` (only when Yukimi's clean runs)
-- **Transitions:** running generation saved without replace (`apps/yukimi/yukimi-helper/src/main.rs:849-854`, `:1026-1028`); new generation saved with replace after `nix-env --set` (`:563-566`); partial→final (`:332-336`); three-way restore on rollback (`:1043-1051`, `:344-368`); prune after deleting generations (`:1089`); readers `desktop/aizome/apps/yukimi/src/app.rs:891`, `desktop/aizome/apps/yukimi/src/update_history.rs:17-26`, `desktop/aizome/apps/yukimi/src/comparison.rs:95`, `:110`
-- **Hazards:** Nix reuses generation numbers once the newest generations are deleted, and only Yukimi's clean prunes; `remove_dir_all` then `rename` (`apps/yukimi/yukimi-helper/src/main.rs:335-336`) leaves no snapshot if interrupted between them; hidden files and files over 1 MiB are never kept (`:311`, `:318`)
-- **Reify:** High — persisted state keyed by a reusable number, read by helper and GUI, decides which files a rollback rewrites
-- **Suspected bug:** return to generation N, run `nix-collect-garbage -d` (deletes N+1…, leaves `generation-<N+1>`), then `nixos-rebuild switch` makes a new N+1; the next Yukimi change calls `save_configuration(N+1, false)` and keeps the stale copy (`apps/yukimi/yukimi-helper/src/main.rs:329-331`), so History and Updates show the old build's revisions and a later return to N+1 restores another build's flake.lock and configuration. (confidence: low)
-- **Related:** GUI `desktop/aizome/apps/yukimi/src/update_history.rs:17`
-- **Reproduction:** Confirmed (end-to-end): [summary](reproductions.md#yuk-10)
+The helper stages the previous choices as `generation-N.new` and the
+proposed ones as `proposed.new` under `/var/lib/yukimi/configurations`.
+`Snapshot::publish` renames each staged directory into place.
+`plan_choices` reads the saved and requested versions
+before committing. `restore_choices` compares the live choices with these
+versions after selection, preserving manual edits made during planning.
+Deletion and age-based cleanup prune saved choices after the menu refresh.
+Age cleanup with no eligible generations still prunes orphan snapshots.
+Pruning requires a confirmed missing profile link and
+propagates errors before releasing recovery roots. A snapshot still
+excludes hidden files and files over 1 MiB. Replacing a snapshot takes a remove
+and a rename, and an external cleanup can still lead to
+[reused generation numbers](reproductions.md#yuk-10).
 
 <a id="yuk-11"></a>
 
 ### YUK-11 — Rollback and clean-up sequences
-- **Where:** `apps/yukimi/yukimi-helper/src/main.rs:1011` (`fn rollback`), `:1068` (`fn clean`)
-- **Encoding:** statement order around `commit()`, receipt writes and `switch-to-configuration`
-- **States:** rollback `Validated` → `Planned(auto)` → `RunningSaved` → `Committed` → `ProfileSwitched` → `ReceiptActivating` → `ChoicesRestored` → `Switched` → `Verified` → `ReceiptActivated | ReceiptPrepared`; clean `GenerationsDeleted`? → `Pruned` → `Collecting` (stoppable) → `Committed` → `BootMenuUpdated`
-- **Transitions:** rollback commits before changing anything (`apps/yukimi/yukimi-helper/src/main.rs:1030`), `--switch-generation` (`:1031-1033`), receipt (`:1034-1040`), restore (`:1043-1051`), switch (`:1052`), verify (`:1053-1055`), receipt (`:1056-1057`); clean deletes and prunes (`:1084-1091`), collects through `wait` (`:1092-1103`), commits (`:1106`), runs `switch-to-configuration boot` (`:1107`)
-- **Hazards:** a rollback can't be stopped at all; a crash between the profile switch and the receipt leaves the previous receipt; restored choices are written before the switch succeeds; clean's collection stays cancellable after generations are already gone
-- **Reify:** High — irreversible steps before an uncancellable commit point, suspected bug
-- **Suspected bug:** Clean Up with "older than a week", then Stop during the long `nix-store --gc`: `wait()` returns "Stopped" (`apps/yukimi/yukimi-helper/src/main.rs:1095`) before `commit()` and `switch-to-configuration boot` (`:1106-1107`), so the generations are deleted but the boot menu still lists them; the next collection removes their closures and those entries no longer boot. The same happens if GC fails. (confidence: medium)
-- **Reproduction:** Confirmed (end-to-end): [summary](reproductions.md#yuk-11)
+[The worker](../../apps/yukimi/yukimi-helper/src/main.rs) uses
+[Systems and Operation](../../apps/yukimi/yukimi-helper/src/boot.rs)
+to bind a requested generation to its canonical store path under the
+worker lock. Managed activation and cleanup ask the generation's own
+provider for an installation plan before committing.
+
+- Rollback validates the target and running systems, stages saved choices,
+  protects the closures, then selects the profile and writes an activating
+  receipt. It verifies the selected target around activation and only then
+  marks the receipt prepared or activated. Pre-contract generations on
+  managed hosts remain accessible through GRUB's menu.
+- Explicit deletion and age-based cleanup protect the victims before
+  removing their links. The selected provider refreshes the menu before
+  saved choices are pruned and roots released. GC is cancellable again
+  after those steps. Stopping during a refresh skips the subsequent GC.
+  Pure GC leaves the bootloader alone.
+- An interrupted commit may leave a partially changed profile, configuration
+  or menu. A recovery directory blocks another mutation pending [administrator
+  review](../../DEVELOPERS.md#rollback-and-recovery). Running a pre-contract
+  installer directly bypasses these checks.
+
+The [original cancellation reproduction](reproductions.md#yuk-11) describes
+the former order, which ran GC before refreshing the menu.
 
 <a id="yuk-12"></a>
 

@@ -372,7 +372,7 @@ fn a_failure_stays_with_its_log() {
 fn stopping_stops() {
     let (mut h, _, _) = sample("sleep 30");
     let started = Instant::now();
-    h.send(Msg::Run(Operation::Clean { older_than_days: Some(30) }));
+    h.send(Msg::Run(Operation::Clean { older_than_days: Some(30), confirmed: None }));
     std::thread::sleep(Duration::from_millis(100));
     h.send(Msg::StopJob);
     settle(&mut h, |a| a.job.as_ref().is_some_and(|j| j.outcome.is_some()));
@@ -516,7 +516,10 @@ fn going_back_and_cleaning_up_ask_first() {
     h.send(Msg::CleanUp);
     assert!(has(&h, w, "Clean up the store?"));
     assert!(click_last(&mut h, w, "Clean up"));
-    assert_eq!(ran.lock().unwrap().last(), Some(&Operation::Clean { older_than_days: Some(90) }));
+    assert_eq!(
+        ran.lock().unwrap().last(),
+        Some(&Operation::Clean { older_than_days: Some(90), confirmed: Some(vec![]) })
+    );
 }
 
 /// A keyboard-only person's Return on Clean Up…, held: it asks, and its
@@ -550,7 +553,10 @@ fn a_return_held_on_clean_up_asks_and_cleans_nothing() {
     assert!(has(&h, w, "Clean up the store?"), "the alert still asks");
     h.key_up(w, enter, Modifiers::NONE);
     h.named(w, NamedKey::Enter, Modifiers::NONE);
-    assert_eq!(ran.lock().unwrap().as_slice(), [Operation::Clean { older_than_days: Some(90) }]);
+    assert_eq!(
+        ran.lock().unwrap().as_slice(),
+        [Operation::Clean { older_than_days: Some(90), confirmed: Some(vec![]) }]
+    );
 }
 
 #[test]
@@ -664,14 +670,26 @@ fn the_heaviest_can_be_grouped_by_app() {
 
 #[test]
 fn cleaning_up_says_what_comes_back() {
-    let (mut h, w, _) = sample(WORKS);
+    let (mut h, w, ran) = sample(WORKS);
     h.send(Msg::Show(Page::Storage));
     h.send(Msg::Older(0));
     assert!(h.texts(w).iter().any(|t| t.contains("Frees about 15 GB on disk") && t.contains("generation 24")));
-    h.send(Msg::Older(1));
-    assert!(h.texts(w).iter().any(|t| t.contains("No generation is old enough")));
     h.send(Msg::CleanUp);
-    assert!(h.texts(w).iter().any(|t| t.contains("none is old enough") && t.contains("About 13 GB comes back")));
+    assert!(h.texts(w).iter().any(|t| t.contains("generation 24") && t.contains("About 15 GB comes back")));
+    assert!(click_last(&mut h, w, "Clean up"));
+    assert_eq!(ran.lock().unwrap()[0].helper_args(None), ["clean", "--older-than-days", "7", "--confirmed", "24"]);
+}
+
+#[test]
+fn cleaning_up_confirms_an_empty_generation_list() {
+    let (mut h, w, ran) = sample(WORKS);
+    h.send(Msg::Show(Page::Storage));
+    h.send(Msg::Older(1));
+    assert!(h.texts(w).iter().any(|t| t.contains("All generations will be kept")));
+    h.send(Msg::CleanUp);
+    assert!(h.texts(w).iter().any(|t| t.contains("keep all generations") && t.contains("About 13 GB comes back")));
+    assert!(click_last(&mut h, w, "Clean up"));
+    assert_eq!(ran.lock().unwrap()[0].helper_args(None), ["clean", "--older-than-days", "30", "--confirmed"]);
 }
 
 #[test]

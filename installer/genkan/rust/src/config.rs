@@ -99,7 +99,15 @@ pub fn configuration(request: &InstallPlan, ids: &Identities) -> Result<String> 
     let q = nix_string;
     let boot = match request.firmware() {
         Firmware::Uefi => "boot.loader.systemd-boot.enable = true;\n  boot.loader.efi.canTouchEfiVariables = true;".into(),
-        Firmware::Bios => format!("boot.loader.grub.enable = true;\n  boot.loader.grub.device = {};\n  boot.loader.grub.useOSProber = false;", q(&request.disk().path)),
+        Firmware::Bios => {
+            // A kernel disk name can be reassigned before the next update.
+            let target = if request.filesystem() == crate::Filesystem::Xfs && !request.encrypt() {
+                "calamares.grubOnBootDisk = true;".into()
+            } else {
+                format!("boot.loader.grub.device = {};", q(&request.disk().path))
+            };
+            format!("boot.loader.grub.enable = true;\n  {target}\n  boot.loader.grub.useOSProber = false;")
+        }
     };
     let kernel = match settings.kernel {
         Kernel::Latest => "  boot.kernelPackages = pkgs.linuxPackages_latest;\n",

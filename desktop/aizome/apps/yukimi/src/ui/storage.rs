@@ -114,10 +114,7 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     let days = [Some(7), Some(30), Some(90), None][app.older.min(3)];
     let frees = match (app.model.freeable.as_deref(), days) {
         (Some(f), Some(days)) => match f.older(days) {
-            (&[], _) => format!(
-                "Frees about {} on disk, what nothing needs now. No generation is old enough to go.",
-                human_size(f.garbage)
-            ),
+            (&[], _) => format!("Frees about {} on disk. All generations will be kept.", human_size(f.garbage)),
             (numbers, extra) => format!(
                 "Frees about {} on disk: {} nothing needs now, and {} that deleting {} lets go.",
                 human_size(f.garbage + extra),
@@ -152,11 +149,9 @@ pub fn page(app: &Yukimi) -> Element<Msg> {
     let clean = column![
         caption("Clean up"),
         text(
-            "Deleting old generations lets go of what only they have; collecting garbage removes everything nothing \
-             needs, and only then does the space come back. Clean Up keeps the generation selected for the next \
-             start and the one in use at the cutoff; the running system and the one this computer started with \
-             keep their files until the next start, even if their generations go. To choose which generations go, \
-             one or several, select them in History."
+            "Clean Up keeps the running generation, the one this computer started with, the one selected for the \
+             next start and the last generation before the cutoff. It collects garbage after deleting older \
+             generations to free space on disk. To choose which generations to delete, select them in History."
         )
         .wrap()
         .size(12.0)
