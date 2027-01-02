@@ -1,12 +1,12 @@
 # Source identities for measured SHM implementation stages
 
 These names identify source payloads, not review outcomes or moving branch
-heads. The Parent snapshots, Leaf traversal, Attachment lifetimes, Validated commits
-and Applied trees
+heads. The Parent snapshots, Leaf traversal, Attachment lifetimes, Validated commits,
+Applied trees and Borrowed surface keys
 measurements are preserved prior stages of
 [PR #604](https://github.com/bitemyapp/sekka/pull/604).
 A later correctness change does not retroactively qualify any prior payload.
-This reconstruction record covers the eight measured source payloads listed here;
+This reconstruction record covers the nine measured source payloads listed here;
 the 1 January comparisons retain their original provenance in `shm.md`.
 
 | Implementation / snapshot | Historical revision and PR context | Measurements | Source inventory |
@@ -19,6 +19,7 @@ the 1 January comparisons retain their original provenance in `shm.md`.
 | Validated commits | [`3fd2b2eff582662c68783b5719e46248a3ec31ce`](https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce) | [72 observations](validated-commits.tsv), `successor`; [mapping captures](validated-commits-mappings.md), `validated` | [Tree inventory](sources/validated-commits-tree.txt.gz), [recorded Aizome manifest](sources/validated-commits-aizome.sha256) |
 | Applied trees | [`52e9a884f3baef1ae466f64700137c2f65ada745`](https://github.com/bitemyapp/sekka/pull/604/commits/52e9a884f3baef1ae466f64700137c2f65ada745) | [72 observations](applied-trees.tsv), `successor` | [Tree inventory](sources/applied-trees-tree.txt.gz), [recorded Aizome manifest](sources/applied-trees-aizome.sha256) |
 | Borrowed surface keys | [`09174ba15ba162aa5d3e0b9de654ac8b69f61045`](https://github.com/bitemyapp/sekka/pull/604/commits/09174ba15ba162aa5d3e0b9de654ac8b69f61045) | [72 observations](surface-keys.tsv), `successor` | [Tree inventory](sources/surface-keys-tree.txt.gz), [recorded Aizome manifest](sources/surface-keys-aizome.sha256) |
+| Rejected attachments | [`81a21f63af3372e9a844c29cde669a9d9090ece9`](https://github.com/bitemyapp/sekka/pull/604/commits/81a21f63af3372e9a844c29cde669a9d9090ece9) | [72 observations](rejected-attachments.tsv), `successor` | [Tree inventory](sources/rejected-attachments-tree.txt.gz), [recorded Aizome manifest](sources/rejected-attachments-aizome.sha256) |
 
 The Leaf traversal evidence was first recorded in documentation revision
 [`e149a3a239fe2548827b3677321d8ec55de00a3d`](https://github.com/bitemyapp/sekka/pull/604/commits/e149a3a239fe2548827b3677321d8ec55de00a3d).
@@ -68,6 +69,7 @@ The SHA-256 digests of the **decompressed inventory contents** are:
 | Validated commits | `9f49a244cbda222acfad492aa146cbe2ae1b356e94fe2bbca76a01807d7ad882` |
 | Applied trees | `49a24098618e2c37484185ddf7697326657f5a1f12d5365b91cc6de80531415e` |
 | Borrowed surface keys | `f69a91aab93500d143123aa2badb81bbbde9c352967ea745670f884c5b174d11` |
+| Rejected attachments | `e2c6b7c0e22bbeeb5009e2a53be3bc4a62073805670ceb50ba2a053ad0d3bebe` |
 
 [SHA256SUMS](sources/SHA256SUMS) also binds the exported files' actual bytes.
 Reproduce an inventory from an identified Git tree using:
@@ -234,3 +236,30 @@ After a squash merge, compare the published tree's declared inventory
 with Borrowed surface keys before replaying. Equal contents, modes and symlink
 blobs identify this payload independently of commit ID or ancestry; evidence
 and public-page figures are validated separately outside that domain.
+
+## Rejected-attachments reconstruction anchor
+
+The Rejected attachments stage retires explicit points owned by a replaced
+attachment even when the incoming commit is rejected, and uses Smithay's surface
+liveness tracker during orphan cleanup. Its frozen source is the full PR-linked revision
+above. The 280,526-byte Aizome manifest has SHA-256
+`97e39e03e51e606cc45789c253f03bca9fbd0e94dbbf4006714ecdd2cabf8e40`.
+
+The [direct bridge to Borrowed surface keys](sources/rejected-to-surface-keys.patch.gz)
+adds this measured source to the existing eight-payload chain. The
+[complete replay record](sources/rejected-reconstruction.log) verifies all nine
+measured/baseline inventories and every recorded Aizome manifest without
+historical commit objects or any newly created commit. No intervening unmeasured
+source payload, compiler, compositor or benchmark is used during that replay.
+
+The [replay helper](reconstruct-sources.py) also recognizes this inventory and
+restores the entire chain. Its [fresh validation receipt](rejected-attachments-validation.txt)
+records default and optimized-Python replays, owned poisoned-Git-environment
+controls, and failing hash/tree controls under `python -O`. Source and identity
+verifiers use explicit failures and raw symlink-target equality; their positive
+and owned negative controls are recorded in the same receipt.
+
+After a squash merge, compare the published tree's declared inventory with
+Rejected attachments before replaying. Equal contents, executable modes and
+symlink blobs establish source equivalence independently of commit ID or parent
+history. Evidence and public-page figures remain outside this source domain.

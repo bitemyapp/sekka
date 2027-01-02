@@ -69,6 +69,11 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
     subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
     git("init", "--quiet", "--object-format=sha1", "--template=")
     git("add", "--force", ".")
+    newest = records / "rejected-attachments-tree.txt.gz"
+    starts_with_rejected = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
+    if starts_with_rejected:
+        verify("rejected-attachments")
+        apply("rejected-to-surface-keys.patch.gz")
     newest = records / "surface-keys-tree.txt.gz"
     starts_with_keys = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
     if starts_with_keys:
@@ -92,5 +97,5 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
         verify(target)
     if git("rev-list", "--all").strip():
         raise RuntimeError("replay unexpectedly contains commits")
-count = "eight" if starts_with_keys else "seven"
+count = "nine" if starts_with_rejected else "eight" if starts_with_keys else "seven"
 print(f"all {count} measured/baseline payloads restored; no historical objects or commits used")

@@ -1,0 +1,164 @@
+Rejected-attachments verification controls, 2 January 2027 UTC
+Measured source: 81a21f63af3372e9a844c29cde669a9d9090ece9
+
+All commands ran through ssh wx-workstation after the measured lock window.
+Replay command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-rejected-attachments.TYyKIWlW/validate-replay.py /tmp/sekka-604-rejected-attachments.TYyKIWlW
+
+PASS: default, python -O, poisoned Git environment; hash/tree failures stay closed under -O; outside owned repository, index and refs unchanged.
+
+Replay code/input SHA-256 identities:
+{
+  "reconstruct-sources.py": "c752dd83cf50f022a078ea2848af7ea50f6a46ad4d71496d1d55613ee5e1a3ba",
+  "source.tar": "acc866a585d0a14b9ffcd476fa06d871424c19d89e243d83663972af2b51ed51",
+  "SHA256SUMS": "2e8bf7aab53b11abbde7b6fd2f26dbb04996a5bbf23e5ea6d2288f77f0bbe224",
+  "validate-replay.py": "1eb15219848105f9ec2ce1ad2614ad0adc70d1d92a4ed61f203ccbe272d8e005"
+}
+
+Exact child commands, selected Git environment and exit statuses:
+[
+  {
+    "name": "default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-rejected-attachments.TYyKIWlW/reconstruct-sources.py /tmp/sekka-604-rejected-attachments.TYyKIWlW/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/reconstruct-sources.py /tmp/sekka-604-rejected-attachments.TYyKIWlW/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/reconstruct-sources.py /tmp/sekka-604-rejected-attachments.TYyKIWlW/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.ylsu76to/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.ylsu76to/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "invalid-record-hash",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.ylsu76to/invalid-record-hash/reconstruct-sources.py /tmp/sekka-604-rejected-attachments.TYyKIWlW/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "invalid-tree-inventory",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.ylsu76to/invalid-tree-inventory/reconstruct-sources.py /tmp/sekka-604-rejected-attachments.TYyKIWlW/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  }
+]
+
+Outside owned repository/index/refs snapshots:
+82aff3f4d749709b6a32954da8bc0bfd429d3522943cd0aa4a32b73b4e33b308  outside-before.json
+82aff3f4d749709b6a32954da8bc0bfd429d3522943cd0aa4a32b73b4e33b308  outside-after.json
+e56d259ee3a5400a65ef83a2bb5cfeb80105caac1f5413778d279a4125f976db  outside-refs-before.txt
+e56d259ee3a5400a65ef83a2bb5cfeb80105caac1f5413778d279a4125f976db  outside-refs-after.txt
+
+All three successful replay stdout receipts are byte-identical to the
+recorded complete nine-payload replay. Before/after outside file/mode and
+refs snapshots were byte-identical. All poisoned paths were disposable and
+owned controls; no external user repository or index was used.
+
+Source/artifact verification helper command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-rejected-attachments.TYyKIWlW/validate-published-helpers.py /tmp/sekka-604-rejected-attachments.TYyKIWlW
+
+PASS: new hardened published helpers reproduce the original 17-identity TSVs and all 5,975-source receipts under default Python and -O. Owned changed-source, raw-symlink-alias and multiple-driver controls fail closed under -O. Original executed versions remain unchanged in durable stage bundles.
+
+Executed/published helper and runner SHA-256 identities:
+{
+  "published/rejected-attachments-record-identities.py": "7e1dea9f99abe3563fd04ba701c58586e97b2c8c39be23d08cc9c5b4e74d4c44",
+  "original-executed/rejected-attachments-record-identities.py": "7e1dea9f99abe3563fd04ba701c58586e97b2c8c39be23d08cc9c5b4e74d4c44",
+  "published/rejected-attachments-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/rejected-attachments-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "validation-runner": "65b8f5599e3c0c51827af8798bf8dbf394cabfc8aa4e9310e0130fddad3fc103"
+}
+
+Exact child argv and exit statuses:
+[
+  {
+    "name": "rejected-attachments-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-record-identities.py /tmp/sekka-604-rejected-attachments.TYyKIWlW",
+    "exit": 0
+  },
+  {
+    "name": "rejected-attachments-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-verify-source.py /tmp/sekka-604-rejected-attachments.TYyKIWlW",
+    "exit": 0
+  },
+  {
+    "name": "rejected-attachments-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-record-identities.py /tmp/sekka-604-rejected-attachments.TYyKIWlW",
+    "exit": 0
+  },
+  {
+    "name": "rejected-attachments-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-verify-source.py /tmp/sekka-604-rejected-attachments.TYyKIWlW",
+    "exit": 0
+  },
+  {
+    "name": "rejected-attachments-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-verify-source.py /tmp/sekka-published-helper-controls.1ztsymzs/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "rejected-attachments-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-verify-source.py /tmp/sekka-published-helper-controls.1ztsymzs/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "rejected-attachments-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-rejected-attachments.TYyKIWlW/verification-helpers/rejected-attachments-record-identities.py /tmp/sekka-published-helper-controls.1ztsymzs/multiple-drivers",
+    "exit": 1
+  }
+]
+
+Additional executed recipe code SHA-256 identities:
+3feb8080ea13a2cad14b9e23db6f3d3ff0588c12b575a4a420c10d47d008a6a8  prepare.sh
+8a277920b805eecd7db79f127716d71c2693851d837c6e563192424eb49c8f4a  measure.sh
+7cbae392f0cd4d90a530fd75a376beae8bb047d41b7bdf3bb5e0de6c9b824c7f  check-baselines.py
+b2835451f6ebdceb66b5d4701140e2cb1fd530f202f835d698188bc27747b634  summarize.py
+
+Source verifiers compare raw os.readlink targets, executable modes, regular
+file bytes and the complete filename set. Artifact recording requires one
+protocol driver. All checks use explicit failures and remain active under
+python -O. Published source/artifact verifiers match the originally executed
+code in this stage; the default/-O results reproduce all 17 identities and
+all 5,975 source files/symlinks without changes.
+
+Full stdout/stderr, outside owned-state snapshots, commands, runner code
+and original measured inputs remain in the durable PR #604 final-performance/
+rejected-attachments bundle under helper-validation and verification-helpers.

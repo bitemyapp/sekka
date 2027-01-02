@@ -253,44 +253,44 @@ struct ShmStage {
 }
 
 const SHM_STAGE: ShmStage = ShmStage {
-    name: "Borrowed surface keys",
-    revision: "09174ba15ba162aa5d3e0b9de654ac8b69f61045",
-    section: "borrowed-surface-keys",
+    name: "Rejected attachments",
+    revision: "81a21f63af3372e9a844c29cde669a9d9090ece9",
+    section: "rejected-attachments",
 };
 
 fn shm_buffers() -> String {
     let stage = SHM_STAGE.name;
-    let gles_note = format!("{}; range 8.987–9.128 µs/child; 2,048 releases", &SHM_STAGE.revision[..8]);
+    let gles_note = format!("{}; range 9.026–9.117 µs/child; 2,048 releases", &SHM_STAGE.revision[..8]);
     let gles = [
-        other("Main snapshot", 9.183351516723633, "ede121c1; range 9.141–9.250 µs/child; 262,144 releases"),
-        other("PR #600", 9.559795379638672, "a8c13206; range 9.495–9.660 µs/child; 262,144 releases"),
-        ours(stage, 9.065668106079102, &gles_note),
+        other("Main snapshot", 9.239221572875977, "ede121c1; range 9.137–9.887 µs/child; 262,144 releases"),
+        other("PR #600", 9.553714752197266, "a8c13206; range 9.485–9.670 µs/child; 262,144 releases"),
+        ours(stage, 9.061426162719727, &gles_note),
     ];
     let pixman = [
-        other("Main snapshot", 2.366331100463867, "range 2.347–2.394 µs/child; buffer still in use at timing's end"),
-        other("PR #600", 2.322824478149414, "range 2.313–2.342 µs/child; buffer still in use at timing's end"),
-        ours(stage, 2.329648971557617, "range 2.321–2.333 µs/child; buffer still in use at timing's end"),
+        other("Main snapshot", 2.3701858520507812, "range 2.359–2.890 µs/child; buffer still in use at timing's end"),
+        other("PR #600", 2.3301849365234375, "range 2.320–2.342 µs/child; buffer still in use at timing's end"),
+        ours(stage, 2.32659912109375, "range 2.302–2.865 µs/child; buffer still in use at timing's end"),
     ];
     format!(
         r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
-<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage borrows surface keys for applied-descendant coverage lookups, avoiding a weak backend clone/drop at each covered node. It retains Applied trees' callback, role-identity and transaction-wake behavior. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
+<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage retires explicit points owned by a replaced attachment even when the incoming commit is rejected, and uses Smithay's surface liveness tracker during orphan cleanup. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
 <div class="charts">{gles}{pixman}</div>
-<p>Median compositor CPU per child was 1.3% below Main snapshot and 5.2% below PR #600 on GLES. Pixman was 1.6% below Main snapshot and 0.3% above PR #600. The current GLES range lay below both baselines; Pixman's range overlapped PR #600. The measurement includes parent commits, dispatch and redraws: Pixman drew a median of 40 frames during the current stage's interval, against 41 and 40.5 on the baselines, so it cannot isolate release accounting or borrowed lookups. Prior stages and their own results remain available.</p>
-<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below each baseline; Pixman was 0.1% above Main snapshot and 0.5% below PR #600. Observed ranges overlapped both baselines. GLES frame-rate medians rounded to 59.2 frames/s for every build. Pixman medians rounded to 57.0 for Main snapshot and {stage}, and 56.9 for PR #600. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<p>Median compositor CPU per child was 1.9% below Main snapshot and 5.2% below PR #600 on GLES. Pixman was 1.8% below Main snapshot and 0.2% below PR #600. The current GLES range lay below both baselines; Pixman's range overlapped both. The high current Pixman observation was 2.865 µs/child with 49 rendered frames; Main snapshot's high was 2.890 µs/child with 50 frames. Those observations remain in the data. The measurement includes parent commits, dispatch and redraws: Pixman drew a median of 40 frames during the current stage's interval, against 41 on both baselines, so it cannot isolate release accounting. These SHM workloads do not exercise rejected explicit-sync commits. Prior stages and their own results remain available.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 1.3% above Main snapshot and 0.7% below PR #600; Pixman was 0.3% above Main snapshot and 0.3% below PR #600. Observed ranges overlapped both baselines. GLES frame-rate medians rounded to 59.2 frames/s for every build. Pixman medians rounded to 57.0 for Main snapshot and {stage}, and 56.9 for PR #600. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
 <div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
-<tr><th scope="row">Main snapshot</th><td>270.0</td><td>109.8</td><td>234.3</td><td>75.1</td></tr>
-<tr><th scope="row">PR #600</th><td>269.5</td><td>109.6</td><td>233.9</td><td>74.6</td></tr>
-<tr class="ours"><th scope="row">{stage}</th><td>270.0</td><td>110.0</td><td>234.6</td><td>75.3</td></tr>
+<tr><th scope="row">Main snapshot</th><td>269.9</td><td>109.8</td><td>234.1</td><td>75.0</td></tr>
+<tr><th scope="row">PR #600</th><td>269.5</td><td>109.6</td><td>233.7</td><td>74.5</td></tr>
+<tr class="ours"><th scope="row">{stage}</th><td>269.9</td><td>110.1</td><td>234.4</td><td>75.2</td></tr>
 </tbody></table></div>
-<p>Current combined-PSS medians differed from either baseline by at most 0.755 MiB (the largest unrounded difference was 0.75439453125 MiB). GLES shared was 0.30 MiB above Main snapshot and 0.68 MiB above PR #600, with a current range of 233.87–237.55 MiB. One current trial reached that high end, above the baseline maxima of 235.14 and 234.85 MiB; it remains in the data and no mapping cause is established. The sub-MiB median gap did not warrant another mapping capture set. Historical matched mapping captures belong to their own production sources and do not identify this run's uncaptured mappings. All measured stages and unfavorable observations remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
+<p>Current combined-PSS medians differed from either baseline by at most 0.795 MiB (the largest unrounded difference was 0.794921875 MiB). GLES shared was 0.36 MiB above Main snapshot and 0.79 MiB above PR #600, with a current range of 233.82–234.71 MiB. The sub-MiB median gap did not warrant another mapping capture set. Historical matched mapping captures belong to their own production sources and do not identify this run's uncaptured mappings. All measured stages and unfavorable observations remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
 <p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with common clients and matching optimized bin-only builds. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
         gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 3, &gles,
             "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."),
         pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 3, &pixman,
-            &format!("{stage} varied from 2.321 to 2.333 µs/child, overlapping PR #600's 2.313–2.342. Its median was 0.3% higher. Rendered frame counts also differed.")),
+            &format!("{stage} varied from 2.302 to 2.865 µs/child, overlapping both baselines. The high current 49-frame observation is retained; Main snapshot also reached 50 frames.")),
         revision = SHM_STAGE.revision,
         doc = doc(&format!("shm.md#{}", SHM_STAGE.section), "Full results, identities and reproduction commands."),
-        earlier = doc("shm.md#applied-trees", "Prior stages and matched mapping captures."),
+        earlier = doc("shm.md#borrowed-surface-keys", "Prior stages and matched mapping captures."),
         sources = doc("data/shm/sources.md", "Implementation-stage source identities and reconstruction records."),
     )
 }

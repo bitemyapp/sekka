@@ -1,6 +1,115 @@
 # SHM buffer release costs in Aizome
 
-## Borrowed surface keys
+## Rejected attachments
+
+This stage retires explicit points owned by a replaced attachment even
+when the incoming commit is rejected, and uses Smithay's surface liveness
+tracker during orphan cleanup. Its frozen production source is
+[81a21f63af3372e9a844c29cde669a9d9090ece9](https://github.com/bitemyapp/sekka/pull/604/commits/81a21f63af3372e9a844c29cde669a9d9090ece9).
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify this payload after a squash merge without assuming main ancestry.
+
+The [72 observations](data/shm/rejected-attachments.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. All six immutable bin-only baseline ELFs and
+the main animation client passed the
+[reuse checksum check](data/shm/rejected-attachments-baseline-reuse.tsv). The current
+compositor and separate timing driver were rebuilt from this exact runtime
+using separate production/driver caches. The preceding 09174ba1 selected
+ELFs were archived and verified before reusing those caches. All three
+measured compositor/core/logic sets were freshly copied with reflink
+disabled. Coordinated builds/tests were paused;
+[SMT siblings](data/shm/rejected-attachments-cpu.tsv) averaged 0.04% busy.
+
+All 17 source/artifact identities, all 5,975 extracted source files and
+symlinks, and compiler/environment hashes stayed unchanged after timing.
+The [run record](data/shm/rejected-attachments-run.txt),
+[compiler receipt](data/shm/rejected-attachments-compiler.txt) and
+[artifact identities](data/shm/rejected-attachments-identities.tsv) retain the
+commands and hashes. Workload and order scripts were unchanged. All prior
+measurements, including Borrowed surface keys, remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 840 (834–854) | 493 (491–504) | 252.1 (252.0–252.3) | 17.9 (17.7–18.0) | 19.8 |
+| GLES | PR #600 | 59.2 | 856 (850–864) | 489 (460–510) | 251.6 (251.6–251.7) | 17.8 (17.6–18.1) | 19.8 |
+| GLES | Rejected attachments | 59.2 | 850 (842–856) | 492 (488–504) | 252.1 (252.0–252.3) | 17.9 (17.6–18.1) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 923 (917–933) | 1801 (1780–1819) | 82.2 (82.1–82.3) | 27.6 (27.5–27.8) | 39.6 |
+| Pixman | PR #600 | 56.9 | 929 (909–937) | 1802 (1782–1815) | 81.7 (81.6–81.9) | 27.8 (27.5–28.0) | 39.6 |
+| Pixman | Rejected attachments | 57.0 | 926 (921–931) | 1806 (1798–1820) | 82.4 (82.2–82.4) | 27.7 (27.5–28.0) | 39.6 |
+
+GLES compositor CPU medians were 1.3% above Main snapshot and
+0.7% below PR #600. Pixman was 0.3% above Main snapshot and
+0.3% below PR #600. The current CPU range overlapped
+both baselines on GLES and both baselines on Pixman.
+Shared pixel storage stayed at one 19.8 MiB image on GLES and two on
+Pixman. Frame counts, timing and process clocks remain in the raw record.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.239 (9.137–9.887) | 0.833 (0.817–0.883) | 218.1 (217.7–218.2) | 16.0 (16.0–16.1) | 234.1 |
+| GLES | PR #600 | 262,144 | 9.554 (9.485–9.670) | 0.829 (0.826–0.842) | 217.6 (217.4–218.0) | 16.0 (15.9–16.1) | 233.7 |
+| GLES | Rejected attachments | 2,048 | 9.061 (9.026–9.117) | 0.563 (0.550–0.572) | 218.5 (217.8–218.7) | 16.0 (15.9–16.1) | 234.4 |
+| Pixman | Main snapshot | 0 | 2.370 (2.359–2.890) | 0.450 (0.447–0.543) | 59.0 (58.8–59.1) | 16.0 (15.9–16.1) | 75.0 |
+| Pixman | PR #600 | 0 | 2.330 (2.320–2.342) | 0.453 (0.451–0.455) | 58.5 (58.5–58.6) | 16.0 (15.9–16.1) | 74.5 |
+| Pixman | Rejected attachments | 0 | 2.327 (2.302–2.865) | 0.454 (0.448–0.559) | 59.2 (59.2–59.3) | 16.0 (16.0–16.0) | 75.2 |
+
+Median compositor CPU per child was 1.9% below Main snapshot and
+5.2% below PR #600 on GLES, and 1.8% below Main snapshot and
+0.2% below PR #600 on Pixman. The current CPU range overlapped
+neither baseline on GLES and both baselines on Pixman.
+These are whole-workload observations, including parent commits, dispatch
+and redraws; they do not isolate release accounting. These SHM workloads
+do not exercise the rejected explicit-sync commit path.
+
+The highest current Pixman observation was 2.865 µs/child with 49 rendered
+frames; Main snapshot's high was 2.890 µs/child with 50 frames. Main
+snapshot's GLES high was 9.887 µs/child with 146 frames. All observations
+remain in the raw data and the medians and ranges above.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Rendered frames at the median and observed range were:
+
+| Renderer | Main snapshot | PR #600 | Rejected attachments |
+|---|---:|---:|---:|
+| GLES | 137 (137–146) | 137 (137–137) | 137 (137–137) |
+| Pixman | 41 (41–50) | 41 (40–41) | 40 (40–49) |
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Rejected attachments |
+|---|---:|---:|---:|
+| GLES fullscreen | 269.92 (269.82–270.14) | 269.49 (269.22–269.69) | 269.94 (269.85–270.31) |
+| GLES shared | 234.08 (233.82–234.21) | 233.65 (233.44–233.88) | 234.45 (233.82–234.71) |
+| Pixman fullscreen | 109.78 (109.70–110.06) | 109.62 (109.18–109.82) | 110.11 (109.82–110.38) |
+| Pixman shared | 74.96 (74.75–75.11) | 74.53 (74.48–74.67) | 75.17 (75.12–75.34) |
+
+Current combined-PSS medians differed from either baseline by at most
+0.795 MiB (the largest unrounded difference was 0.794921875 MiB).
+GLES shared was 0.36 MiB above Main snapshot and 0.79 MiB above
+PR #600; its current range was 233.82–234.71 MiB. There was no large median
+gap warranting another mapping capture set.
+These resident snapshots include library and device mappings; prior
+matched mapping captures below belong to their own production sources and
+do not identify this run's uncaptured mappings. Peak memory, VRAM,
+position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
+<a id="borrowed-surface-keys"></a>
+
+## Borrowed-surface-keys stage (prior measurement)
 
 This stage uses a temporary borrowed surface key to look up applied
 descendant coverage, avoiding a weak backend clone/drop at each covered
@@ -748,8 +857,9 @@ and [Leaf traversal](data/shm/leaf-traversal-cpu.tsv) runs averaged 0.03% and 0.
 [Attachment lifetimes](data/shm/attachment-lifetimes-cpu.tsv) and
 [Validated commits](data/shm/validated-commits-cpu.tsv) each averaged 0.03%,
 as did [Applied trees](data/shm/applied-trees-cpu.tsv) and
-[Borrowed surface keys](data/shm/surface-keys-cpu.tsv), with coordinated
-builds and tests paused. These files give changes in the first eight CPU
+[Borrowed surface keys](data/shm/surface-keys-cpu.tsv).
+[Rejected attachments](data/shm/rejected-attachments-cpu.tsv) averaged 0.04%,
+with coordinated builds and tests paused. These files give changes in the first eight CPU
 counters from `/proc/stat` across each run. Busy excludes idle and I/O
 wait.
 
@@ -788,11 +898,12 @@ outside this measurement.
 
 ## Reproducing
 
-The current [Borrowed surface keys run record](data/shm/surface-keys-run.txt)
+The current [Rejected attachments run record](data/shm/rejected-attachments-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its
 [source inventory and reconstruction chain](data/shm/sources.md) identify
 the payload after a squash merge. The
+[Borrowed surface keys](data/shm/surface-keys-run.txt),
 [Applied trees](data/shm/applied-trees-run.txt),
 [Validated commits](data/shm/validated-commits-run.txt),
 [Attachment lifetimes](data/shm/attachment-lifetimes-run.txt),
