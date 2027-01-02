@@ -15,6 +15,7 @@ use aizome_theme::typeface;
 use crate::actions::Action;
 use crate::look::{self, Hue};
 use crate::systray::meters::{Reading, TRACK};
+use crate::systray::tips::{self, Tips};
 use crate::widgets::drawn::{Press, around, drawn, split};
 
 /// What the bar's elements say.
@@ -29,6 +30,9 @@ pub enum BarMsg {
     /// The pointer came over a title while a menu is open.
     Hover(Slot),
     DeskbarHover(bool),
+    /// The pointer came over the CPU and memory meters, or left them:
+    /// their tooltip's numbers are wanted as they change, or no longer.
+    MetersHover(bool),
     /// The notification line was clicked.
     Banner(u32),
     /// A Desk was right-clicked, at.
@@ -165,6 +169,8 @@ pub struct Tray {
     pub cup: Option<Cup>,
     pub cpu: bool,
     pub memory: bool,
+    /// What the widgets' tooltips tell beyond the above.
+    pub tips: Tips,
     /// Apps' status items (Steam, Discord…), in the order they came.
     pub items: Vec<TrayItem>,
 }
@@ -177,6 +183,8 @@ pub struct TrayItem {
     /// Its [`Slot::Item`].
     pub slot: u64,
     pub label: String,
+    /// Its tooltip: its label, and what the app's own adds to that.
+    pub tip: String,
     /// Its icon, `None` until one reads (a generic glyph shows).
     pub image: Option<look::Pic>,
     /// Changes with the icon.
@@ -284,6 +292,12 @@ pub struct ShareBadge {
     pub count: usize,
 }
 
+impl ShareBadge {
+    pub fn label(&self) -> String {
+        if self.count == 1 { "Sharing the screen".into() } else { format!("Sharing {} things", self.count) }
+    }
+}
+
 /// Everything the bar shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarModel {
@@ -297,6 +311,8 @@ pub struct BarModel {
     pub tray: Tray,
     pub meters: Reading,
     pub clock: String,
+    /// The day, in full: the clock's tooltip.
+    pub date: String,
     /// Compact apps control when folded or set to hide automatically.
     pub folded_apps: Option<usize>,
     pub deskbar_visible: bool,
@@ -565,42 +581,59 @@ fn desks(model: &BarModel) -> Element<BarMsg> {
     .into()
 }
 
-/// The CPU meter: a 3pt bar per core (up to eight), `green` at rest and
-/// `amber` when hot, on `line2` tracks 14pt tall.
-fn cpu_meter(m: &Reading) -> Element<BarMsg> {
-    let heights = m.bar_heights();
-    let hot = m.hot();
-    let n = heights.len().max(1);
-    let w = n as f64 * 4.0 - 1.0;
-    drawn(w, HEIGHT, (heights.clone(), hot.clone()), move |cx| {
+/// An element of the bar with its tooltip (if any), but not while the bar has
+/// something open: a tooltip would lie over it.
+fn tipped(el: impl Into<Element<BarMsg>>, model: &BarModel, tip: impl Into<String>) -> Element<BarMsg> {
+    let el = el.into();
+    let tip = tip.into();
+    if model.open.is_some() || tip.is_empty() { el } else { aizome_kit::tooltip(el, tip) }
+}
+
+/// The meters, those of them that show (`cpu`, `memory`): for the CPU a
+/// 3pt bar per core (up to eight), `green` at rest and `amber` when hot;
+/// for memory one 4pt bar in `blue`; all on `line2` tracks 14pt tall. One
+/// element, so the pointer needn't find a bar for the tooltip, which tells
+/// of both.
+fn meters(m: &Reading, cpu: bool, memory: bool) -> Element<BarMsg> {
+    let bars: Vec<(u8, bool)> = if cpu { m.bar_heights().into_iter().zip(m.hot()).collect() } else { Vec::new() };
+    let memory_height = memory.then(|| m.memory_height());
+    let (cpu_width, gap, memory_width) = meter_widths(m, cpu, memory);
+    let mut label = Vec::new();
+    if cpu {
+        label.push(format!("CPU {:.0}%", m.total));
+    }
+    if memory {
+        label.push(format!("Memory {:.0}%", m.memory));
+    }
+    drawn(cpu_width + gap + memory_width, HEIGHT, (bars.clone(), memory_height), move |cx| {
         let t = cx.theme();
         let top = ((HEIGHT - TRACK) / 2.0).round();
-        for (i, h) in heights.iter().enumerate() {
-            let x = i as f64 * 4.0;
-            cx.canvas.fill_rect(Rect::new(x, top, x + 3.0, top + TRACK), t.line2());
-            let c = if hot[i] { Hue::Amber.color(t) } else { Hue::Green.color(t) };
-            cx.canvas.fill_rect(Rect::new(x, top + TRACK - *h as f64, x + 3.0, top + TRACK), c);
+        let mut bar = |x: f64, w: f64, h: u8, c: aizome_kit::Color| {
+            cx.canvas.fill_rect(Rect::new(x, top, x + w, top + TRACK), t.line2());
+            cx.canvas.fill_rect(Rect::new(x, top + TRACK - f64::from(h), x + w, top + TRACK), c);
+        };
+        for (i, (h, hot)) in bars.iter().enumerate() {
+            bar(i as f64 * 4.0, 3.0, *h, if *hot { Hue::Amber.color(t) } else { Hue::Green.color(t) });
+        }
+        if let Some(h) = memory_height {
+            bar(cpu_width + gap, 4.0, h, Hue::Blue.color(t));
         }
     })
     .on_click(BarMsg::Run(Action::FocusApp { app_id: "org.aizome.Myaku".into() }))
-    .text(format!("CPU {:.0}%", m.total), SemanticRole::Meter)
-    .key("cpu")
+    .on_hover(BarMsg::MetersHover(true))
+    .on_leave(BarMsg::MetersHover(false))
+    .text(label.join(", "), SemanticRole::Meter)
+    .key("meters")
     .into()
 }
 
-/// The memory meter: one 4pt bar in `blue`.
-fn memory_meter(m: &Reading) -> Element<BarMsg> {
-    let h = m.memory_height();
-    drawn(4.0, HEIGHT, h, move |cx| {
-        let t = cx.theme();
-        let top = ((HEIGHT - TRACK) / 2.0).round();
-        cx.canvas.fill_rect(Rect::new(0.0, top, 4.0, top + TRACK), t.line2());
-        cx.canvas.fill_rect(Rect::new(0.0, top + TRACK - h as f64, 4.0, top + TRACK), Hue::Blue.color(t));
-    })
-    .on_click(BarMsg::Run(Action::FocusApp { app_id: "org.aizome.Myaku".into() }))
-    .text(format!("Memory {:.0}%", m.memory), SemanticRole::Meter)
-    .key("memory")
-    .into()
+/// The meters' widths: the CPU's, the gap between them, the memory's.
+fn meter_widths(m: &Reading, cpu: bool, memory: bool) -> (f64, f64, f64) {
+    (
+        if cpu { m.cores.len().max(1) as f64 * 4.0 - 1.0 } else { 0.0 },
+        if cpu && memory { 9.0 } else { 0.0 },
+        if memory { 4.0 } else { 0.0 },
+    )
 }
 
 /// A systray widget: its glyph (and the battery's percentage).
@@ -787,10 +820,7 @@ fn sharing(badge: &ShareBadge, open: bool) -> Element<BarMsg> {
     .fit(move |_| share_width(count))
     .on_press(|p: Press| BarMsg::Press(Slot::Sharing, p.rect))
     .overflow(2.0)
-    .text(
-        if count == 1 { "Sharing the screen".to_owned() } else { format!("Sharing {count} things") },
-        SemanticRole::Button,
-    )
+    .text(badge.label(), SemanticRole::Button)
     .key("sharing")
     .into()
 }
@@ -943,37 +973,35 @@ fn header(model: &BarModel) -> Element<BarMsg> {
     let mut items: Vec<Element<BarMsg>> = Vec::new();
     let tray = &model.tray;
     if let Some(s) = &model.sharing {
-        items.push(sharing(s, model.open == Some(Slot::Sharing)));
+        items.push(tipped(sharing(s, model.open == Some(Slot::Sharing)), model, s.label()));
     }
     if let Some(r) = &model.recording {
-        items.push(recording(r));
+        items.push(tipped(recording(r), model, if r.stopping { "Saving the recording" } else { "Stop recording" }));
     }
     if let Some(c) = tray.cup {
-        items.push(cup(c, open(TrayWidget::Awake)));
+        items.push(tipped(cup(c, open(TrayWidget::Awake)), model, c.label()));
     }
-    if tray.cpu {
-        items.push(cpu_meter(&model.meters));
-    }
-    if tray.memory {
-        items.push(memory_meter(&model.meters));
+    if tray.cpu || tray.memory {
+        let m = &model.meters;
+        items.push(tipped(meters(m, tray.cpu, tray.memory), model, m.tip(tray.cpu, tray.memory)));
     }
     // Folded, the Deskbar's control stands in for the widgets, unless it
     // follows a Deskbar at the left.
     if model.folded_apps.is_none() || model.deskbar_left {
         for item in &tray.items {
-            items.push(status_item(item, model.open == Some(Slot::Item(item.slot))));
+            items.push(tipped(status_item(item, model.open == Some(Slot::Item(item.slot))), model, item.tip.as_str()));
         }
+        // A widget's tooltip is its label until its service says more.
+        let mut widget = |w: TrayWidget, icon: Icon, text: Option<String>, label: String, tip: &str| {
+            let tip = if tip.is_empty() { label.clone() } else { tip.to_owned() };
+            items.push(tipped(tray_icon(w, icon, text, open(w), label), model, tip));
+        };
         if let Some(g) = tray.network {
-            items.push(tray_icon(TrayWidget::Network, g.icon(), None, open(TrayWidget::Network), "Network".into()));
+            widget(TrayWidget::Network, g.icon(), None, "Network".into(), &tray.tips.network);
         }
         if let Some((v, m)) = tray.sound {
-            items.push(tray_icon(
-                TrayWidget::Sound,
-                sound_icon(v, m),
-                None,
-                open(TrayWidget::Sound),
-                format!("Volume {:.0}%", v * 100.0),
-            ));
+            let tip = tips::sound(v, m, &tray.tips.output);
+            widget(TrayWidget::Sound, sound_icon(v, m), None, format!("Volume {:.0}%", v * 100.0), &tip);
         }
         if let Some((on, conn)) = tray.bluetooth {
             let icon = if !on {
@@ -983,32 +1011,27 @@ fn header(model: &BarModel) -> Element<BarMsg> {
             } else {
                 Icon::Bluetooth
             };
-            items.push(tray_icon(TrayWidget::Bluetooth, icon, None, open(TrayWidget::Bluetooth), "Bluetooth".into()));
+            widget(TrayWidget::Bluetooth, icon, None, "Bluetooth".into(), &tray.tips.bluetooth);
         }
         if let Some(b) = tray.display {
-            items.push(tray_icon(
-                TrayWidget::Display,
-                Icon::SunDim,
-                None,
-                open(TrayWidget::Display),
-                format!("Brightness {:.0}%", b * 100.0),
-            ));
+            widget(TrayWidget::Display, Icon::SunDim, None, format!("Brightness {:.0}%", b * 100.0), "");
         }
         if let Some((p, c)) = tray.battery {
-            items.push(tray_icon(
+            widget(
                 TrayWidget::Battery,
                 battery_icon(p, c),
                 battery_text(tray, p),
-                open(TrayWidget::Battery),
                 format!("Battery {p:.0}%"),
-            ));
+                &tray.tips.battery,
+            );
         }
     }
     if !model.deskbar_left {
         items.extend(deskbar_controls(model));
     }
     let left = row(items).spacing(9.0).align(Align::Center).height(HEIGHT).into();
-    let content = split(left, clock(&model.clock, open(TrayWidget::Clock)), model.header, 16.0, (11.0, 10.0));
+    let clock = tipped(clock(&model.clock, open(TrayWidget::Clock)), model, model.date.as_str());
+    let content = split(left, clock, model.header, 16.0, (11.0, 10.0));
     around(content, 0.0, aizome_kit::Size::ZERO, "header-edge", |cx| {
         let t = cx.theme();
         let b = cx.bounds();
@@ -1067,7 +1090,8 @@ pub fn view(model: &BarModel) -> Element<BarMsg> {
         items.push(header(model));
     } else {
         // Other outputs' bars keep the clock at their right.
-        items.push(aizome_kit::container(clock(&model.clock, false)).padding([0.0, 10.0]).into());
+        let clock = tipped(clock(&model.clock, false), model, model.date.as_str());
+        items.push(aizome_kit::container(clock).padding([0.0, 10.0]).into());
     }
     let bar = row(items).align(Align::Center).height(HEIGHT);
     let ground = drawn(0.0, HEIGHT, "bar-ground", |cx| {
@@ -1096,11 +1120,9 @@ pub fn header_width(t: &aizome_kit::Theme, m: &mut Measure, model: &BarModel) ->
     if tray.cup.is_some() {
         items.push(15.0);
     }
-    if tray.cpu {
-        items.push(model.meters.cores.len().max(1) as f64 * 4.0 - 1.0);
-    }
-    if tray.memory {
-        items.push(4.0);
+    if tray.cpu || tray.memory {
+        let (cpu, gap, memory) = meter_widths(&model.meters, tray.cpu, tray.memory);
+        items.push(cpu + gap + memory);
     }
     if model.folded_apps.is_none() || model.deskbar_left {
         items.extend(tray.items.iter().map(|_| ITEM));

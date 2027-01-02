@@ -28,7 +28,7 @@ use crate::launch::Launch;
 use crate::menubar::{BarModel, BarMsg, Slot, Tray, TrayWidget};
 use crate::menus::build;
 use crate::menus::model::Menu as ShellMenu;
-use crate::systray::meters::Reading;
+use crate::systray::meters::{Reading, Watch};
 use crate::wm::Wm;
 
 /// What the shell is told.
@@ -277,6 +277,10 @@ pub struct Shell {
     pub surfaces: HashMap<WindowKey, Surface>,
     pub deskbar: Option<WindowKey>,
     pub meters: Reading,
+    /// What the thread reading the meters and the shell share.
+    pub meter_watch: Arc<Watch>,
+    /// The bar whose meters the pointer is over.
+    meters_hovered: Option<WindowKey>,
     pub now: Local,
     pub renaming: Option<(u32, String)>,
     /// The bar holding the keyboard for that rename, when it had to ask
@@ -490,6 +494,8 @@ impl Shell {
             surfaces: HashMap::new(),
             deskbar: None,
             meters: Reading::default(),
+            meter_watch: Arc::default(),
+            meters_hovered: None,
             now: Local::now(),
             renaming: None,
             rename_keys: None,
@@ -792,6 +798,7 @@ impl Shell {
             tray: Tray { cup: self.cup(), ..self.tray.clone() },
             meters: self.meters.clone(),
             clock: self.now.bar_label(self.bar_cfg.clock, self.bar_cfg.clock_seconds, self.bar_cfg.clock_date),
+            date: format!("{} {}", self.now.date_label(), self.now.year),
             folded_apps: folded,
             deskbar_visible: self.deskbar_visible(),
             deskbar_auto_hide: self.deskbar_cfg.auto_hide,
@@ -809,6 +816,16 @@ impl Shell {
     fn bar(&mut self, win: WindowKey, msg: BarMsg, cx: &mut Cx<Msg>) {
         match msg {
             BarMsg::DeskbarHover(inside) => self.deskbar_hover(true, inside, cx),
+            BarMsg::MetersHover(inside) => {
+                self.meters_hovered = inside.then_some(win);
+                self.meter_watch.want(inside);
+                cx.skip_view_refresh();
+                // The readings no bar moved for, until now not shown.
+                if inside && let Some(r) = self.meter_watch.latest() {
+                    self.meters = r;
+                    cx.refresh_window(win);
+                }
+            }
             // A Desk double-clicked: the click gave this bar the keyboard.
             BarMsg::Run(Action::RenameDesk { index }) => self.rename_desk(index, Some(win), false, cx),
             BarMsg::Run(a) => self.run(a, cx),
@@ -1306,23 +1323,18 @@ impl Shell {
         }
         {
             let tx = tx.clone();
+            let watch = self.meter_watch.clone();
             std::thread::Builder::new()
                 .name("meters".into())
                 .spawn(move || {
                     let mut s = crate::systray::meters::Sampler::new();
                     // A first reading soon, then every two seconds.
                     std::thread::sleep(Duration::from_millis(250));
-                    // Only what changes the bars wakes the shell: an idle machine
-                    // doesn't redraw.
-                    let mut last = None;
+                    let mut gate = crate::systray::meters::Gate::default();
                     loop {
                         let r = s.read();
-                        let shown = (r.bar_heights(), r.hot(), r.memory_height());
-                        if last.as_ref() != Some(&shown) {
-                            last = Some(shown);
-                            if !tx.send(Msg::Meters(r)) {
-                                return;
-                            }
+                        if gate.passes(&r, &watch) && !tx.send(Msg::Meters(r)) {
+                            return;
                         }
                         std::thread::sleep(Duration::from_secs(2));
                     }
@@ -1863,6 +1875,12 @@ impl Program for Shell {
             Msg::Meters(r) => {
                 self.meters = r;
                 cx.skip_view_refresh();
+                // Meters that went from under the pointer (the settings
+                // hide them, their display went) don't say that it left.
+                let showing = self.tray.cpu || self.tray.memory;
+                if self.meters_hovered.take_if(|b| !showing || !self.surfaces.contains_key(b)).is_some() {
+                    self.meter_watch.want(false);
+                }
                 for screen in &self.screens {
                     if let Some(bar) = screen.bar {
                         cx.refresh_window(bar);

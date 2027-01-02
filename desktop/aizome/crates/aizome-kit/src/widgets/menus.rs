@@ -1438,6 +1438,10 @@ impl Widget for TooltipView {
         h.str(&self.text);
     }
 
+    fn text(&self) -> Option<&str> {
+        Some(&self.text)
+    }
+
     fn semantics(&self) -> Option<Semantics> {
         Some(Semantics { role: SemanticRole::Tooltip, label: Some(self.text.clone()), ..Default::default() })
     }

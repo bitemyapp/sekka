@@ -89,7 +89,10 @@ fn shown_tooltip_tracks_async_state_change_with_stationary_pointer() {
     let mut h = shown(Probe::default());
     let w = h.window();
     let before = picture(&mut h, "tooltip-shown-before");
+    let ids = popup_ids(&h);
     h.send(Msg::Changed);
+    assert_eq!(popup_ids(&h), ids, "in the window it has: another would blink");
+    assert!(h.platform.requested_sizes.contains_key(&ids[0]), "sized to its new words");
     assert!(h.texts(w).iter().any(|t| t == "Swap Off"));
     let after = picture(&mut h, "tooltip-shown-after");
     let expected = picture(&mut shown(Probe { active: true, ..Default::default() }), "tooltip-expected-current");

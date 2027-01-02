@@ -175,7 +175,12 @@ pub fn tray() -> Tray {
 }
 
 pub fn meters() -> Reading {
-    Reading { cores: vec![18.0, 71.0, 12.0, 25.0, 12.0, 20.0, 6.0, 12.0], memory: 38.0, total: 22.0 }
+    Reading {
+        cores: vec![18.0, 71.0, 12.0, 25.0, 12.0, 20.0, 6.0, 12.0],
+        memory: 38.0,
+        total: 22.0,
+        ..Reading::default()
+    }
 }
 
 pub fn appearance(day: bool) -> Appearance {

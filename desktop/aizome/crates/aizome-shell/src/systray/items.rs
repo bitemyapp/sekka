@@ -92,7 +92,12 @@ pub fn tray_items(items: &[StatusItem], lookup: Option<&IconLookup>, cache: &mut
                     image
                 }
             };
-            TrayItem { key: i.key.clone(), slot: slot_of(&i.key), label: i.label().to_owned(), image, sig }
+            let mut tip = super::tips::name(i.label());
+            let more = super::tips::name(&i.tooltip_title);
+            if !more.is_empty() && more != tip {
+                tip = format!("{tip}\n{more}");
+            }
+            TrayItem { key: i.key.clone(), slot: slot_of(&i.key), label: i.label().to_owned(), tip, image, sig }
         })
         .collect()
 }
