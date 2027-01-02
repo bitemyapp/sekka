@@ -1,0 +1,9 @@
+all source-record SHA-256 hashes match
+applied-trees: inventory and 2371 regular files match
+validated-commits: inventory and 2371 regular files match
+attachment-lifetimes: inventory and 2369 regular files match
+leaf-traversal: inventory and 2327 regular files match
+parent-snapshots: inventory and 2327 regular files match
+main-snapshot: inventory matches
+pr600: inventory matches
+all seven measured/baseline payloads restored; no historical objects or commits used

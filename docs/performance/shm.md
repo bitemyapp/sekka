@@ -1,6 +1,219 @@
 # SHM buffer release costs in Aizome
 
-## Validated commits
+## Borrowed surface keys
+
+This stage uses a temporary borrowed surface key to look up applied
+descendant coverage, avoiding a weak backend clone/drop at each covered
+node without adding stored metadata. It retains Applied trees' callback,
+role-identity and transaction-wake behavior. Its frozen production source is
+[09174ba15ba162aa5d3e0b9de654ac8b69f61045](https://github.com/bitemyapp/sekka/pull/604/commits/09174ba15ba162aa5d3e0b9de654ac8b69f61045).
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify this payload after a squash merge without assuming main ancestry.
+
+The [72 observations](data/shm/surface-keys.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. All six immutable bin-only baseline ELFs and
+the main animation client passed the
+[reuse checksum check](data/shm/surface-keys-baseline-reuse.tsv). The current
+compositor and separate timing driver were rebuilt from this exact runtime
+using separate production/driver caches. The preceding 52e9a884 selected
+ELFs were archived and verified before reusing those caches. All three
+measured compositor/core/logic sets were freshly copied with reflink
+disabled. Coordinated builds/tests were paused;
+[SMT siblings](data/shm/surface-keys-cpu.tsv) averaged 0.03% busy.
+
+All 17 source/artifact identities, all 5,949 extracted source files and
+symlinks, and compiler/environment hashes stayed unchanged after timing.
+The [run record](data/shm/surface-keys-run.txt),
+[compiler receipt](data/shm/surface-keys-compiler.txt) and
+[artifact identities](data/shm/surface-keys-identities.tsv) retain the
+commands and hashes. Workload and order scripts were unchanged. All prior
+measurements, including Applied trees and its modest CPU differences,
+remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 851 (840–867) | 502 (495–513) | 252.1 (251.9–252.3) | 17.9 (17.7–18.0) | 19.8 |
+| GLES | PR #600 | 59.2 | 851 (839–863) | 502 (486–512) | 251.7 (251.6–251.8) | 17.7 (17.4–17.9) | 19.8 |
+| GLES | Borrowed surface keys | 59.2 | 847 (841–864) | 501 (490–505) | 252.2 (252.0–252.5) | 17.8 (17.6–18.2) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 923 (912–935) | 1803 (1773–1811) | 82.2 (82.1–82.3) | 27.6 (27.5–28.0) | 39.6 |
+| Pixman | PR #600 | 56.9 | 929 (915–932) | 1815 (1797–1823) | 81.8 (81.7–81.9) | 27.7 (27.5–27.8) | 39.6 |
+| Pixman | Borrowed surface keys | 57.0 | 924 (922–925) | 1797 (1776–1808) | 82.3 (82.2–82.5) | 27.7 (27.6–27.8) | 39.6 |
+
+GLES compositor CPU medians were 0.5% below Main snapshot and
+0.5% below PR #600. Pixman was 0.1% above Main snapshot and
+0.5% below PR #600. The current CPU range overlapped
+both baselines on GLES and both baselines on Pixman.
+Shared pixel storage stayed at one 19.8 MiB image on GLES and two on
+Pixman. Frame counts, timing and process clocks remain in the raw record.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.183 (9.141–9.250) | 0.824 (0.816–0.834) | 218.2 (218.0–219.1) | 16.1 (16.0–16.2) | 234.3 |
+| GLES | PR #600 | 262,144 | 9.560 (9.495–9.660) | 0.828 (0.824–0.845) | 217.8 (217.6–218.8) | 16.1 (16.0–16.1) | 233.9 |
+| GLES | Borrowed surface keys | 2,048 | 9.066 (8.987–9.128) | 0.554 (0.550–0.566) | 218.6 (217.8–221.6) | 16.0 (16.0–16.1) | 234.6 |
+| Pixman | Main snapshot | 0 | 2.366 (2.347–2.394) | 0.454 (0.453–0.456) | 59.0 (58.8–59.1) | 16.1 (16.0–16.2) | 75.1 |
+| Pixman | PR #600 | 0 | 2.323 (2.313–2.342) | 0.453 (0.452–0.454) | 58.5 (57.3–58.7) | 16.1 (16.0–16.2) | 74.6 |
+| Pixman | Borrowed surface keys | 0 | 2.330 (2.321–2.333) | 0.453 (0.452–0.457) | 59.2 (59.0–59.3) | 16.1 (16.0–16.1) | 75.3 |
+
+Median compositor CPU per child was 1.3% below Main snapshot and
+5.2% below PR #600 on GLES, and 1.6% below Main snapshot and
+0.3% above PR #600 on Pixman. The current CPU range overlapped
+neither baseline on GLES and PR #600 on Pixman.
+These are whole-workload observations, including parent commits, dispatch
+and redraws; they do not isolate release accounting or borrowed lookups.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Rendered frames at the median and observed range were:
+
+| Renderer | Main snapshot | PR #600 | Borrowed surface keys |
+|---|---:|---:|---:|
+| GLES | 137 (137–137) | 137 (137–137) | 137 (137–137) |
+| Pixman | 41 (41–41) | 40.5 (40–41) | 40 (40–41) |
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Borrowed surface keys |
+|---|---:|---:|---:|
+| GLES fullscreen | 270.03 (269.85–270.08) | 269.47 (269.05–269.63) | 270.03 (269.76–270.42) |
+| GLES shared | 234.32 (234.07–235.14) | 233.93 (233.68–234.85) | 234.62 (233.87–237.55) |
+| Pixman fullscreen | 109.84 (109.63–110.22) | 109.56 (109.22–109.65) | 110.02 (109.88–110.24) |
+| Pixman shared | 75.10 (74.93–75.15) | 74.59 (73.37–74.83) | 75.35 (75.08–75.48) |
+
+Current combined-PSS medians differed from either baseline by at most
+0.755 MiB (the largest unrounded difference was 0.75439453125 MiB).
+GLES shared was 0.30 MiB above Main snapshot and 0.68 MiB above
+PR #600; its current range was 233.87–237.55 MiB. One current GLES shared
+trial reached the high end of that range, above both baseline maxima of
+235.14 and 234.85 MiB; it remains explicit in the raw data. No mapping cause
+is established. There was no large median gap warranting another mapping
+capture set.
+These resident snapshots include library and device mappings; prior
+matched mapping captures below belong to their own production sources and
+do not identify this run's uncaptured mappings. Peak memory, VRAM,
+position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
+<a id="applied-trees"></a>
+
+## Applied-trees stage (prior measurement)
+
+This stage records which descendant states were actually applied before
+compositor callbacks, retains the live subsurface-role identity through
+orphaning, and wakes blocked transactions through a lazy hook. Its frozen
+production source is
+[52e9a884f3baef1ae466f64700137c2f65ada745](https://github.com/bitemyapp/sekka/pull/604/commits/52e9a884f3baef1ae466f64700137c2f65ada745).
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify this payload after a squash merge without assuming main ancestry.
+
+The [72 observations](data/shm/applied-trees.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. All six immutable bin-only baseline ELFs and
+the main animation client passed the
+[reuse checksum check](data/shm/applied-trees-baseline-reuse.tsv). The current
+compositor and separate timing driver were built from this exact runtime
+in new targets; all three measured compositor/core/logic sets were freshly
+copied with reflink disabled. Coordinated builds/tests were paused;
+[SMT siblings](data/shm/applied-trees-cpu.tsv) averaged 0.03% busy.
+
+All 17 source/artifact identities, all 5,949 extracted source files and
+symlinks, and compiler/environment hashes stayed unchanged after timing.
+The [run record](data/shm/applied-trees-run.txt),
+[compiler receipt](data/shm/applied-trees-compiler.txt) and
+[artifact identities](data/shm/applied-trees-identities.tsv) retain the
+commands and hashes. The workload and order scripts were unchanged from
+Validated commits. Prior measurements and their unfavorable observations
+remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 847 (842–861) | 499 (493–509) | 252.1 (252.0–252.2) | 17.9 (17.6–18.1) | 19.8 |
+| GLES | PR #600 | 59.2 | 852 (842–859) | 492 (488–515) | 251.6 (251.6–251.8) | 17.8 (17.6–18.0) | 19.8 |
+| GLES | Applied trees | 59.2 | 854 (849–866) | 493 (465–511) | 252.4 (252.2–252.5) | 17.9 (17.7–18.1) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 923 (920–935) | 1809 (1801–1828) | 82.2 (82.1–82.3) | 27.8 (27.8–27.9) | 39.6 |
+| Pixman | PR #600 | 57.0 | 924 (912–936) | 1799 (1784–1826) | 81.7 (81.6–81.8) | 27.6 (27.5–28.1) | 39.6 |
+| Pixman | Applied trees | 57.0 | 927 (922–938) | 1808 (1797–1820) | 82.5 (82.3–82.6) | 27.8 (27.6–27.8) | 39.6 |
+
+GLES compositor CPU medians were 0.8% above Main snapshot and 0.2% above
+PR #600. Pixman was 0.4% above each baseline. Observed CPU ranges overlapped
+both baselines on each renderer. All frame-rate medians rounded to 59.2
+frames/s on GLES and 57.0 on Pixman. Median rendered frames per four-second
+interval were 237 on GLES and 228 on Pixman for every build. GLES ranges
+were 237–238 for Main snapshot and Applied trees, and 237 for PR #600;
+Pixman ranged from 227 to 228 for every build. Shared pixel storage stayed
+at one 19.8 MiB image on GLES and two on Pixman.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.22 (9.11–9.29) | 0.83 (0.83–0.83) | 218.3 (218.0–221.9) | 16.0 (16.0–16.1) | 234.4 |
+| GLES | PR #600 | 262,144 | 9.58 (9.55–9.89) | 0.84 (0.83–0.86) | 217.8 (217.4–218.0) | 16.1 (15.9–16.1) | 233.8 |
+| GLES | Applied trees | 2,048 | 9.07 (8.98–9.14) | 0.57 (0.56–0.60) | 218.5 (218.0–219.6) | 16.1 (16.0–16.2) | 234.6 |
+| Pixman | Main snapshot | 0 | 2.36 (2.36–2.38) | 0.46 (0.46–0.46) | 59.0 (58.9–59.1) | 16.1 (15.9–16.2) | 75.0 |
+| Pixman | PR #600 | 0 | 2.33 (2.33–2.35) | 0.46 (0.45–0.46) | 58.5 (58.5–58.6) | 16.0 (16.0–16.3) | 74.6 |
+| Pixman | Applied trees | 0 | 2.33 (2.32–2.34) | 0.46 (0.46–0.46) | 59.3 (59.2–59.3) | 16.1 (16.0–16.1) | 75.4 |
+
+Median compositor CPU per child was 1.6% below Main snapshot and 5.3% below
+PR #600 on GLES, and 1.5% and 0.3% below respectively on Pixman. The GLES
+range overlapped Main snapshot; the Pixman range overlapped PR #600. The
+current maximum was below PR #600's minimum on GLES and Main snapshot's
+minimum on Pixman. These observations support smaller median gaps than
+the preserved Validated commits run; they do not establish that release
+accounting alone caused the differences.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Median rendered frames were 137 on GLES for all builds: ranges were 137
+for Main snapshot and Applied trees, and 137–141 for PR #600. Pixman drew
+41 / 41 / 40 frames at the median for Main snapshot / PR #600 / Applied
+trees, with ranges 41 / 40–41 / 40–41. CPU includes parent commits,
+dispatch and redraws, so it cannot isolate release accounting alone.
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Applied trees |
+|---|---:|---:|---:|
+| GLES fullscreen | 269.96 (269.81–270.28) | 269.44 (269.22–269.77) | 270.27 (270.14–270.37) |
+| GLES shared | 234.35 (233.95–237.82) | 233.84 (233.52–233.93) | 234.63 (234.13–235.63) |
+| Pixman fullscreen | 110.08 (109.83–110.17) | 109.43 (109.08–109.76) | 110.25 (109.99–110.37) |
+| Pixman shared | 74.99 (74.82–75.19) | 74.58 (74.47–74.74) | 75.36 (75.20–75.37) |
+
+Current combined-PSS medians differed from either baseline by at most
+0.833 MiB (the largest unrounded difference was 0.83203125 MiB). GLES
+shared was 0.27 MiB above Main snapshot and 0.78 MiB above PR #600; its
+current range was 234.13–235.63 MiB. A Main snapshot GLES shared observation
+reached 237.82 MiB and remains in the data. There was no large unexplained
+current-stage gap warranting another mapping capture set. These resident
+snapshots include library and device mappings; prior matched mapping
+captures below belong to their own production sources and do not identify
+this run's uncaptured mappings. Peak memory, VRAM, position-request costs
+and explicit-sync GPU-buffer throughput need separate measurements.
+
+<a id="validated-commits"></a>
+
+## Validated-commits stage (prior measurement)
 
 This stage preserves early DMA import beneath copied-SHM parents, validates
 explicit points before preparing ownership, and models retained readers and
@@ -534,7 +747,9 @@ was quieter at 0.6%. The [Parent snapshots](data/shm/review-initial-cpu.tsv)
 and [Leaf traversal](data/shm/leaf-traversal-cpu.tsv) runs averaged 0.03% and 0.04%.
 [Attachment lifetimes](data/shm/attachment-lifetimes-cpu.tsv) and
 [Validated commits](data/shm/validated-commits-cpu.tsv) each averaged 0.03%,
-with coordinated builds and tests paused. These files give changes in the first eight CPU
+as did [Applied trees](data/shm/applied-trees-cpu.tsv) and
+[Borrowed surface keys](data/shm/surface-keys-cpu.tsv), with coordinated
+builds and tests paused. These files give changes in the first eight CPU
 counters from `/proc/stat` across each run. Busy excludes idle and I/O
 wait.
 
@@ -573,11 +788,13 @@ outside this measurement.
 
 ## Reproducing
 
-The current [Validated commits run record](data/shm/validated-commits-run.txt)
+The current [Borrowed surface keys run record](data/shm/surface-keys-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its
 [source inventory and reconstruction chain](data/shm/sources.md) identify
 the payload after a squash merge. The
+[Applied trees](data/shm/applied-trees-run.txt),
+[Validated commits](data/shm/validated-commits-run.txt),
 [Attachment lifetimes](data/shm/attachment-lifetimes-run.txt),
 [Parent snapshots](data/shm/review-initial-run.txt) and
 [Leaf traversal](data/shm/leaf-traversal-run.txt) records retain the earlier

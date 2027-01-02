@@ -246,34 +246,34 @@ fn compositor() -> String {
 
 fn shm_buffers() -> String {
     let gles = [
-        other("Main snapshot", 9.24, "ede121c1; range 9.18–9.26 µs/child; 262,144 releases"),
-        other("PR #600", 9.54, "a8c13206; range 9.43–10.44 µs/child; 262,144 releases"),
-        ours("Validated commits", 8.95, "3fd2b2ef; range 8.85–9.01 µs/child; 2,048 releases"),
+        other("Main snapshot", 9.183351516723633, "ede121c1; range 9.141–9.250 µs/child; 262,144 releases"),
+        other("PR #600", 9.559795379638672, "a8c13206; range 9.495–9.660 µs/child; 262,144 releases"),
+        ours("Borrowed surface keys", 9.065668106079102, "09174ba1; range 8.987–9.128 µs/child; 2,048 releases"),
     ];
     let pixman = [
-        other("Main snapshot", 2.37, "range 2.36–2.75 µs/child; buffer still in use at timing's end"),
-        other("PR #600", 2.33, "range 2.31–2.86 µs/child; buffer still in use at timing's end"),
-        ours("Validated commits", 2.19, "range 2.17–2.20 µs/child; buffer still in use at timing's end"),
+        other("Main snapshot", 2.366331100463867, "range 2.347–2.394 µs/child; buffer still in use at timing's end"),
+        other("PR #600", 2.322824478149414, "range 2.313–2.342 µs/child; buffer still in use at timing's end"),
+        ours("Borrowed surface keys", 2.329648971557617, "range 2.321–2.333 µs/child; buffer still in use at timing's end"),
     ];
     format!(
         r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
-<p>We compared the <strong>Validated commits</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage includes attachment-specific early DMA import for copied-SHM parents and explicit-point validation before ownership is prepared. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
+<p>We compared the <strong>Borrowed surface keys</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage borrows surface keys for applied-descendant coverage lookups, avoiding a weak backend clone/drop at each covered node. It retains Applied trees' callback, role-identity and transaction-wake behavior. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
 <div class="charts">{gles}{pixman}</div>
-<p>Median compositor CPU per child fell 3.1% against Main snapshot and 6.1% against PR #600 on GLES, and 7.8% and 6.1% on Pixman. The highest current-stage observation was below either baseline's lowest on both renderers. This includes parent commits, dispatch and redraws: Pixman drew a median of 38 frames during the current stage's interval, against 41 and 40 on the baselines, so the measurement cannot isolate release accounting alone.</p>
-<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below Main snapshot and 1.7% below PR #600; Pixman was 0.1% below Main snapshot and 0.3% above PR #600. Observed ranges overlapped. All frame-rate medians rounded to 59.2 frames/s on GLES and 57.0 on Pixman. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<p>Median compositor CPU per child was 1.3% below Main snapshot and 5.2% below PR #600 on GLES. Pixman was 1.6% below Main snapshot and 0.3% above PR #600. The current GLES range lay below both baselines; Pixman's range overlapped PR #600. The measurement includes parent commits, dispatch and redraws: Pixman drew a median of 40 frames during the current stage's interval, against 41 and 40.5 on the baselines, so it cannot isolate release accounting or borrowed lookups. Prior stages and their own results remain available.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below each baseline; Pixman was 0.1% above Main snapshot and 0.5% below PR #600. Observed ranges overlapped both baselines. GLES frame-rate medians rounded to 59.2 frames/s for every build. Pixman medians rounded to 57.0 for Main snapshot and Borrowed surface keys, and 56.9 for PR #600. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
 <div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
-<tr><th scope="row">Main snapshot</th><td>269.9</td><td>109.9</td><td>234.1</td><td>75.1</td></tr>
-<tr><th scope="row">PR #600</th><td>269.4</td><td>109.5</td><td>233.7</td><td>74.5</td></tr>
-<tr class="ours"><th scope="row">Validated commits</th><td>269.5</td><td>109.5</td><td>236.0</td><td>74.7</td></tr>
+<tr><th scope="row">Main snapshot</th><td>270.0</td><td>109.8</td><td>234.3</td><td>75.1</td></tr>
+<tr><th scope="row">PR #600</th><td>269.5</td><td>109.6</td><td>233.9</td><td>74.6</td></tr>
+<tr class="ours"><th scope="row">Borrowed surface keys</th><td>270.0</td><td>110.0</td><td>234.6</td><td>75.3</td></tr>
 </tbody></table></div>
-<p>The largest timing-run median PSS increase was GLES shared: 1.91 MiB over Main snapshot and 2.36 MiB over PR #600, with current-stage combined PSS ranging from 234.12 to 241.30 MiB. A separate 18-capture follow-up used the preserved held Parent snapshots driver against these exact production images. Normal and frozen readings matched; its combined median gap was smaller, at +0.154/+0.662 MiB. One current capture had 3,584 KiB more Size/RSS/PSS/private dirty in <code>/dev/nvidiactl</code> than its other five; another had higher heap and anonymous residency. Heap and anonymous medians lay between the baselines. These observations do not identify a responsible operation, establish avoidable retention, or identify the timing run's uncaptured mappings. All measured stages and both high captures remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
+<p>Current combined-PSS medians differed from either baseline by at most 0.755 MiB (the largest unrounded difference was 0.75439453125 MiB). GLES shared was 0.30 MiB above Main snapshot and 0.68 MiB above PR #600, with a current range of 233.87–237.55 MiB. One current trial reached that high end, above the baseline maxima of 235.14 and 234.85 MiB; it remains in the data and no mapping cause is established. The sub-MiB median gap did not warrant another mapping capture set. Historical matched mapping captures belong to their own production sources and do not identify this run's uncaptured mappings. All measured stages and unfavorable observations remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
 <p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with common clients and matching optimized bin-only builds. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
-        gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 2, &gles,
+        gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 3, &gles,
             "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."),
-        pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 2, &pixman,
-            "PR #600 varied from 2.31 to 2.86 µs/child; Main snapshot from 2.36 to 2.75. Rendered frame counts also differed."),
-        doc = doc("shm.md#validated-commits", "Full results, identities and reproduction commands."),
-        earlier = doc("shm.md#attachment-lifetimes", "Prior stages and matched mapping captures."),
+        pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 3, &pixman,
+            "Borrowed surface keys varied from 2.321 to 2.333 µs/child, overlapping PR #600's 2.313–2.342. Its median was 0.3% higher. Rendered frame counts also differed."),
+        doc = doc("shm.md#borrowed-surface-keys", "Full results, identities and reproduction commands."),
+        earlier = doc("shm.md#applied-trees", "Prior stages and matched mapping captures."),
         sources = doc("data/shm/sources.md", "Implementation-stage source identities and reconstruction records."),
     )
 }
