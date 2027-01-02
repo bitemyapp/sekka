@@ -1,0 +1,33 @@
+Logical Main snapshot: e756c762deaac48052273be633d3d324e5b658f4
+Original reused Main ELF/client build source: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600 original source: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+
+The logical updated Main differs from original Main only in root flake.lock.
+Their complete Aizome trees are identical (daac19c1fb43c21ffba5a32b3e86f68da78f7558).
+This is relevant build-source equivalence, not equality of the full declared
+source domain; separate full inventories and bridges preserve both payloads.
+The original-ELF build-origin revision remains in each identity row. The
+logical-Main archive has its own e756 identity row. No rebuilt-at-e756 claim
+is made for these preserved ELFs.
+
+Release profiles independently match for e756, PR #600 and final f533: opt-level 3,
+no LTO, four codegen units, line-tables-only debug. All original production
+commands were bin-only, with separate client/driver targets and mold flags;
+those commands/identities remain in the unchanged historical run records.
+All seven baseline binary/library/client hashes were freshly checked against
+the original records before fresh nonreflink copies were selected.
+
+Historical and current actual compiler-tool byte hashes match. Nix-selected
+environment equality is independently proved in lifecycle-traversal-env-integrity.json
+(SHA256 fae13b6f20a6f3c55920de671cb8e5e056aa1c30fae86d62feb62918f639d913):
+identical shell drv /nix/store/8xys8ihdliz863vfs2k9vcavxx9vclaj-nix-shell.drv,
+raw drv SHA256 d05fc5d9f0300d7027beb390f982dce94fad5e5e6e773b319830441910e9da51,
+selected actual exports, tool paths/hashes and 57 verified compiler/linker/library
+store roots. The 398-path runtime closure identity is
+bdd69a0c216a53bb75ac71e69d713719e52051a3962a04e670a660fcc0473dfc.
+
+This proof does not substitute for ambient GPU/host metadata or workload
+results. The run record retains actual host/driver/CPU settings; pre/post
+ambient checks and raw observations remain separate. The structured companion
+lifecycle-traversal-baseline-binding.json retains exact flags/source/profile/
+ELF/environment inputs and the unchanged checksum-reuse table.

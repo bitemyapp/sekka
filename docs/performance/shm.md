@@ -1,6 +1,147 @@
 # SHM buffer release costs in Aizome
 
-## Rejected attachments
+<a id="lifecycle-traversal"></a>
+
+## Lifecycle and traversal
+
+This stage combines protocol/helper lifecycle corrections, weak role handles resolved through one validating backend
+lookup and FIFO capacity reclamation after quiet periods. Its frozen source is
+[f5332e636ad0e9d11814053810def8e1fe85e10e](https://github.com/bitemyapp/sekka/pull/604/commits/f5332e636ad0e9d11814053810def8e1fe85e10e).
+These whole-workload SHM observations do not isolate any one of those changes.
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify this payload after a squash merge without assuming main ancestry.
+
+The [72 observations](data/shm/lifecycle-traversal.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. Current Main identifies updated-root-lock
+e756c762, with original ede121c1 ELF build origin. The [baseline binding](data/shm/lifecycle-traversal-baseline-binding.txt)
+verifies relevant source/profile/ELF/compiler/native-library equivalence while
+keeping their distinct full inventories. All seven immutable baseline/client
+hashes passed the [reuse check](data/shm/lifecycle-traversal-baseline-reuse.tsv).
+The current production binary and separate timing driver were built in entirely
+new targets under the current root flake shell. All three measured images were
+freshly copied with reflink disabled and selected their own core/logic libraries.
+Coordinated builds/tests were paused; [SMT siblings](data/shm/lifecycle-traversal-cpu.tsv)
+averaged 0.03% busy.
+
+All 18 source/artifact identities, all 5,989 extracted files/symlinks, compiler
+and configured environment hashes, and ambient host/GPU/CPU metadata stayed
+unchanged after timing. The [run record](data/shm/lifecycle-traversal-run.txt),
+[compiler receipt](data/shm/lifecycle-traversal-compiler.txt) and [identities](data/shm/lifecycle-traversal-identities.tsv)
+retain commands, original build origins and the logical updated-Main archive.
+Workload and order scripts were unchanged; all prior observations remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 840 (823–850) | 497 (413–504) | 252.1 (252.1–252.1) | 17.8 (17.8–17.8) | 19.8 |
+| GLES | PR #600 | 59.2 | 842 (830–852) | 497 (481–507) | 251.7 (251.7–251.7) | 17.8 (17.8–17.8) | 19.8 |
+| GLES | Lifecycle and traversal | 59.2 | 841 (836–857) | 502 (494–506) | 252.2 (252.2–252.2) | 17.8 (17.8–17.8) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 922 (909–930) | 1802 (1794–1811) | 82.2 (82.2–82.2) | 27.7 (27.7–27.7) | 39.6 |
+| Pixman | PR #600 | 57.0 | 923 (917–929) | 1801 (1788–1812) | 81.7 (81.7–81.7) | 27.7 (27.7–27.7) | 39.6 |
+| Pixman | Lifecycle and traversal | 57.0 | 923 (916–932) | 1793 (1779–1814) | 82.4 (82.4–82.4) | 27.7 (27.7–27.7) | 39.6 |
+
+GLES compositor CPU medians were 0.1% above Main snapshot and
+0.1% below PR #600. Pixman was 0.1% above Main snapshot and
+0.1% below PR #600. The current CPU range overlapped
+both baselines on GLES and both baselines on Pixman.
+Shared pixel storage stayed at one 19.8 MiB image on GLES and two on
+Pixman. Frame counts, timing and process clocks remain in the raw record.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.293 (9.278–9.383) | 0.827 (0.817–0.830) | 218.0 (217.8–218.3) | 16.1 (16.1–16.1) | 234.2 |
+| GLES | PR #600 | 262,144 | 9.513 (9.483–9.617) | 0.826 (0.819–0.833) | 217.5 (217.5–218.7) | 16.1 (16.1–16.1) | 233.7 |
+| GLES | Lifecycle and traversal | 2,048 | 8.900 (8.835–8.942) | 0.583 (0.583–0.595) | 218.8 (218.5–222.3) | 16.1 (16.1–16.1) | 234.8 |
+| Pixman | Main snapshot | 0 | 2.433 (2.425–2.437) | 0.450 (0.449–0.452) | 58.9 (58.9–59.0) | 16.1 (16.1–16.1) | 75.0 |
+| Pixman | PR #600 | 0 | 2.343 (2.340–2.828) | 0.451 (0.450–0.536) | 58.3 (58.3–58.4) | 16.1 (16.1–16.1) | 74.4 |
+| Pixman | Lifecycle and traversal | 0 | 2.095 (2.091–2.101) | 0.452 (0.448–0.458) | 59.3 (59.3–59.3) | 16.1 (16.1–16.1) | 75.4 |
+
+Median compositor CPU per child was 4.2% below Main snapshot and
+6.4% below PR #600 on GLES, and 13.9% below Main snapshot and
+10.6% below PR #600 on Pixman. The current CPU range overlapped
+neither baseline on GLES and neither baseline on Pixman.
+These are whole-workload observations, including parent commits, dispatch
+and redraws; they do not isolate release accounting or isolated tree traversal.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Rendered frames at the median and observed range were:
+
+| Renderer | Main snapshot | PR #600 | Lifecycle and traversal |
+|---|---:|---:|---:|
+| GLES | 137 (137–137) | 137 (137–137) | 137 (136–137) |
+| Pixman | 42 (42–42) | 41 (41–48) | 37 (37–37) |
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Lifecycle and traversal |
+|---|---:|---:|---:|
+| GLES fullscreen | 269.87 (269.87–269.88) | 269.46 (269.46–269.47) | 270.00 (269.99–270.00) |
+| GLES shared | 234.16 (233.96–234.47) | 233.68 (233.67–234.81) | 234.84 (234.57–238.34) |
+| Pixman fullscreen | 109.89 (109.88–109.89) | 109.41 (109.40–109.43) | 110.09 (110.08–110.09) |
+| Pixman shared | 75.01 (74.98–75.05) | 74.45 (74.45–74.46) | 75.38 (75.38–75.38) |
+
+The largest current combined-PSS median difference from either baseline
+was 1.158203125 MiB (about 1.16 MiB).
+GLES shared was 0.68 MiB above Main snapshot and 1.16 MiB above
+PR #600; its current range was 234.57–238.34 MiB. A separate 18-capture mapping follow-up is reported below; it does not replace these timing observations.
+These resident snapshots include library and device mappings. Current and
+historical mapping follow-ups identify their own samples, not the original
+timing set's uncaptured mappings. Peak memory, VRAM,
+position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
+### Separate mapping follow-up
+
+The [18 matched diagnostic captures](data/shm/lifecycle-traversal-mappings.md)
+use these actual frozen production images, with all six balanced orders.
+Their combined-PSS median gaps were larger: +2.2724609375 MiB against Main
+and +2.501953125 MiB against PR #600. They do not replace the original 72
+rows, +1.158203125 MiB maximum median gap, or 238.34375 MiB current high.
+In this diagnostic set, current Nvidia device VMA clusters differed by
+3,584 KiB of private-dirty PSS; server anonymous/heap medians lay between
+the baselines. The captures locate this variation but do not identify its
+origin, avoidable retention, or the original timing high's uncaptured mappings.
+All raw captures, ordinary samples, categories, hashes and timing controls
+are preserved separately.
+
+### Separate tree traversal control
+
+The [star-tree microbenchmark](data/shm/lifecycle-traversal-tree/README.md)
+contains 720 measured observations in all six balanced orders, separate
+from the production SHM commit workloads. At 128 children, full-state walk
+medians were:
+
+| Backend | Main µs | Prior adeb µs | Current f533 µs | Current/Main paired median |
+|---|---:|---:|---:|---:|
+| Rust | 2.546445 | 14.2722275 | 5.9744905 | 2.34493× |
+| System | 6.402474 | 16.78533 | 7.071583 | 1.10483× |
+
+Current traversal improves on the original candidate but retains overhead
+against Main, especially on Rust. The final ObjectId + WeakHandle entry
+resolves current typed resource data through one backend lookup; its
+association checks reject stale/mismatched data. It adds no order-entry or
+fixed-surface storage, per-role allocation or extra dead resource-data
+backing relative to the pre-typed weak design. Existing system ObjectId
+liveness backing remains. This structural memory comparison does not
+attribute any whole-workload SHM change to tree traversal. The complete
+raw CSVs, all-size/mode summary and actual compiled harness/source binding
+are linked in the separate control record.
+
+<a id="rejected-attachments"></a>
+
+## Rejected-attachments stage (prior measurement)
 
 This stage retires explicit points owned by a replaced attachment even
 when the incoming commit is rejected, and uses Smithay's surface liveness
@@ -989,11 +1130,12 @@ scheduling can change its results; preserve the original records below.
 
 ### Recorded comparisons
 
-The current [Rejected attachments run record](data/shm/rejected-attachments-run.txt)
+The current [Lifecycle and traversal run record](data/shm/lifecycle-traversal-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its
 [source inventory and reconstruction chain](data/shm/sources.md) identify
 the payload after a squash merge. The
+[Rejected attachments](data/shm/rejected-attachments-run.txt),
 [Borrowed surface keys](data/shm/surface-keys-run.txt),
 [Applied trees](data/shm/applied-trees-run.txt),
 [Validated commits](data/shm/validated-commits-run.txt),

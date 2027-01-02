@@ -1,0 +1,129 @@
+CPU CORE SOCKET NODE ONLINE
+  0    0      0    0    yes
+  1    1      0    0    yes
+  2    2      0    0    yes
+  3    3      0    0    yes
+  4    4      0    0    yes
+  5    5      0    0    yes
+  6    6      0    0    yes
+  7    7      0    0    yes
+  8    8      0    0    yes
+  9    9      0    0    yes
+ 10   10      0    0    yes
+ 11   11      0    0    yes
+ 12   12      0    0    yes
+ 13   13      0    0    yes
+ 14   14      0    0    yes
+ 15   15      0    0    yes
+ 16   16      0    0    yes
+ 17   17      0    0    yes
+ 18   18      0    0    yes
+ 19   19      0    0    yes
+ 20   20      0    0    yes
+ 21   21      0    0    yes
+ 22   22      0    0    yes
+ 23   23      0    0    yes
+ 24   24      0    0    yes
+ 25   25      0    0    yes
+ 26   26      0    0    yes
+ 27   27      0    0    yes
+ 28   28      0    0    yes
+ 29   29      0    0    yes
+ 30   30      0    0    yes
+ 31   31      0    0    yes
+ 32   32      0    0    yes
+ 33   33      0    0    yes
+ 34   34      0    0    yes
+ 35   35      0    0    yes
+ 36   36      0    0    yes
+ 37   37      0    0    yes
+ 38   38      0    0    yes
+ 39   39      0    0    yes
+ 40   40      0    0    yes
+ 41   41      0    0    yes
+ 42   42      0    0    yes
+ 43   43      0    0    yes
+ 44   44      0    0    yes
+ 45   45      0    0    yes
+ 46   46      0    0    yes
+ 47   47      0    0    yes
+ 48   48      0    0    yes
+ 49   49      0    0    yes
+ 50   50      0    0    yes
+ 51   51      0    0    yes
+ 52   52      0    0    yes
+ 53   53      0    0    yes
+ 54   54      0    0    yes
+ 55   55      0    0    yes
+ 56   56      0    0    yes
+ 57   57      0    0    yes
+ 58   58      0    0    yes
+ 59   59      0    0    yes
+ 60   60      0    0    yes
+ 61   61      0    0    yes
+ 62   62      0    0    yes
+ 63   63      0    0    yes
+ 64    0      0    0    yes
+ 65    1      0    0    yes
+ 66    2      0    0    yes
+ 67    3      0    0    yes
+ 68    4      0    0    yes
+ 69    5      0    0    yes
+ 70    6      0    0    yes
+ 71    7      0    0    yes
+ 72    8      0    0    yes
+ 73    9      0    0    yes
+ 74   10      0    0    yes
+ 75   11      0    0    yes
+ 76   12      0    0    yes
+ 77   13      0    0    yes
+ 78   14      0    0    yes
+ 79   15      0    0    yes
+ 80   16      0    0    yes
+ 81   17      0    0    yes
+ 82   18      0    0    yes
+ 83   19      0    0    yes
+ 84   20      0    0    yes
+ 85   21      0    0    yes
+ 86   22      0    0    yes
+ 87   23      0    0    yes
+ 88   24      0    0    yes
+ 89   25      0    0    yes
+ 90   26      0    0    yes
+ 91   27      0    0    yes
+ 92   28      0    0    yes
+ 93   29      0    0    yes
+ 94   30      0    0    yes
+ 95   31      0    0    yes
+ 96   32      0    0    yes
+ 97   33      0    0    yes
+ 98   34      0    0    yes
+ 99   35      0    0    yes
+100   36      0    0    yes
+101   37      0    0    yes
+102   38      0    0    yes
+103   39      0    0    yes
+104   40      0    0    yes
+105   41      0    0    yes
+106   42      0    0    yes
+107   43      0    0    yes
+108   44      0    0    yes
+109   45      0    0    yes
+110   46      0    0    yes
+111   47      0    0    yes
+112   48      0    0    yes
+113   49      0    0    yes
+114   50      0    0    yes
+115   51      0    0    yes
+116   52      0    0    yes
+117   53      0    0    yes
+118   54      0    0    yes
+119   55      0    0    yes
+120   56      0    0    yes
+121   57      0    0    yes
+122   58      0    0    yes
+123   59      0    0    yes
+124   60      0    0    yes
+125   61      0    0    yes
+126   62      0    0    yes
+127   63      0    0    yes

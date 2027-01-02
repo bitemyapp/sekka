@@ -13,6 +13,7 @@ import sys
 import tempfile
 
 records = Path(__file__).resolve().parent / "sources"
+verified = set()
 git_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null",
                GIT_CONFIG_SYSTEM="/dev/null", GIT_ATTR_NOSYSTEM="1")
@@ -47,6 +48,7 @@ def verify(stage):
         print(f"{stage}: inventory and {len(checked.stdout.splitlines())} regular files match")
     else:
         print(f"{stage}: inventory matches")
+    verified.add(stage)
 
 
 def apply(name):
@@ -69,6 +71,12 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
     subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
     git("init", "--quiet", "--object-format=sha1", "--template=")
     git("add", "--force", ".")
+    initial_tree = git("write-tree").decode().strip()
+    newest = records / "lifecycle-traversal-tree.txt.gz"
+    starts_with_lifecycle = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
+    if starts_with_lifecycle:
+        verify("lifecycle-traversal")
+        apply("lifecycle-to-rejected.patch.gz")
     newest = records / "rejected-attachments-tree.txt.gz"
     starts_with_rejected = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
     if starts_with_rejected:
@@ -95,7 +103,11 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
         git("read-tree", "--reset", "-u", leaf)
         apply(patch)
         verify(target)
+    if starts_with_lifecycle:
+        git("read-tree", "--reset", "-u", initial_tree)
+        apply("lifecycle-to-main-e756.patch.gz")
+        verify("main-e756")
     if git("rev-list", "--all").strip():
         raise RuntimeError("replay unexpectedly contains commits")
-count = "nine" if starts_with_rejected else "eight" if starts_with_keys else "seven"
+count = {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven"}.get(len(verified), str(len(verified)))
 print(f"all {count} measured/baseline payloads restored; no historical objects or commits used")

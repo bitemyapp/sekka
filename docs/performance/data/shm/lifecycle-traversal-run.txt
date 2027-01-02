@@ -1,0 +1,151 @@
+Lifecycle and traversal, measured 2 January 2027 UTC
+Production source: f5332e636ad0e9d11814053810def8e1fe85e10e
+Root tree: 6079adfd266188821d0f09440871a65727c0ae78
+Aizome tree: 57a4e528082e7ca0c467591e023f794d96a7c5f6
+Main logical snapshot: e756c762deaac48052273be633d3d324e5b658f4
+Main immutable ELF/client build origin: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+Later evidence/documentation commit is distinct from measured production.
+
+All builds and measurements ran through ssh wx-workstation. Current source was
+captured with git archive before evidence edits and extracted at /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.
+All 5,989 regular files/symlinks matched archive bytes, executable modes and raw
+symlink targets, with no extra files, before/after build, after primary timing
+and after mapping diagnostics. The declared source inventory/direct bridge to
+Rejected attachments restores all prior stages; a separate direct bridge
+restores updated Main's full inventory. Eleven distinct payloads derive from
+the actual catalog, with no intermediate unmeasured runtime inserted.
+
+Actual build command:
+  cd /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source
+  nix develop .#aizome --no-update-lock-file -c bash /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/prepare.sh
+  RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+Release profile: opt-level 3, no LTO, four codegen units, line-tables-only debug.
+All three arm profiles were checked from exact committed Cargo.toml files.
+Current production and independent driver were built in entirely NEW targets;
+old production/driver evidence targets were never mutated:
+  cargo build --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/production-target -p aizome-comp --bin aizome
+  cargo test --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/driver-target -p aizome-comp --test protocols --no-run
+They stay separate to avoid dev-dependency feature unification. Both succeeded.
+
+Baseline reuse is explicit; it is not a new baseline rebuild claim. Seven
+immutable main/#600 production/client hashes were freshly compared with their
+unchanged historical record. Main Aizome source is exactly equal in ede and
+e756; full roots differ only in flake.lock, each with its own inventory/archive.
+PR #600 source is unchanged. Historical compiler tool hashes and all release
+profiles match. The independent Nix proof verifies identical raw old/current
+devShell .drv, actual exports, selected tool bytes/native-library graph and all
+57 registered underlying store roots (398 closure paths); see the baseline
+binding and lifecycle-traversal-env-integrity.json. One current root shell is
+common to all arms. PR #600's own lock does not select the compiler.
+
+Baseline targets: /tmp/sekka-604-perf.UHAMincb/{main,pr600}-production-target.
+Common client originally built independently from full ede main in
+main-client-target using cargo build --locked --release -j 24 -p aizome-comp
+--example sidestep_client. Its retained full-source receipt verifies all 5,552
+files/symlinks. All reused ELFs retain original source/build origins.
+The self-contained fresh-comparison recipe builds all three arms independently
+from archives without old private caches. The ACTUAL run instead reused verified
+immutable baselines and built current production/driver fresh. SSH syntax and
+source/profile/materialization audits of the fresh recipe are distinguished
+from executed builds; no fresh all-three compilation is claimed here.
+
+All three measured images and common client were copied freshly with reflink
+explicitly disabled:
+  cp --remove-destination --reflink=never RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+Each selected image loads its own core/logic libraries first via LD_LIBRARY_PATH.
+The independent current driver is selected by SHM_BENCH_TARGET. All 18 identity
+rows (13 ELFs) matched before/after both windows. The extra identity separates
+logical e756 Main archive from original ede build source. Compiler paths,
+hashes, wrappers/flags and locks are retained in lifecycle-traversal-compiler.txt.
+The published source/artifact helpers are the executed code. Default/-O positive
+and owned negative controls are in lifecycle-traversal-validation.txt.
+
+Root, Nix and all other workers explicitly confirmed idle; builds/tests remained
+paused throughout both locked measurement windows. Actual primary command:
+  cd /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source
+  nix develop .#aizome --no-update-lock-file -c tests/performance/lock-measure bash /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/measure.sh
+Actual script:
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+perf=$PWD
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+cd source
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/results.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/record-identities.py" "$perf" > "$perf/identities-after.tsv"
+cmp "$perf/identities-before.tsv" "$perf/identities-after.tsv" > "$perf/identity-comparison.txt"
+sha256sum --check "$perf/source-all.sha256" > "$perf/source-after-timing-check.txt"
+sha256sum --check "$perf/compiler-env-before.sha256" > "$perf/compiler-env-after-check.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/verify-source-archive.py" "$perf" > "$perf/source-archive-after-check.txt"
+
+{
+  uname -sr
+  lscpu | sed -n "/Model name:/p"
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  pkg-config --modversion pixman-1
+  for cpu in 24 27 29 31; do
+    printf "cpu%s siblings=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list"
+    printf "cpu%s energy_performance_preference=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/cpufreq/energy_performance_preference"
+  done
+} > "$perf/environment-after.txt"
+cmp "$perf/environment.txt" "$perf/environment-after.txt" > "$perf/environment-comparison.txt"
+
+UTC primary interval:
+2027-01-02T12:08:57Z
+2027-01-02T12:13:17Z
+
+Observed ambient environment/topology, compared again after both windows:
+Linux 7.3.1
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+0.46.4
+cpu24 siblings=24,88
+cpu24 energy_performance_preference=balance_performance
+cpu27 siblings=27,91
+cpu27 energy_performance_preference=balance_performance
+cpu29 siblings=29,93
+cpu29 energy_performance_preference=balance_performance
+cpu31 siblings=31,95
+cpu31 energy_performance_preference=balance_performance
+
+SMT sibling average busy, idle+iowait excluded: 0.030746392733123667%.
+The cpu.tsv preserves first-eight-counter deltas of four selected cores and
+four siblings. All 72 observations remain, including current GLES shared high
+238.34375 MiB, #600 Pixman high 2.8280372619628906 us/child with 48 frames and
+current fullscreen CPU medians 0.1% above Main (observed ranges overlap).
+Current shared CPU medians GLES/Pixman: 8.900186538696289/2.0947742462158203
+us/child; releases2,048/0 versus262,144/0 both baselines; current rendered frames
+137(136–137)/37(37–37). These whole-workload observations do not isolate traversal,
+release accounting or lifecycle changes. Every post source/compiler/configured
+environment and observed kernel/GPU/driver/Pixman/CPU metadata check passed.
+
+Primary combined-PSS maximum median gap: +1.158203125 MiB versus #600.
+GLES shared current median234.837890625 MiB; range234.57421875–238.34375 MiB.
+The subsequent separate18 matched captures used actual same frozen production
+images/common client plus preserved held instrumentation, through the same
+coordinated quiet-window extension. They replace no primary observations.
+Their larger median gaps, Nvidia VMA/private-dirty cluster location and limits
+on attribution are in lifecycle-traversal-mappings.md. Both windows released.
+
+Complete archives, actual scripts/stdout/stderr/receipts and all raw observations
+remain in durable final-performance/newstage. Historical evidence remains intact.
+Prior81 selected ELF archive hash was freshly checked before this build:
+c778c026c9daaeaf6f29c219b500503f095e4be055d4d55ab35c64b73d4c535d.
+Current13 ELFs retained in pr604-lifecycle-traversal-selected-elfs.tar.gz,
+SHA-256 e6e82246b5445e0902ced0d676046dbf6c4b981a77d3311b72638c990e6194bc.
+
+All 13 complete selected-ELF archive members matched the measured hash/size
+records. Its complete archive hash matched after durable transfer. The raw
+mapping archive passed tar --diff against durable files; all216 raw capture
+hashes/sizes were independently checked. No previous evidence was overwritten.

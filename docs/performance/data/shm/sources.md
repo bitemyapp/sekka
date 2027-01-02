@@ -2,16 +2,16 @@
 
 These names identify source payloads, not review outcomes or moving branch
 heads. The Parent snapshots, Leaf traversal, Attachment lifetimes, Validated commits,
-Applied trees and Borrowed surface keys
+Applied trees, Borrowed surface keys and Rejected attachments
 measurements are preserved prior stages of
 [PR #604](https://github.com/bitemyapp/sekka/pull/604).
 A later correctness change does not retroactively qualify any prior payload.
-This reconstruction record covers the nine measured source payloads listed here;
+This reconstruction record covers the eleven distinct measured/baseline source payloads listed here;
 the 1 January comparisons retain their original provenance in `shm.md`.
 
 | Implementation / snapshot | Historical revision and PR context | Measurements | Source inventory |
 |---|---|---|---|
-| Main snapshot | [`ede121c1cacdee1efe1e1bd3c3125ccce3535f60`](https://github.com/bitemyapp/sekka/commit/ede121c1cacdee1efe1e1bd3c3125ccce3535f60), baseline used for PR #604 | `main` in each raw table | [Tree inventory](sources/main-snapshot-tree.txt.gz) |
+| Main snapshot | [`ede121c1cacdee1efe1e1bd3c3125ccce3535f60`](https://github.com/bitemyapp/sekka/commit/ede121c1cacdee1efe1e1bd3c3125ccce3535f60), baseline used for PR #604 | `main` in the historical tables through Rejected attachments; original build source of current reused Main ELFs | [Tree inventory](sources/main-snapshot-tree.txt.gz) |
 | PR #600 | [`a8c13206c55c293cf244c5cdee22a4c1e914e0e3`](https://github.com/bitemyapp/sekka/pull/600/commits/a8c13206c55c293cf244c5cdee22a4c1e914e0e3) | `pr600` in each raw table | [Tree inventory](sources/pr600-tree.txt.gz) |
 | Parent snapshots | [`ffce3aab6cd99201e7821f6818707335644a25df`](https://github.com/bitemyapp/sekka/pull/604/commits/ffce3aab6cd99201e7821f6818707335644a25df) | [72 observations](review-initial.tsv), `successor`; [mapping captures](review-initial-mappings.md), `initial` | [Tree inventory](sources/parent-snapshots-tree.txt.gz), [recorded Aizome manifest](sources/parent-snapshots-aizome.sha256) |
 | Leaf traversal | [`af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0`](https://github.com/bitemyapp/sekka/pull/604/commits/af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0) | [72 observations](leaf-traversal.tsv), `successor` | [Tree inventory](sources/leaf-traversal-tree.txt.gz), [recorded Aizome manifest](sources/leaf-traversal-aizome.sha256) |
@@ -20,6 +20,8 @@ the 1 January comparisons retain their original provenance in `shm.md`.
 | Applied trees | [`52e9a884f3baef1ae466f64700137c2f65ada745`](https://github.com/bitemyapp/sekka/pull/604/commits/52e9a884f3baef1ae466f64700137c2f65ada745) | [72 observations](applied-trees.tsv), `successor` | [Tree inventory](sources/applied-trees-tree.txt.gz), [recorded Aizome manifest](sources/applied-trees-aizome.sha256) |
 | Borrowed surface keys | [`09174ba15ba162aa5d3e0b9de654ac8b69f61045`](https://github.com/bitemyapp/sekka/pull/604/commits/09174ba15ba162aa5d3e0b9de654ac8b69f61045) | [72 observations](surface-keys.tsv), `successor` | [Tree inventory](sources/surface-keys-tree.txt.gz), [recorded Aizome manifest](sources/surface-keys-aizome.sha256) |
 | Rejected attachments | [`81a21f63af3372e9a844c29cde669a9d9090ece9`](https://github.com/bitemyapp/sekka/pull/604/commits/81a21f63af3372e9a844c29cde669a9d9090ece9) | [72 observations](rejected-attachments.tsv), `successor` | [Tree inventory](sources/rejected-attachments-tree.txt.gz), [recorded Aizome manifest](sources/rejected-attachments-aizome.sha256) |
+| Lifecycle and traversal | [`f5332e636ad0e9d11814053810def8e1fe85e10e`](https://github.com/bitemyapp/sekka/pull/604/commits/f5332e636ad0e9d11814053810def8e1fe85e10e) | [72 observations](lifecycle-traversal.tsv), `successor` | [Tree inventory](sources/lifecycle-traversal-tree.txt.gz), [recorded Aizome manifest](sources/lifecycle-traversal-aizome.sha256) |
+| Main snapshot (updated root lock) | [`e756c762deaac48052273be633d3d324e5b658f4`](https://github.com/bitemyapp/sekka/commit/e756c762deaac48052273be633d3d324e5b658f4) | `main` in [Lifecycle and traversal](lifecycle-traversal.tsv); [original-ELF source/environment binding](lifecycle-traversal-baseline-binding.txt) | [Tree inventory](sources/main-e756-tree.txt.gz) |
 
 The Leaf traversal evidence was first recorded in documentation revision
 [`e149a3a239fe2548827b3677321d8ec55de00a3d`](https://github.com/bitemyapp/sekka/pull/604/commits/e149a3a239fe2548827b3677321d8ec55de00a3d).
@@ -70,6 +72,8 @@ The SHA-256 digests of the **decompressed inventory contents** are:
 | Applied trees | `49a24098618e2c37484185ddf7697326657f5a1f12d5365b91cc6de80531415e` |
 | Borrowed surface keys | `f69a91aab93500d143123aa2badb81bbbde9c352967ea745670f884c5b174d11` |
 | Rejected attachments | `e2c6b7c0e22bbeeb5009e2a53be3bc4a62073805670ceb50ba2a053ad0d3bebe` |
+| Lifecycle and traversal | `269508a4514bad5357e2603cfb49c217cf6e918b96226d5358c6cfeae7cbeccd` |
+| Main snapshot (updated root lock) | `ec9d318948e1e11fcc2d5809f2d7d3981584affd6da5fc18a6c7aba4a7fba1ec` |
 
 [SHA256SUMS](sources/SHA256SUMS) also binds the exported files' actual bytes.
 Reproduce an inventory from an identified Git tree using:
@@ -263,3 +267,39 @@ After a squash merge, compare the published tree's declared inventory with
 Rejected attachments before replaying. Equal contents, executable modes and
 symlink blobs establish source equivalence independently of commit ID or parent
 history. Evidence and public-page figures remain outside this source domain.
+
+
+## Lifecycle-and-traversal reconstruction anchor
+
+This source combines protocol/helper lifecycle corrections, weak role handles resolved through one validating backend lookup, and FIFO capacity reclamation after quiet
+periods. Its full frozen revision is the PR-linked source above. Its
+280,664-byte Aizome manifest has SHA-256
+`0adfb8969ab6eaaed592bdec5150efd910ee2ff4f403f2bc36e3974e7453f8a9`.
+The SHM workload measurements do not isolate any one of these changes.
+
+The [direct bridge to Rejected attachments](sources/lifecycle-to-rejected.patch.gz)
+restores the complete historical chain, including the original Main snapshot
+`ede121c1`. The [direct updated-Main bridge](sources/lifecycle-to-main-e756.patch.gz)
+restores `e756c762` separately. Its only change from the historical Main snapshot
+is root `flake.lock`; their Aizome trees are byte-identical. This is not a claim
+of full declared-domain equality: both inventories remain separate.
+
+The [complete replay](sources/lifecycle-reconstruction.log) verifies all eleven
+distinct payload inventories and every recorded Aizome manifest in a disposable
+Git repository without historical commit objects or a new commit. The helper
+derives the verified count from the payloads it actually checks. No compiler,
+compositor or benchmark runs during replay, and no unmeasured intermediate
+source anchor is added.
+
+The [fresh validation receipt](lifecycle-traversal-validation.txt) records
+default/optimized-Python replays, owned poisoned-Git-environment controls and
+failing hash/tree/source/raw-symlink/driver-count controls under `python -O`.
+The [baseline binding](lifecycle-traversal-baseline-binding.txt) distinguishes
+logical Main source `e756c762` from the reused ELFs' original `ede121c1` build
+source and records the independently checked compiler/profile/native-library
+equivalence. The original Main and every older measured stage remain intact.
+
+After a squash merge, compare the published tree's declared inventory with
+Lifecycle and traversal before replaying. Source equivalence uses contents,
+executable modes and symlink blobs, not commit ancestry. Public-page source
+identity and figures are checked separately from this runtime-source domain.

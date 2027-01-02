@@ -1,0 +1,170 @@
+Lifecycle and traversal verification controls, 2 January 2027 UTC
+Measured source: f5332e636ad0e9d11814053810def8e1fe85e10e
+All commands ran through ssh wx-workstation after the measured lock window.
+Replay command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/validate-replay.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5
+
+PASS: default, python -O, poisoned Git environment; hash/tree failures stay closed under -O; outside owned repository, index and refs unchanged.
+
+Replay code/input SHA-256 identities:
+{
+  "reconstruct-sources.py": "6a0921a0389053ab94114ebebd109355ebc939d02a2513858ee6bfbf2d98ca98",
+  "source.tar": "e60f97e4247ea2d3fa2c1abd18c378352ef602b11176adb45e802dd8ae89968b",
+  "SHA256SUMS": "e1b9a45be8a2acfb063c93b591c924fbab25a6acf40b4de362e24aba5203380b",
+  "validate-replay.py": "7ed3956b2270eafc17db78f820aef60becb6d05ffc1c4e69c2ff2e9c7f9a8f2b"
+}
+
+Exact child commands, selected Git environment and exit statuses:
+[
+  {
+    "name": "default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/reconstruct-sources.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/reconstruct-sources.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/reconstruct-sources.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.q62xd_8j/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "invalid-record-hash",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.q62xd_8j/invalid-record-hash/reconstruct-sources.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "invalid-tree-inventory",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.q62xd_8j/invalid-tree-inventory/reconstruct-sources.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  }
+]
+
+Outside owned repository/index/refs snapshots:
+668d3696245e50c5e6df8eedce119d02a4e181e8f9f6c84de7591f0d9881e826  outside-before.json
+668d3696245e50c5e6df8eedce119d02a4e181e8f9f6c84de7591f0d9881e826  outside-after.json
+9d3a7067378c1fdf6d5adcec05223919084e461d2fdbafb6413891dd9110f943  outside-refs-before.txt
+9d3a7067378c1fdf6d5adcec05223919084e461d2fdbafb6413891dd9110f943  outside-refs-after.txt
+
+All three successful replay stdout receipts match the complete eleven-payload
+replay. Before/after outside file/mode and refs snapshots match. Poisoned paths
+were disposable owned controls; no external user repository or index was used.
+The helper strips inherited GIT_* settings, disables external Git configuration,
+attributes, hooks/templates and creates only a fresh scratch SHA-1 repository.
+
+Source/artifact verification helper command:
+  /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/validate-published-helpers.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5
+
+PASS: new hardened published helpers reproduce the original current identity TSVs and all complete source receipts under default Python and -O. Owned changed-source, raw-symlink-alias and multiple-driver controls fail closed under -O. Original executed versions remain unchanged in durable stage bundles.
+
+Executed/published helper and runner identities:
+{
+  "published/lifecycle-traversal-record-identities.py": "bd37c787c2c2377034df11ee591922a38f9a41337fe2f59c38a24b985d537252",
+  "original-executed/lifecycle-traversal-record-identities.py": "bd37c787c2c2377034df11ee591922a38f9a41337fe2f59c38a24b985d537252",
+  "published/lifecycle-traversal-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/lifecycle-traversal-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "validation-runner": "d244f225a5156b85b8931e4f857f6d6533350efd9ee3252c62069be932164d26"
+}
+
+Exact child argv and exit statuses:
+[
+  {
+    "name": "lifecycle-traversal-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-record-identities.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5",
+    "exit": 0
+  },
+  {
+    "name": "lifecycle-traversal-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-verify-source.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5",
+    "exit": 0
+  },
+  {
+    "name": "lifecycle-traversal-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-record-identities.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5",
+    "exit": 0
+  },
+  {
+    "name": "lifecycle-traversal-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-verify-source.py /tmp/sekka-604-lifecycle-traversal.yqAfr4z5",
+    "exit": 0
+  },
+  {
+    "name": "lifecycle-traversal-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-verify-source.py /tmp/sekka-published-helper-controls.vio_5a4p/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "lifecycle-traversal-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-verify-source.py /tmp/sekka-published-helper-controls.vio_5a4p/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "lifecycle-traversal-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/verification-helpers/lifecycle-traversal-record-identities.py /tmp/sekka-published-helper-controls.vio_5a4p/multiple-drivers",
+    "exit": 1
+  }
+]
+
+The default/-O positive results reproduce all 18 identity rows and the complete
+5,989-file/symlink source receipt. Changed source bytes, a raw-symlink alias and
+multiple protocol drivers fail closed under -O. Source checks compare complete
+filename sets, regular bytes, executable modes and raw os.readlink strings.
+The published artifact/source helpers are the exact executed versions.
+
+Additional executed recipe/code SHA-256 identities:
+c49f6d50374b0825d8ef9c185db4535d3bed7c76e69e9cdfe4015aa8b11dc0a1  prepare.sh
+d36f32ae067b3780bac452cdbea099370e7957742dc75ac9754fe516615f40ba  measure.sh
+7cbae392f0cd4d90a530fd75a376beae8bb047d41b7bdf3bb5e0de6c9b824c7f  check-baselines.py
+b2835451f6ebdceb66b5d4701140e2cb1fd530f202f835d698188bc27747b634  summarize.py
+36a12c3b355ba99a157de53a385d817462cfab186f5d8990e9d5bbfbae861792  mapping-capture.py
+3a8a0c63f2491dfac8d15afa50044bb015b133e8515cac777eff014926fc4442  mapping-summarize.py
+7ed3956b2270eafc17db78f820aef60becb6d05ffc1c4e69c2ff2e9c7f9a8f2b  validate-replay.py
+d244f225a5156b85b8931e4f857f6d6533350efd9ee3252c62069be932164d26  validate-published-helpers.py
+
+The preserved mapping observer runs under normal Python (not -O); its actual
+executed code is retained unchanged. The mapping summarizer uses explicit
+failures for frozen-rollup stability and all 36 balanced process identities.
+Full stdout/stderr, commands, outside owned-state snapshots and runner code
+remain in durable final-performance/newstage/helper-validation and
+verification-helpers directories.
