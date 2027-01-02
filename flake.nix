@@ -202,10 +202,10 @@
         };
       };
       nixosConfigurations.installer = installer;
-      # Aizome's own VM checks (desktop/aizome/nix), under the names its
-      # flake gave them: `nix build .#aizome-checks.session`. Not among
-      # `checks`, which pull requests and the nightly run: these run on main,
-      # in a workflow of their own (.github/workflows/aizome.yml).
+      # Aizome's own checks (desktop/aizome/nix), under the names its flake
+      # gave them: `nix build .#aizome-checks.session`. Its VM checks run on
+      # main in their own workflow (.github/workflows/aizome.yml). The SHM
+      # component gate also belongs to `checks` for pull requests/nightly.
       legacyPackages.${system} = {
         aizome-checks = inputs.aizome.checks.${system};
         # The ISO's own checks, which the manual ISO workflow (and a release)
@@ -388,6 +388,9 @@
         };
       };
       checks.${system} = {
+        # Component tests with Pixman; the GLES cases require an explicit
+        # runner with a real render node (DEVELOPERS.md, Aizome's builds).
+        aizome-shm = inputs.aizome.checks.${system}.shm;
         cargo-geiger = self.packages.${system}.cargo-geiger;
         aizome-media-defaults = import ./nix/aizome-media-defaults-test.nix {
           inherit pkgs inputs installer;

@@ -347,6 +347,7 @@ fn sync_subsurface_release(renderer_name: &str) {
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 50, w.geometry.y + 40, rgb(0xaa2244), "the replacement subsurface's pixels shown");
 
+    sub.destroy();
     child.destroy();
     a.roundtrip();
     assert_eq!(releases(&b1), 1, "no second release on subsurface destruction");
@@ -373,7 +374,7 @@ fn synchronized_grandchild(renderer: &str) {
     let mid = a.compositor.create_surface(&a.qh, ());
     let _parent = sc.get_subsurface(&mid, &a.surface, &a.qh, ());
     let child = a.compositor.create_surface(&a.qh, ());
-    let _sub = sc.get_subsurface(&child, &mid, &a.qh, ());
+    let sub = sc.get_subsurface(&child, &mid, &a.qh, ());
     let backing = a.buffer(100, 80, 0x333333);
     let b = a.buffer(60, 40, 0x22aa44);
 
@@ -400,6 +401,7 @@ fn synchronized_grandchild(renderer: &str) {
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the next parent commit includes the child");
     a.roundtrip();
     assert_eq!(releases(&b), current);
+    sub.destroy();
     child.destroy();
     a.roundtrip();
     assert_eq!(releases(&b), 1);
@@ -469,6 +471,7 @@ fn desynchronize_cached_child(renderer: &str) {
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x333333), "the old position is clear");
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 60, rgb(0xaa2244), "the direct parent moved the child");
+    sub.destroy();
     child.destroy();
     a.roundtrip();
     assert_eq!(releases(&first), 1);
@@ -782,6 +785,8 @@ fn reparent_reversed_roles(renderer: &str) {
     child.attach(Some(&next), 0, 0);
     child.damage_buffer(0, 0, 60, 40);
     child.commit();
+    // The new association was created after the timed root snapshot.
+    a.surface.commit();
     a.roundtrip();
     assert_eq!(releases(&first), 0, "the timed toplevel still holds the first commit");
     assert_eq!(releases(&next), 0);
@@ -975,6 +980,9 @@ fn reparent_timed_parent(renderer: &str, progress: ChildProgress) {
     if !matches!(progress, ChildProgress::ParentDestroyed) {
         parent.destroy();
     }
+    // Adding the child to its new parent is itself double buffered.
+    a.surface.commit();
+    a.roundtrip();
     let img = c.screenshot();
     assert_px(&img, w.geometry.x + 30, w.geometry.y + 20, rgb(0x22aa44), "the child made progress");
     sub.destroy();
@@ -1027,7 +1035,7 @@ fn reparent_after_parent_destroy(renderer: &str) {
     parent.destroy();
     let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
     a.roundtrip();
-    assert_eq!(releases(&image), 0, "the surviving child still owns the image");
+    assert!(releases(&image) <= current, "a retained image stays busy until it can be copied");
 
     // No second child commit. Its first one must still be reachable.
     a.surface.commit();
@@ -1161,9 +1169,11 @@ fn reparent_shared_dependency(renderer: &str, delay_first: bool) {
     original.attach(Some(&backing), 0, 0);
     original.damage_buffer(0, 0, 100, 80);
     original.commit();
+    // Submit the original dependency before the role disappears. A
+    // synchronized parent alone has not made its child reachable by a DCU.
+    a.surface.commit();
 
-    // The child stays synchronized, so the original parent still needs
-    // its first commit when the toplevel submits it below.
+    // The independently submitted update still owns the original edge.
     old_sub.destroy();
     let new_sub = sc.get_subsurface(&child, &sibling, &a.qh, ());
     if !delay_first {
@@ -1185,7 +1195,7 @@ fn reparent_shared_dependency(renderer: &str, delay_first: bool) {
         assert_eq!(releases(&first), 0);
     } else {
         assert_px(&img, x, y, rgb(0x333333), "the later timer cannot block the original parent");
-        assert_px(&img, x + 120, y, rgb(0xaa2244), "the first child commit applied with its original parent");
+        assert_px(&img, x + 120, y, rgb(0x605030), "the new parent has not applied the child's addition");
         assert_eq!(releases(&backing), current);
         assert_eq!(releases(&first), current);
     }
@@ -1776,6 +1786,7 @@ fn unread_subsurface_buffer_kept(renderer_name: &str) {
     assert_eq!(releases(&b), 1, "one release for one commit");
     assert_eq!(releases(&b2), current, "the replacement, copied, goes back at once");
 
+    sub.destroy();
     child.destroy();
     a.roundtrip();
     assert_eq!(releases(&b), 1, "no second release on destruction");

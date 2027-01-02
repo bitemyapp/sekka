@@ -2,6 +2,8 @@
 //! buffer lifetimes, drag-and-drop, and surface enter/leave events.
 
 mod common;
+#[path = "protocols/ownership.rs"]
+mod ownership;
 #[path = "protocols/shm.rs"]
 mod shm;
 #[path = "protocols/shm_bench.rs"]
@@ -302,7 +304,7 @@ fn a_popup_hears_which_output_it_is_on() {
         "repositioning within out2 must not emit spurious leave/enter"
     );
 
-    // 4. Desynchronized popup subsurface maps while popup is idle -> enters out2.
+    // 4. A desynchronized child maps when its popup applies the addition.
     let subcomp: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
     let sub_surf = a.compositor.create_surface(&a.qh, ());
     let sub = subcomp.get_subsurface(&sub_surf, &surface, &a.qh, ());
@@ -310,6 +312,7 @@ fn a_popup_hears_which_output_it_is_on() {
     let sb = a.buffer(20, 20, 0xeeaa22);
     sub_surf.attach(Some(&sb), 0, 0);
     sub_surf.commit();
+    surface.commit();
     a.wait("desync popup subsurface enters out2", |p| {
         p.output_events.iter().any(|(s, o, e)| s == &sub_surf && o == &out2 && *e)
     });

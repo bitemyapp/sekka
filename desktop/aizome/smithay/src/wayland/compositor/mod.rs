@@ -111,8 +111,9 @@ mod transaction;
 mod tree;
 
 use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::{any::Any, sync::Mutex};
 
 pub use self::cache::{Cacheable, CachedState, MultiCache};
@@ -183,7 +184,7 @@ pub enum BufferAssignment {
 }
 
 /// A pending attachment or a committed read. Moving the attachment also
-/// moves responsibility for its SHM release. Merely attaching never arms it.
+/// moves responsibility for its release. Merely attaching never arms it.
 #[derive(Debug)]
 pub struct AttachedBuffer(Attachment);
 
@@ -191,6 +192,177 @@ pub struct AttachedBuffer(Attachment);
 enum Attachment {
     Raw(wl_buffer::WlBuffer),
     Shm(super::shm::ShmUse),
+    Retained(RetainedBufferUse),
+}
+
+// A resource can have several committed attachments, including an attachment
+// still in the transaction cache while a renderer reads an older one. Legacy
+// wl_buffer.release ends their shared busy interval, rather than one snapshot.
+// DMA-BUF keeps this state on its allocation, with separate counts for each
+// exported wl_buffer. The usual single exported resource needs no allocation.
+#[derive(Debug)]
+pub(crate) struct BufferUses<K, P>(smallvec::SmallVec<[BusyBuffer<K, P>; 1]>);
+
+#[derive(Debug)]
+struct BusyBuffer<K, P> {
+    resource: K,
+    readers: NonZeroUsize,
+    release_points: smallvec::SmallVec<[P; 1]>,
+}
+
+impl<K, P> Default for BufferUses<K, P> {
+    fn default() -> Self {
+        Self(smallvec::SmallVec::new())
+    }
+}
+
+#[cfg(feature = "backend_drm")]
+type DeferredReleasePoint = super::drm_syncobj::DrmSyncPoint;
+#[cfg(not(feature = "backend_drm"))]
+type DeferredReleasePoint = std::convert::Infallible;
+
+pub(crate) type RetainedBufferUses = BufferUses<wayland_server::backend::ObjectId, DeferredReleasePoint>;
+
+impl<K: PartialEq, P> BufferUses<K, P> {
+    fn commit(&mut self, id: K) {
+        match self.0.iter_mut().find(|busy| busy.resource == id) {
+            Some(busy) => {
+                busy.readers = busy
+                    .readers
+                    .checked_add(1)
+                    .expect("more readers than address space");
+            }
+            None => self.0.push(BusyBuffer {
+                resource: id,
+                readers: NonZeroUsize::MIN,
+                release_points: smallvec::SmallVec::new(),
+            }),
+        }
+    }
+
+    fn finish(&mut self, id: K) -> Option<smallvec::SmallVec<[P; 1]>> {
+        let index = self
+            .0
+            .iter()
+            .position(|busy| busy.resource == id)
+            .expect("finished an uncommitted buffer use");
+        match NonZeroUsize::new(self.0[index].readers.get() - 1) {
+            Some(remaining) => {
+                self.0[index].readers = remaining;
+                None
+            }
+            None => Some(self.0.swap_remove(index).release_points),
+        }
+    }
+
+    #[cfg(any(feature = "backend_drm", test))]
+    fn defer_release(&mut self, id: K, point: P) -> Result<(), P> {
+        match self.0.iter_mut().find(|busy| busy.resource == id) {
+            Some(busy) => {
+                busy.release_points.push(point);
+                Ok(())
+            }
+            None => Err(point),
+        }
+    }
+}
+
+// Opaque buffer implementations, such as EGL, own their resource user data.
+// Keep a fallback for those; ordinary DMA-BUF commits never take this lock.
+static OPAQUE_BUFFER_USES: LazyLock<Mutex<RetainedBufferUses>> = LazyLock::new(Mutex::default);
+
+#[derive(Debug)]
+struct RetainedBufferUse(wl_buffer::WlBuffer);
+
+impl RetainedBufferUse {
+    fn commit(buffer: wl_buffer::WlBuffer) -> Self {
+        let reader = Self(buffer);
+        Self::uses(&reader.0).lock().unwrap().commit(reader.0.id());
+        reader
+    }
+
+    fn uses(buffer: &wl_buffer::WlBuffer) -> &Mutex<RetainedBufferUses> {
+        match buffer.data::<crate::backend::allocator::dmabuf::Dmabuf>() {
+            Some(dmabuf) => &dmabuf.0.wl_buffer_uses,
+            None => &OPAQUE_BUFFER_USES,
+        }
+    }
+}
+
+impl Drop for RetainedBufferUse {
+    fn drop(&mut self) {
+        let mut uses = Self::uses(&self.0).lock().unwrap();
+        // Serialize the event with new commits as well. Dead resources
+        // may remain in cached transactions or renderer elements.
+        if let Some(_points) = uses.finish(self.0.id()) {
+            if self.0.is_alive() {
+                self.0.release();
+            }
+            #[cfg(feature = "backend_drm")]
+            for point in _points {
+                signal_release_point(point);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "backend_drm")]
+fn signal_release_point(point: super::drm_syncobj::DrmSyncPoint) {
+    if let Err(err) = point.signal() {
+        tracing::error!("Failed to signal syncobj release point: {}", err);
+    }
+}
+
+/// A later unused commit may share a release timeline with an earlier commit
+/// still read by a renderer. Signaling the later point would signal both, so
+/// defer it until the resource's whole busy interval ends.
+#[cfg(feature = "backend_drm")]
+pub(crate) fn defer_buffer_release(buffer: &wl_buffer::WlBuffer, point: super::drm_syncobj::DrmSyncPoint) {
+    let mut uses = RetainedBufferUse::uses(buffer).lock().unwrap();
+    if let Err(point) = uses.defer_release(buffer.id(), point) {
+        signal_release_point(point);
+    }
+}
+
+#[cfg(test)]
+mod buffer_usage_tests {
+    use super::BufferUses;
+
+    #[test]
+    fn later_release_points_wait_for_the_last_reader() {
+        let mut uses = BufferUses::<u32, u64>::default();
+        uses.commit(1);
+        uses.commit(1);
+        uses.defer_release(1, 40).unwrap();
+        assert!(uses.finish(1).is_none());
+        uses.defer_release(1, 20).unwrap();
+        assert_eq!(uses.finish(1).unwrap().as_slice(), &[40, 20]);
+        assert!(uses.0.is_empty());
+        assert_eq!(uses.defer_release(1, 60), Err(60));
+    }
+
+    #[test]
+    fn exported_resources_have_independent_busy_intervals() {
+        let mut uses = BufferUses::<u32, u64>::default();
+        uses.commit(1);
+        uses.commit(2);
+        uses.defer_release(1, 10).unwrap();
+        uses.defer_release(2, 30).unwrap();
+        assert_eq!(uses.finish(2).unwrap().as_slice(), &[30]);
+        assert_eq!(uses.finish(1).unwrap().as_slice(), &[10]);
+        assert!(uses.0.is_empty());
+    }
+
+    #[test]
+    fn releasing_then_recommitting_starts_a_fresh_busy_interval() {
+        let mut uses = BufferUses::<u32, u64>::default();
+        uses.commit(1);
+        assert!(uses.finish(1).unwrap().is_empty());
+        uses.commit(1);
+        uses.defer_release(1, 50).unwrap();
+        assert_eq!(uses.finish(1).unwrap().as_slice(), &[50]);
+        assert!(uses.0.is_empty());
+    }
 }
 
 impl AttachedBuffer {
@@ -204,7 +376,7 @@ impl AttachedBuffer {
         };
         match super::shm::ShmUse::commit(buffer) {
             Ok(reader) => Self(Attachment::Shm(reader)),
-            Err(buffer) => Self::pending(buffer),
+            Err(buffer) => Self(Attachment::Retained(RetainedBufferUse::commit(buffer))),
         }
     }
 
@@ -219,13 +391,6 @@ impl AttachedBuffer {
     pub(crate) fn is_shm(&self) -> bool {
         matches!(self.0, Attachment::Shm(_))
     }
-
-    // Non-SHM release follows the original renderer and syncobj paths.
-    pub(crate) fn release_untracked(&self) {
-        if let Attachment::Raw(buffer) = &self.0 {
-            buffer.release();
-        }
-    }
 }
 
 impl std::ops::Deref for AttachedBuffer {
@@ -235,6 +400,7 @@ impl std::ops::Deref for AttachedBuffer {
         match &self.0 {
             Attachment::Raw(buffer) => buffer,
             Attachment::Shm(reader) => reader.buffer(),
+            Attachment::Retained(reader) => &reader.0,
         }
     }
 }
@@ -430,7 +596,10 @@ pub fn get_parent(surface: &WlSurface) -> Option<WlSurface> {
     PrivateSurfaceData::get_parent(surface)
 }
 
-/// Retrieve the children of this surface
+/// Retrieve the currently associated children of this surface.
+///
+/// An association may still await its parent's applied commit. Use the
+/// surface-tree traversal functions to inspect visible membership and order.
 pub fn get_children(surface: &WlSurface) -> Vec<WlSurface> {
     PrivateSurfaceData::get_children(surface)
 }

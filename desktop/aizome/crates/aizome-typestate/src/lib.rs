@@ -11,8 +11,9 @@
 //!    data and moving it is cheap ([`machine!`]).
 //! 2. Instance checks are impossible to forget. A transition that acts on an
 //!    answer to an earlier request takes a proof that the answer is current
-//!    ([`Generation`], [`Fresh`]); a destructive step takes a proof that
-//!    its target is the one the person confirmed ([`Reviewed`],
+//!    ([`Generation`], [`Fresh`]); an issuer's generative lifetime keeps
+//!    another issuer's answers from passing that check. A destructive step
+//!    takes a proof that its target is the one the person confirmed ([`Reviewed`],
 //!    [`Confirmed`]).
 //! 3. Signatures are narrow: a transition takes what it needs to decide, not
 //!    a value the caller picked for it.

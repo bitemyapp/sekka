@@ -126,26 +126,42 @@ fn main() {
         };
         sources.update(name.as_bytes());
         let mut files = Vec::new();
-        for f in ["Cargo.toml", "build.rs"] {
-            let p = dir.join(f);
-            if p.is_file() {
+        if name == "smithay" {
+            // One input manifest also drives Nix's package source and the
+            // checkout watcher. A new probe cannot reach only one of them.
+            let manifest = workspace.join("scripts/smithay-inputs.txt");
+            println!("cargo:rerun-if-changed={}", manifest.display());
+            for input in std::fs::read_to_string(manifest).expect("Smithay inputs").lines().filter(|s| !s.is_empty()) {
+                let p = dir.join(input);
                 println!("cargo:rerun-if-changed={}", p.display());
-                files.push(p);
+                if p.is_dir() {
+                    collect(&p, &mut files);
+                } else {
+                    assert!(p.is_file(), "Smithay input {} is missing", p.display());
+                    files.push(p);
+                }
             }
-        }
-        // Smithay's build script sets Rust cfgs from its GBM probes.
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|ext| ext == "c" || ext == "h") && p.is_file() {
+        } else {
+            for f in ["Cargo.toml", "build.rs"] {
+                let p = dir.join(f);
+                if p.is_file() {
                     println!("cargo:rerun-if-changed={}", p.display());
                     files.push(p);
                 }
             }
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|ext| ext == "c" || ext == "h") && p.is_file() {
+                        println!("cargo:rerun-if-changed={}", p.display());
+                        files.push(p);
+                    }
+                }
+            }
+            collect(&dir.join("src"), &mut files);
+            println!("cargo:rerun-if-changed={}", dir.join("src").display());
         }
-        collect(&dir.join("src"), &mut files);
         files.sort();
-        println!("cargo:rerun-if-changed={}", dir.join("src").display());
         let mut this = Sha256::new();
         for f in files {
             let rel = f.strip_prefix(&dir).unwrap_or(&f);

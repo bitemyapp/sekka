@@ -1,16 +1,16 @@
 use crate::{
     utils::{
         hook::{Hook, HookId},
-        Serial,
+        IsAlive, Serial,
     },
     wayland::compositor::SUBSURFACE_ROLE,
 };
 
 use super::{
     cache::MultiCache,
-    handlers::{is_effectively_sync, SurfaceUserData},
+    handlers::{is_effectively_sync, ChildOrder, ChildPositions, SurfaceUserData},
     transaction::{Blocker, Schedule, TransactionQueue, Update},
-    BufferAssignment, CompositorHandler, SurfaceAttributes, SurfaceData,
+    CompositorHandler, SurfaceAttributes, SurfaceData,
 };
 use std::{
     any::Any,
@@ -37,8 +37,8 @@ type DestructionHook = dyn Fn(&mut dyn Any, &WlSurface) + Send + Sync;
 /// fact that lifetime of objects are decided by Wayland-server to ensure
 /// the cleanup will be done properly, and we won't leak anything.
 ///
-/// Each node also appears within its children list, to allow relative placement
-/// between them.
+/// Association links construct commit dependencies. Applied child order,
+/// including placement above or below the parent, is cached separately.
 pub struct PrivateSurfaceData {
     parent: Option<WlSurface>,
     children: Vec<WlSurface>,
@@ -118,13 +118,6 @@ impl PrivateSurfaceData {
         })
     }
 
-    /// Initializes the surface, must be called at creation for state coherence
-    pub fn init(surface: &WlSurface) {
-        let mut my_data = Self::lock_user_data(surface);
-        debug_assert!(my_data.children.is_empty());
-        my_data.children.push(surface.clone());
-    }
-
     /// Cleans the `as_ref().user_data` of that surface, must be called when it is destroyed
     pub fn cleanup<D: CompositorHandler + 'static>(
         state: &mut D,
@@ -142,22 +135,14 @@ impl PrivateSurfaceData {
 
         let my_data_mutex = &surface_data.inner;
         let mut my_data = my_data_mutex.lock().unwrap();
-        // A directly desynchronized child may have inherited sync from
-        // this parent. Keep those children for submission outside the lock.
-        let mut orphans = std::mem::take(&mut my_data.children);
-        orphans.retain(|child| {
-            let child_mutex = &child.data::<SurfaceUserData>().unwrap().inner;
-            if std::ptr::eq(child_mutex, my_data_mutex) {
-                return false;
-            }
-            let mut child_guard = child_mutex.lock().unwrap();
-            child_guard.parent = None;
-            !child_guard.directly_synchronized()
-        });
-        let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
-        if let Some(BufferAssignment::NewBuffer(buffer)) = guard.current().buffer.take() {
-            buffer.release_untracked();
+        // Every orphan loses its parent association. Submit its local
+        // updates outside the lock, retaining each update's constraints.
+        let orphans = std::mem::take(&mut my_data.children);
+        for child in &orphans {
+            Self::lock_user_data(child).parent = None;
         }
+        let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
+        guard.current().buffer = None;
         guard.discard_cached();
         // No wl_surface.commit, no wl_buffer.release.
         guard.pending().buffer = None;
@@ -220,6 +205,7 @@ impl PrivateSurfaceData {
     ) -> bool {
         let data = Self::lock_user_data(surface);
         data.public_data.cached_state.apply_state(id, dh);
+        ChildPositions::apply(surface, &data.public_data);
         data.parent.as_ref().is_some_and(covered_by)
     }
 
@@ -318,7 +304,8 @@ impl PrivateSurfaceData {
             };
             // An earlier dependency still owns this edge until it submits,
             // dies, or the child independently drains its queue on desync.
-            if matches!(&latest.schedule, Schedule::Claimed(parent) if parent.is_alive()) {
+            if matches!(&latest.schedule, Schedule::Claimed(parent) if parent.upgrade().is_ok_and(|parent| parent.alive()))
+            {
                 continue;
             }
             if is_sync {
@@ -330,8 +317,16 @@ impl PrivateSurfaceData {
         if is_sync {
             my_data.synchronized.push_back(update);
         } else {
+            // Losing a parent can leave locally queued updates behind.
+            // Submit their constraints before this independent successor.
+            let earlier = std::mem::take(&mut my_data.synchronized);
             drop(my_data);
-            Self::submit(std::iter::once(update), surface, dh, state);
+            Self::submit(
+                earlier.into_iter().chain(std::iter::once(update)),
+                surface,
+                dh,
+                state,
+            );
         }
     }
 
@@ -452,12 +447,7 @@ impl PrivateSurfaceData {
 
     /// Retrieve the children surface (if any) of this surface
     pub fn get_children(parent: &WlSurface) -> Vec<WlSurface> {
-        Self::lock_user_data(parent)
-            .children
-            .iter()
-            .filter(|s| s.id() != parent.id())
-            .cloned()
-            .collect()
+        Self::lock_user_data(parent).children.clone()
     }
 
     /// Reorders a surface relative to one of its sibling
@@ -465,33 +455,13 @@ impl PrivateSurfaceData {
     /// Fails if `relative_to` is not a sibling or parent of `surface`.
     pub fn reorder(surface: &WlSurface, to: Location, relative_to: &WlSurface) -> Result<(), ()> {
         let parent = Self::get_parent(surface).ok_or(())?;
-
-        fn index_of(surface: &WlSurface, slice: &[WlSurface]) -> Option<usize> {
-            for (i, s) in slice.iter().enumerate() {
-                if s.id() == surface.id() {
-                    return Some(i);
-                }
-            }
-            None
-        }
-
-        let mut parent_guard = Self::lock_user_data(&parent);
-        let my_index = index_of(surface, &parent_guard.children).unwrap();
-        let mut other_index = match index_of(relative_to, &parent_guard.children) {
-            Some(idx) => idx,
-            None => return Err(()),
-        };
-        let me = parent_guard.children.remove(my_index);
-        if my_index < other_index {
-            other_index -= 1;
-        }
-        let new_index = match to {
-            Location::Before => other_index,
-            Location::After => other_index + 1,
-        };
-        parent_guard.children.insert(new_index, me);
-
-        Ok(())
+        Self::with_states(&parent, |states| {
+            states
+                .cached_state
+                .get::<ChildOrder>()
+                .pending()
+                .reorder(surface, to, relative_to, &parent)
+        })
     }
 }
 
@@ -528,6 +498,7 @@ impl PrivateSurfaceData {
             &mut processor,
             &mut post_filter,
             reverse,
+            None,
         );
     }
 
@@ -539,6 +510,7 @@ impl PrivateSurfaceData {
         processor: &mut F2,
         post_filter: &mut F3,
         reverse: bool,
+        parent: Option<&WlSurface>,
     ) -> bool
     where
         F1: FnMut(&WlSurface, &SurfaceData, &T) -> TraversalAction<T>,
@@ -546,25 +518,35 @@ impl PrivateSurfaceData {
         F3: FnMut(&WlSurface, &SurfaceData, &T) -> bool,
     {
         let data_guard = &mut *Self::lock_user_data(surface);
+        if parent.is_some_and(|parent| data_guard.parent.as_ref() != Some(parent)) {
+            return true;
+        }
         // call the filter on ourselves
         match filter(surface, &data_guard.public_data, initial) {
             TraversalAction::DoChildren(t) => {
-                // loop over children
-                if reverse {
-                    for c in data_guard.children.iter().rev() {
-                        if c.id() == surface.id() {
-                            processor(surface, &data_guard.public_data, initial);
-                        } else if !Self::map(c, &t, filter, processor, post_filter, true) {
+                if !data_guard.public_data.cached_state.has::<ChildOrder>() {
+                    processor(surface, &data_guard.public_data, initial);
+                    return post_filter(surface, &data_guard.public_data, initial);
+                }
+                let mut order = data_guard.public_data.cached_state.get::<ChildOrder>();
+                let children = &order.current().children;
+                for index in 0..children.len() {
+                    let entry = &children[if reverse {
+                        children.len() - 1 - index
+                    } else {
+                        index
+                    }];
+                    if let Some(role) = entry {
+                        let Ok(role) = role.upgrade() else { continue };
+                        let child = role
+                            .data::<super::handlers::SubsurfaceUserData>()
+                            .unwrap()
+                            .surface();
+                        if !Self::map(child, &t, filter, processor, post_filter, reverse, Some(surface)) {
                             return false;
                         }
-                    }
-                } else {
-                    for c in &data_guard.children {
-                        if c.id() == surface.id() {
-                            processor(surface, &data_guard.public_data, initial);
-                        } else if !Self::map(c, &t, filter, processor, post_filter, false) {
-                            return false;
-                        }
+                    } else {
+                        processor(surface, &data_guard.public_data, initial);
                     }
                 }
                 post_filter(surface, &data_guard.public_data, initial)

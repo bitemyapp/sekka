@@ -2356,11 +2356,34 @@ report ready, and `--no-session` suppresses readiness on every backend.
 
 Aizome's [Smithay fork](desktop/aizome/smithay/SEKKA.md) and
 `aizome-typestate` build from the tree under Aizome's lockfile. Changes to
-either affect the core and logic ABI. Keep the workspace stubs and the
-package's source filter in sync with their build inputs. The SHM
-[protocol tests](desktop/aizome/crates/aizome-comp/tests/protocols/shm.rs)
-need a working render node for the GLES cases. They check the selected
-renderer and also run against Pixman. Run both with
+either affect the core and logic ABI. Smithay's library build inputs live
+in [one manifest](desktop/aizome/scripts/smithay-inputs.txt), consumed by
+the package's source filter, the core's ABI fingerprint and `aizome-dev`'s
+watcher. Add new probes or other library inputs there.
+
+`nix build .#checks.x86_64-linux.aizome-shm` is an automated component gate
+for the compositor [protocol tests](desktop/aizome/crates/aizome-comp/tests/protocols.rs)
+against Pixman, `aizome-dev`'s input watcher, and the fork's complete `src/`
+unit tests. The standalone unit-test manifest keeps the dependency and
+feature closure Aizome activates, omitting upstream dev-dependencies used
+only by examples and benchmarks, so it can use Aizome's existing lockfile
+and vendor closure. A unit test that starts needing one must extend that
+closure deliberately. The feature list comes from Aizome's workspace
+manifest. The check builds its own compositor and logic together, because
+protocol test dependencies can change their ABI; it never replaces the
+shipped package's core or changes its build feature set.
+
+The GLES protocol cases are an additional required local gate for changes
+to SHM uploads or buffer ownership. Run on a machine with a working render
+node; these tests assert that GLES was selected, so a Pixman fallback fails.
+The generic Nix sandbox does not have that device. From the repository root:
+
+```sh
+nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml \
+  -p aizome-comp --test protocols -- --skip _pixman --test-threads=1
+```
+
+Run the complete protocol suite against both renderers with
 
 ```sh
 nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp --test protocols

@@ -2,7 +2,7 @@
 
 Aizome builds this fork as a path dependency. Smithay owns the lifetime
 of each shared-memory buffer from commit through its last reader. The
-state machine uses [aizome-typestate](../crates/aizome-typestate), imported
+state machine uses [aizome-typestate](../crates/aizome-typestate), based on the import
 from [Sekka #290](https://github.com/bitemyapp/sekka/pull/290) at
 `57db921e`. See [#600](https://github.com/bitemyapp/sekka/pull/600)
 for the earlier compositor-side work.
@@ -47,6 +47,22 @@ The local behavior changes are concentrated in three places.
   independent copy, including a retry in that context, can replace
   client storage. A [Pixman image](src/backend/renderer/pixman/mod.rs)
   keeps a read alive across clones.
+- Subsurface content and visible membership have separate snapshots.
+  A desynchronized child can apply its content while its addition,
+  position and stacking wait for the parent's applied commit. Order is
+  copied only when membership or stacking changes. Snapshots use weak
+  role handles, so destroying a role takes effect immediately and a
+  delayed parent cannot restore an old association.
+- Committed DMA-BUF attachments also retain release ownership through
+  cached updates and renderer references. Counts are local to the
+  allocation and distinguish exported Wayland resources. The common
+  single-resource case uses inline storage. Explicit release points
+  wait for the last read of that resource, including a cached commit
+  discarded while an earlier renderer still reads the same buffer.
+- Request generations in the shared typestate library use invariant
+  lifetime brands. Tickets from two issuers of the same request kind
+  cannot be exchanged. A synchronous or asynchronous owner establishes
+  the scope without allocating a runtime identity.
 
 ## Porting from upstream
 
@@ -60,8 +76,12 @@ The local behavior changes are concentrated in three places.
   If the only drawing context is lost, new content needs a new commit.
 - `commit_synchronized` identifies callbacks covered by the root.
   Effective desynchronization submits previously synchronized commits.
-  A child position changes on the parent's commit. The hidden
-  `Cacheable::COMMIT_ON_PARENT` flag is reserved for that position state.
+  Destroying a subsurface role removes the association and submits
+  locally queued content that has become independent. Dependencies
+  already reachable from an independent update retain their constraints.
+  A child's addition, stacking and position change on the parent's
+  applied commit. Parent position snapshots merge as ordinary cached
+  values before updating the child.
 - Blockers express readiness (`Pending` or `Released`). The fork drops
   `BlockerState::Cancelled`. Discarding the dependencies of a cancelled
   parent could strand an independent child or bypass a shared fence.

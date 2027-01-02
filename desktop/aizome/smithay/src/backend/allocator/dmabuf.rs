@@ -19,11 +19,11 @@ use super::{Allocator, Buffer, Format, Fourcc, Modifier};
 use crate::backend::drm::DrmNode;
 use crate::utils::{Buffer as BufferCoords, Size};
 #[cfg(feature = "wayland_frontend")]
-use crate::wayland::compositor::{Blocker, BlockerState};
+use crate::wayland::compositor::{Blocker, BlockerState, RetainedBufferUses};
 use std::hash::{Hash, Hasher};
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "backend_drm")]
+#[cfg(any(feature = "backend_drm", feature = "wayland_frontend"))]
 use std::sync::Mutex;
 use std::sync::{Arc, Weak};
 use std::{error, fmt};
@@ -50,6 +50,9 @@ pub(crate) struct DmabufInternal {
     /// This is inferred from client apis, however there is no kernel api or guarantee this is correct
     #[cfg(feature = "backend_drm")]
     node: Mutex<Option<DrmNode>>,
+    /// Committed readers, independently counted for each exported wl_buffer.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) wl_buffer_uses: Mutex<RetainedBufferUses>,
 }
 
 #[derive(Debug)]
@@ -222,6 +225,8 @@ impl Dmabuf {
                 flags,
                 #[cfg(feature = "backend_drm")]
                 node: Mutex::new(None),
+                #[cfg(feature = "wayland_frontend")]
+                wl_buffer_uses: Mutex::default(),
             },
         }
     }

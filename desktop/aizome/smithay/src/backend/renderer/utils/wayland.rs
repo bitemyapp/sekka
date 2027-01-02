@@ -83,12 +83,9 @@ struct InnerBuffer {
 impl Drop for InnerBuffer {
     #[inline]
     fn drop(&mut self) {
-        self.buffer.release_untracked();
         #[cfg(feature = "backend_drm")]
-        if let Some(release_point) = &self.release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
+        if let Some(release_point) = self.release_point.take() {
+            compositor::defer_buffer_release(&self.buffer, release_point);
         }
     }
 }
@@ -250,6 +247,10 @@ impl RendererSurfaceState {
                     // This results in us rendering nothing (can happen e.g. for failed egl-buffer-calls),
                     // but it is better than crashing the compositor for a bad buffer
                     self.reset();
+                    #[cfg(feature = "backend_drm")]
+                    {
+                        *syncobj_state = DrmSyncobjCachedState::default();
+                    }
                     return;
                 }
                 self.buffer_has_alpha = buffer_has_alpha(&buffer);
@@ -258,16 +259,18 @@ impl RendererSurfaceState {
 
                 if buffer.is_shm() {
                     new_shm = Some(buffer);
-                } else if !self.buffer().is_some_and(|b| b == *buffer) {
+                } else {
+                    #[cfg(feature = "backend_drm")]
+                    let (acquire_point, release_point) = syncobj_state.take_points();
                     self.buffer = SurfaceBuffer::Retained {
                         retry: None,
                         buffer: Buffer {
                             inner: Arc::new(InnerBuffer {
                                 buffer,
                                 #[cfg(feature = "backend_drm")]
-                                acquire_point: syncobj_state.acquire_point.take(),
+                                acquire_point,
                                 #[cfg(feature = "backend_drm")]
-                                release_point: syncobj_state.release_point.take(),
+                                release_point,
                             }),
                         },
                     };

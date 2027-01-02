@@ -87,7 +87,6 @@ where
 
                 state.compositor_state().surfaces.push(surface.clone());
 
-                PrivateSurfaceData::init(&surface);
                 state.new_surface(&surface);
             }
             wl_compositor::Request::CreateRegion { id } => {
@@ -128,18 +127,7 @@ impl Cacheable for SurfaceAttributes {
     }
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
         if self.buffer.is_some() {
-            if let Some(BufferAssignment::NewBuffer(buffer)) =
-                std::mem::replace(&mut into.buffer, self.buffer)
-            {
-                let new_buffer = into.buffer.as_ref().and_then(|b| match b {
-                    BufferAssignment::Removed => None,
-                    BufferAssignment::NewBuffer(buffer) => Some(buffer),
-                });
-
-                if Some(&*buffer) != new_buffer.map(|b| &**b) {
-                    buffer.release_untracked();
-                }
-            }
+            into.buffer = self.buffer;
         }
         into.buffer_delta = self.buffer_delta;
         into.buffer_scale = self.buffer_scale;
@@ -491,7 +479,7 @@ where
                     return;
                 }
 
-                data_init.init(
+                let subsurface = data_init.init(
                     id,
                     SubsurfaceUserData {
                         surface: surface.clone(),
@@ -499,7 +487,19 @@ where
                 );
 
                 super::with_states(&surface, |states| {
-                    states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new)
+                    states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new);
+                    states
+                        .data_map
+                        .get::<SubsurfaceState>()
+                        .unwrap()
+                        .sync
+                        .store(true, Ordering::Release);
+                });
+                super::with_states(&parent, |states| {
+                    let mut order = states.cached_state.get::<ChildOrder>();
+                    let pending = order.pending();
+                    pending.children.push(Some(subsurface.downgrade()));
+                    pending.changed = true;
                 });
 
                 state.new_subsurface(&surface, &parent);
@@ -543,8 +543,6 @@ impl Default for SubsurfaceCachedState {
 }
 
 impl Cacheable for SubsurfaceCachedState {
-    const COMMIT_ON_PARENT: bool = true;
-
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         Self {
             location: self.location,
@@ -560,17 +558,36 @@ impl Cacheable for SubsurfaceCachedState {
 // synchronization mode. Key by the role object so a destroyed/recreated
 // subsurface cannot inherit an old position from a delayed parent commit.
 #[derive(Default)]
-struct ChildPositions(HashMap<Weak<WlSubsurface>, Point<i32, Logical>>);
+pub(super) struct ChildPositions(HashMap<Weak<WlSubsurface>, Point<i32, Logical>>);
 
 impl Cacheable for ChildPositions {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
         std::mem::take(self)
     }
 
-    fn merge_into(self, _into: &mut Self, _dh: &DisplayHandle) {
-        for (role, location) in self.0 {
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        if into.0.is_empty() {
+            *into = self;
+        } else {
+            into.0.extend(self.0);
+        }
+    }
+}
+
+impl ChildPositions {
+    pub(super) fn apply(parent: &WlSurface, states: &super::SurfaceData) {
+        if !states.cached_state.has::<Self>() {
+            return;
+        }
+        let positions = std::mem::take(&mut states.cached_state.get::<Self>().current().0);
+        for (role, location) in positions {
             let Ok(role) = role.upgrade() else { continue };
             let child = role.data::<SubsurfaceUserData>().unwrap().surface();
+            // During a destruction callback the backend may still resolve
+            // the old role, but its parent link has already been removed.
+            if PrivateSurfaceData::get_parent(child).as_ref() != Some(parent) {
+                continue;
+            }
             PrivateSurfaceData::with_states(child, |state| {
                 state
                     .cached_state
@@ -579,6 +596,79 @@ impl Cacheable for ChildPositions {
                     .location = location;
             });
         }
+    }
+}
+
+// The parent's applied order controls visibility and stacking. The live
+// parent links are used separately to construct commit dependencies.
+pub(super) struct ChildOrder {
+    pub(super) children: Vec<Option<Weak<WlSubsurface>>>,
+    changed: bool,
+}
+
+impl Default for ChildOrder {
+    fn default() -> Self {
+        Self {
+            children: vec![None],
+            changed: false,
+        }
+    }
+}
+
+impl Cacheable for ChildOrder {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        if std::mem::take(&mut self.changed) {
+            Self {
+                children: self.children.clone(),
+                changed: true,
+            }
+        } else {
+            Self {
+                children: Vec::new(),
+                changed: false,
+            }
+        }
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        if self.changed {
+            *into = self;
+        }
+    }
+}
+
+impl ChildOrder {
+    pub(super) fn reorder(
+        &mut self,
+        surface: &WlSurface,
+        to: Location,
+        relative: &WlSurface,
+        parent: &WlSurface,
+    ) -> Result<(), ()> {
+        if surface == relative {
+            return Err(());
+        }
+        let index_of = |needle: &WlSurface| {
+            self.children.iter().position(|entry| match entry {
+                None => needle == parent,
+                Some(role) => role
+                    .upgrade()
+                    .is_ok_and(|role| role.data::<SubsurfaceUserData>().unwrap().surface() == needle),
+            })
+        };
+        let mine = index_of(surface).ok_or(())?;
+        let mut other = index_of(relative).ok_or(())?;
+        let child = self.children.remove(mine);
+        if mine < other {
+            other -= 1;
+        }
+        let index = match to {
+            Location::Before => other,
+            Location::After => other + 1,
+        };
+        self.children.insert(index, child);
+        self.changed = true;
+        Ok(())
     }
 }
 
@@ -596,6 +686,9 @@ impl SubsurfaceState {
 
 /// Check if a (sub)surface is effectively sync
 pub fn is_effectively_sync(surface: &wl_surface::WlSurface) -> bool {
+    let Some(parent) = PrivateSurfaceData::get_parent(surface) else {
+        return false;
+    };
     let is_direct_sync = PrivateSurfaceData::with_states(surface, |state| {
         state
             .data_map
@@ -606,11 +699,7 @@ pub fn is_effectively_sync(surface: &wl_surface::WlSurface) -> bool {
     if is_direct_sync {
         return true;
     }
-    if let Some(parent) = PrivateSurfaceData::get_parent(surface) {
-        is_effectively_sync(&parent)
-    } else {
-        false
-    }
+    is_effectively_sync(&parent)
 }
 
 impl<D> Dispatch<WlSubsurface, SubsurfaceUserData, D> for CompositorState
@@ -692,13 +781,23 @@ where
     }
 
     fn destroyed(
-        _state: &mut D,
+        state: &mut D,
         _client_id: wayland_server::backend::ClientId,
         object: &WlSubsurface,
         data: &SubsurfaceUserData,
     ) {
         if let Some(parent) = PrivateSurfaceData::get_parent(&data.surface) {
             PrivateSurfaceData::with_states(&parent, |state| {
+                let mut order = state.cached_state.get::<ChildOrder>();
+                order
+                    .pending()
+                    .children
+                    .retain(|role| role.as_ref() != Some(&object.downgrade()));
+                order
+                    .current()
+                    .children
+                    .retain(|role| role.as_ref() != Some(&object.downgrade()));
+                order.pending().changed = true;
                 if state.cached_state.has::<ChildPositions>() {
                     state
                         .cached_state
@@ -716,12 +815,15 @@ where
                 .get::<SubsurfaceState>()
                 .unwrap()
                 .sync
-                .store(true, Ordering::Release);
+                .store(false, Ordering::Release);
 
             let mut guard = state.cached_state.get::<SubsurfaceCachedState>();
             *guard.pending() = Default::default();
             *guard.current() = Default::default();
         });
+        if let Some(handle) = data.surface.handle().upgrade() {
+            PrivateSurfaceData::desynchronize(&data.surface, &handle.into(), state);
+        }
     }
 }
 

@@ -147,7 +147,7 @@ impl Transaction {
         }
         let (surface, id) = self.root;
         if let Some(root) = live(&surface) {
-            PrivateSurfaceData::with_states(&root, |states| states.cached_state.apply_state(id, dh));
+            PrivateSurfaceData::apply_state(&root, id, dh, |_| false);
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &root);
             state.commit(&root);
         }

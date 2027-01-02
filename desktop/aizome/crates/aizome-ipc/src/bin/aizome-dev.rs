@@ -512,7 +512,7 @@ impl Dev {
             }
             return Err(format!(
                 "the logic was built against another compositor core than the session's \
-                 (session: {}; this build: {parts}).{what} The core changed (its sources, Sukumo, \
+                 (session: {}; this build: {parts}).{what} The core changed (its sources, Smithay, Sukumo, \
                  the lock file, the toolchain or the flags): that runs at the next login",
                 self.core_str("abi_parts"),
             ));
@@ -610,7 +610,10 @@ fn plan(changed: &[PathBuf], checkout: &Path) -> BTreeSet<What> {
             continue;
         }
         // Only the compositor depends on the fork and its state machine.
-        if p.starts_with("smithay") || p.starts_with("crates/aizome-typestate") {
+        if p.starts_with("smithay")
+            || p == Path::new("scripts/smithay-inputs.txt")
+            || p.starts_with("crates/aizome-typestate")
+        {
             out.insert(What::Logic);
             continue;
         }
@@ -792,20 +795,15 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 /// Every source file's modification time, relative to the checkout.
 fn snapshot(checkout: &Path) -> BTreeMap<PathBuf, SystemTime> {
     let mut out = BTreeMap::new();
-    for top in [
-        "crates",
-        "apps",
-        "sukumo/crates",
-        "Cargo.toml",
-        "Cargo.lock",
-        // Match the Smithay inputs to the compositor core's ABI fingerprint.
-        "smithay/src",
-        "smithay/Cargo.toml",
-        "smithay/build.rs",
-        "smithay/test_gbm_bo_create_with_modifiers2.c",
-        "smithay/test_gbm_bo_get_fd_for_plane.c",
-    ] {
+    for top in ["crates", "apps", "sukumo/crates", "Cargo.toml", "Cargo.lock", "scripts/smithay-inputs.txt"] {
         walk(checkout, &checkout.join(top), &mut out);
+    }
+    // Read the checkout's list so an installed aizome-dev also sees newly
+    // added inputs. Older checkouts use the list this command was built with.
+    let inputs = std::fs::read_to_string(checkout.join("scripts/smithay-inputs.txt"))
+        .unwrap_or_else(|_| include_str!("../../../../scripts/smithay-inputs.txt").into());
+    for input in inputs.lines().filter(|s| !s.is_empty()) {
+        walk(checkout, &checkout.join("smithay").join(input), &mut out);
     }
     if checkout.parent().and_then(Path::parent).is_some_and(|root| root.join("desktop/aizome") == checkout) {
         for top in ["../../apps/yukimi/crates", "../../apps/yukimi/Cargo.toml"] {
@@ -892,6 +890,23 @@ mod tests {
         let changed = changed_files(&before, &snapshot(&checkout));
         assert_eq!(changed, inputs);
         assert_eq!(plan(&changed, &checkout), BTreeSet::from([What::Logic]));
+        std::fs::remove_dir_all(checkout).unwrap();
+    }
+
+    #[test]
+    fn watches_new_smithay_inputs_from_the_checkout_manifest() {
+        let checkout = temp_root("new-smithay-input");
+        std::fs::create_dir_all(checkout.join("scripts")).unwrap();
+        std::fs::create_dir_all(checkout.join("smithay")).unwrap();
+        let manifest = "scripts/smithay-inputs.txt";
+        let probe = "smithay/new_build_probe.c";
+        std::fs::write(checkout.join(manifest), "new_build_probe.c\n").unwrap();
+        let before = snapshot(&checkout);
+        std::fs::write(checkout.join(probe), "int main(void) {}\n").unwrap();
+        let changed = changed_files(&before, &snapshot(&checkout));
+        assert_eq!(changed, [PathBuf::from(probe)]);
+        assert_eq!(plan(&changed, &checkout), BTreeSet::from([What::Logic]));
+        assert_eq!(plan(&[PathBuf::from(manifest)], &checkout), BTreeSet::from([What::Logic]));
         std::fs::remove_dir_all(checkout).unwrap();
     }
 

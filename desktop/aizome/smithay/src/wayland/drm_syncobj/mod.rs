@@ -10,8 +10,9 @@
 //! `true`. Or it won't be possible to create the blocker. This is similar to other
 //! implementations.
 //!
-//! The release fence is signalled when all references to a
-//! [`Buffer`][crate::backend::renderer::utils::Buffer] are dropped.
+//! Release fences are signalled after all committed uses of the same
+//! `wl_buffer` finish, including cached attachments and references to
+//! [`Buffer`][crate::backend::renderer::utils::Buffer].
 //!
 //! ```no_run
 //! # use smithay::delegate_drm_syncobj;
@@ -94,6 +95,28 @@ pub struct DrmSyncobjCachedState {
     pub acquire_point: Option<DrmSyncPoint>,
     /// Timeline point to be signaled when server is done with buffer
     pub release_point: Option<DrmSyncPoint>,
+    buffer: Option<wayland_server::protocol::wl_buffer::WlBuffer>,
+}
+
+impl DrmSyncobjCachedState {
+    pub(crate) fn take_points(&mut self) -> (Option<DrmSyncPoint>, Option<DrmSyncPoint>) {
+        // Identity is only needed while this state owns its release point.
+        // The renderer's attachment takes over that ownership now.
+        self.buffer = None;
+        (self.acquire_point.take(), self.release_point.take())
+    }
+}
+
+impl Drop for DrmSyncobjCachedState {
+    fn drop(&mut self) {
+        if let Some(release_point) = self.release_point.take() {
+            if let Some(buffer) = &self.buffer {
+                compositor::defer_buffer_release(buffer, release_point);
+            } else if let Err(err) = release_point.signal() {
+                tracing::error!("Failed to signal syncobj release point: {}", err);
+            }
+        }
+    }
 }
 
 impl Cacheable for DrmSyncobjCachedState {
@@ -101,18 +124,15 @@ impl Cacheable for DrmSyncobjCachedState {
         Self {
             acquire_point: self.acquire_point.take(),
             release_point: self.release_point.take(),
+            buffer: self.buffer.take(),
         }
     }
 
-    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+    fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
         if self.acquire_point.is_some() && self.release_point.is_some() {
-            if let Some(release_point) = &into.release_point {
-                if let Err(err) = release_point.signal() {
-                    tracing::error!("Failed to signal syncobj release point: {}", err);
-                }
-            }
-            into.acquire_point = self.acquire_point;
-            into.release_point = self.release_point;
+            // The replaced state drops its unconsumed release point. Points
+            // moved into a renderer buffer remain owned by that buffer.
+            std::mem::swap(into, &mut self);
         }
     }
 }
@@ -220,6 +240,10 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
             if let Some(syncobj_surface) = data.borrow().as_ref() {
                 let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
                 let pending = cached.pending();
+                pending.buffer = pending
+                    .release_point
+                    .as_ref()
+                    .and_then(|_| new_buffer.map(|buffer| (**buffer).clone()));
                 if pending.acquire_point.is_some() && new_buffer.is_none() {
                     syncobj_surface.post_error(
                         wp_linux_drm_syncobj_surface_v1::Error::NoBuffer as u32,
@@ -264,16 +288,9 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-        if let Some(release_point) = &cached.pending().release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
-        }
-        if let Some(release_point) = &cached.current().release_point {
-            if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
-            }
-        }
+        *cached.pending() = DrmSyncobjCachedState::default();
+        *cached.current() = DrmSyncobjCachedState::default();
+        cached.discard_cached();
     });
 }
 
@@ -511,5 +528,182 @@ macro_rules! delegate_drm_syncobj {
         $crate::reexports::wayland_server::delegate_dispatch!($(@< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $ty: [
             $crate::reexports::wayland_protocols::wp::linux_drm_syncobj::v1::server::wp_linux_drm_syncobj_timeline_v1::WpLinuxDrmSyncobjTimelineV1: $crate::wayland::drm_syncobj::DrmSyncobjTimelineData
         ] => $crate::wayland::drm_syncobj::DrmSyncobjState);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use std::{fs::OpenOptions, os::unix::net::UnixStream};
+
+    use drm::control::Device;
+    use wayland_server::{backend::ClientData, protocol::wl_buffer::WlBuffer, Display};
+
+    use super::*;
+    use crate::{
+        backend::{
+            allocator::{
+                dmabuf::{Dmabuf, DmabufFlags},
+                Fourcc, Modifier,
+            },
+            renderer::utils::Buffer,
+        },
+        utils::DeviceFd,
+        wayland::compositor::AttachedBuffer,
+    };
+
+    struct TestClient;
+    impl ClientData for TestClient {}
+
+    struct TestState;
+    impl Dispatch<WlBuffer, Dmabuf> for TestState {
+        fn request(
+            _state: &mut Self,
+            _client: &Client,
+            _resource: &WlBuffer,
+            _request: wayland_server::protocol::wl_buffer::Request,
+            _data: &Dmabuf,
+            _dh: &DisplayHandle,
+            _data_init: &mut DataInit<'_, Self>,
+        ) {
+            unreachable!("test client sends no requests")
+        }
+    }
+
+    // These tests only exercise ownership and real kernel timeline signaling;
+    // they never import pixels or modeset. A render node with timeline support
+    // is optional, while the generic tracker tests run on every build host.
+    fn timeline() -> Option<(DrmDeviceFd, DrmTimeline)> {
+        for entry in std::fs::read_dir("/dev/dri").ok()?.flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("renderD") {
+                continue;
+            }
+            let Ok(file) = OpenOptions::new().read(true).write(true).open(entry.path()) else {
+                continue;
+            };
+            let device = DrmDeviceFd::new(DeviceFd::from(std::os::fd::OwnedFd::from(file)));
+            let Ok(handle) = device.create_syncobj(false) else {
+                continue;
+            };
+            let imported = device
+                .syncobj_to_fd(handle, false)
+                .and_then(|fd| DrmTimeline::new(&device, fd));
+            device.destroy_syncobj(handle).unwrap();
+            if let Ok(timeline) = imported {
+                if timeline.query_signalled_point().is_ok() {
+                    return Some((device, timeline));
+                }
+            }
+        }
+        None
+    }
+
+    fn resource() -> (Display<TestState>, UnixStream, WlBuffer) {
+        let display = Display::new().unwrap();
+        let mut dh = display.handle();
+        let (server, client) = UnixStream::pair().unwrap();
+        let connection = dh.insert_client(server, Arc::new(TestClient)).unwrap();
+        // Only the wl_buffer identity matters here. No renderer accesses this
+        // descriptor, and the idle client does not parse the server-created ID.
+        let mut builder = Dmabuf::builder((1, 1), Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4);
+        let buffer = connection
+            .create_resource::<WlBuffer, Dmabuf, TestState>(&dh, 1, builder.build().unwrap())
+            .unwrap();
+        (display, client, buffer)
+    }
+
+    fn point(timeline: &DrmTimeline, point: u64) -> DrmSyncPoint {
+        DrmSyncPoint {
+            timeline: timeline.clone(),
+            point,
+        }
+    }
+
+    #[test]
+    fn discarded_later_point_waits_for_a_retained_renderer() {
+        let Some((_device, timeline)) = timeline() else {
+            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
+            return;
+        };
+        let (_display, _client, buffer) = resource();
+        let rendered = Buffer::with_explicit(buffer.clone(), point(&timeline, 1), point(&timeline, 2));
+        let retained = rendered.clone();
+        drop(rendered);
+        let unread = AttachedBuffer::pending(buffer.clone()).commit();
+        let cached = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 3)),
+            release_point: Some(point(&timeline, 4)),
+            buffer: Some(buffer),
+        };
+        drop((unread, cached));
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(retained);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
+    #[test]
+    fn repeated_explicit_uses_defer_every_point_until_idle() {
+        let Some((_device, timeline)) = timeline() else {
+            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
+            return;
+        };
+        let (_display, _client, buffer) = resource();
+        let first = Buffer::with_explicit(buffer.clone(), point(&timeline, 1), point(&timeline, 2));
+        let second = Buffer::with_explicit(buffer, point(&timeline, 3), point(&timeline, 4));
+        drop(first);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(second);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
+    #[test]
+    fn discarded_unread_commit_signals_without_waiting_for_acquire() {
+        let Some((_device, timeline)) = timeline() else {
+            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
+            return;
+        };
+        let (_display, _client, buffer) = resource();
+        let unread = AttachedBuffer::pending(buffer.clone()).commit();
+        let cached = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 3)),
+            release_point: Some(point(&timeline, 4)),
+            buffer: Some(buffer),
+        };
+        drop(cached);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(unread);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
+    #[test]
+    fn transferring_points_releases_the_cached_resource_identity() {
+        let Some((_device, timeline)) = timeline() else {
+            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
+            return;
+        };
+        let (mut display, _client, buffer) = resource();
+        let allocation = buffer.data::<Dmabuf>().unwrap().weak();
+        let mut cached = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 1)),
+            release_point: Some(point(&timeline, 2)),
+            buffer: Some(buffer.clone()),
+        };
+        let points = cached.take_points();
+        display
+            .handle()
+            .backend_handle()
+            .destroy_object::<TestState>(&buffer.id())
+            .unwrap();
+        drop(buffer);
+        display.dispatch_clients(&mut TestState).unwrap();
+        drop(display);
+        assert!(
+            allocation.is_gone(),
+            "consumed sync state retained the dead wl_buffer"
+        );
+        // State left current through a null-buffer commit owns no release point.
+        drop(cached);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(points);
     }
 }

@@ -24,6 +24,7 @@
 // and described in `transaction.rs`.
 
 use std::{
+    any::TypeId,
     collections::VecDeque,
     sync::{Mutex, MutexGuard},
 };
@@ -56,12 +57,6 @@ use crate::utils::Serial;
 /// be to copy `self` into the current state, but more complex cases require
 /// additional logic.
 pub trait Cacheable: Default {
-    /// Reserved for SubsurfaceCachedState. ChildPositions snapshots and
-    /// applies it on the parent commit. Other types must keep the default,
-    /// or their commits will be skipped without a parent-side writer.
-    #[doc(hidden)]
-    const COMMIT_ON_PARENT: bool = false;
-
     /// Produce a new state to be cached from the pending state
     fn commit(&mut self, dh: &DisplayHandle) -> Self;
     /// Merge a state update into the current state
@@ -88,7 +83,7 @@ impl<T: Default> Default for CachedState<T> {
 
 impl<T> CachedState<T> {
     /// Drop outstanding snapshots here, while it is safe to send events.
-    pub(super) fn discard_cached(&mut self) {
+    pub(crate) fn discard_cached(&mut self) {
         self.cache.clear();
     }
 
@@ -112,7 +107,9 @@ impl_downcast!(Cache);
 
 impl<T: Cacheable + 'static> Cache for Mutex<CachedState<T>> {
     fn commit(&self, commit_id: Option<Serial>, dh: &DisplayHandle) {
-        if T::COMMIT_ON_PARENT {
+        // Position belongs to the parent's update. Its applied snapshot
+        // writes this one built-in type after the ordinary caches merge.
+        if TypeId::of::<T>() == TypeId::of::<super::SubsurfaceCachedState>() {
             return;
         }
         let mut guard = self.lock().unwrap();
