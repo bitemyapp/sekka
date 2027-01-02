@@ -1,0 +1,228 @@
+Image lifetimes verification controls, 2 January 2027 UTC
+Measured/compile source: 3a52060ad518a055d60ce757430f9c48a2519004
+All controls ran through ssh wx-workstation.
+
+Command: /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/validate-replay.py /tmp/sekka-604-image-lifetimes.li0ur4ua
+PASS: default, python -O, poisoned Git environment; hash/tree failures stay closed under -O; outside owned repository, index and refs unchanged.
+
+[
+  {
+    "name": "default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "final-recipe-default",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "final-recipe-optimized",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.azk0962b/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.azk0962b/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "final-recipe-poisoned-git-environment",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/final-recipe-source.tar",
+    "exit": 0,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "0",
+      "GIT_CONFIG_GLOBAL": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-global-config",
+      "GIT_CONFIG_SYSTEM": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-global-config",
+      "GIT_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git",
+      "GIT_COMMON_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git",
+      "GIT_WORK_TREE": "/tmp/sekka-replay-owned-controls.azk0962b/outside",
+      "GIT_INDEX_FILE": "/tmp/sekka-replay-owned-controls.azk0962b/outside/outside-index",
+      "GIT_OBJECT_DIRECTORY": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git/objects",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/tmp/sekka-replay-owned-controls.azk0962b/outside/.git/objects",
+      "GIT_TEMPLATE_DIR": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-template",
+      "GIT_CONFIG_COUNT": "2",
+      "GIT_CONFIG_KEY_0": "core.hooksPath",
+      "GIT_CONFIG_VALUE_0": "/tmp/sekka-replay-owned-controls.azk0962b/outside/owned-hooks",
+      "GIT_CONFIG_KEY_1": "init.defaultObjectFormat",
+      "GIT_CONFIG_VALUE_1": "sha256",
+      "GIT_NAMESPACE": "owned-poison"
+    }
+  },
+  {
+    "name": "invalid-record-hash",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.azk0962b/invalid-record-hash/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  },
+  {
+    "name": "invalid-tree-inventory",
+    "command": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-replay-owned-controls.azk0962b/invalid-tree-inventory/reconstruct-sources.py /tmp/sekka-604-image-lifetimes.li0ur4ua/source.tar",
+    "exit": 1,
+    "git_environment": {
+      "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_GLOBAL": "/dev/null",
+      "GIT_CONFIG_SYSTEM": "/dev/null"
+    }
+  }
+]
+
+Code/input identities:
+{
+  "reconstruct-sources.py": "6e353104aff79ef0f464882e035843a73c181829e43af81312c4cca770b4a57b",
+  "source.tar": "3a3a3c096848a7b6ff35f8c478f09914ddd8c05005a620aa6b276cbc15178fa2",
+  "SHA256SUMS": "c8cf3659dce72a37d5e40e8b2c6c073583a301dd4c03a738be78d1dda9c91a39",
+  "validate-replay.py": "c2118fca7a7e55392b328e3949d1ffa6fe5f19f351ac098e5c7b773bb2641361"
+}
+
+Command: /nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/validate-published-helpers.py /tmp/sekka-604-image-lifetimes.li0ur4ua
+PASS: new hardened published helpers reproduce the original current identity TSVs and all complete source receipts under default Python and -O. Owned changed-source, raw-symlink-alias and multiple-driver controls fail closed under -O. Original executed versions remain unchanged in durable stage bundles.
+
+[
+  {
+    "name": "image-lifetimes-identities-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-record-identities.py /tmp/sekka-604-image-lifetimes.li0ur4ua",
+    "exit": 0
+  },
+  {
+    "name": "image-lifetimes-source-default",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-verify-source.py /tmp/sekka-604-image-lifetimes.li0ur4ua",
+    "exit": 0
+  },
+  {
+    "name": "image-lifetimes-identities-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-record-identities.py /tmp/sekka-604-image-lifetimes.li0ur4ua",
+    "exit": 0
+  },
+  {
+    "name": "image-lifetimes-source-optimized",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-verify-source.py /tmp/sekka-604-image-lifetimes.li0ur4ua",
+    "exit": 0
+  },
+  {
+    "name": "image-lifetimes-bad-bytes",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-verify-source.py /tmp/sekka-published-helper-controls.sn9r3ej8/bad-source-bytes",
+    "exit": 1
+  },
+  {
+    "name": "image-lifetimes-bad-raw-symlink",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-verify-source.py /tmp/sekka-published-helper-controls.sn9r3ej8/bad-source-symlink",
+    "exit": 1
+  },
+  {
+    "name": "image-lifetimes-multiple-drivers",
+    "argv": "/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 -O /tmp/sekka-604-image-lifetimes.li0ur4ua/verification-helpers/image-lifetimes-record-identities.py /tmp/sekka-published-helper-controls.sn9r3ej8/multiple-drivers",
+    "exit": 1
+  }
+]
+
+Code/input identities:
+{
+  "published/image-lifetimes-record-identities.py": "bd37c787c2c2377034df11ee591922a38f9a41337fe2f59c38a24b985d537252",
+  "original-executed/image-lifetimes-record-identities.py": "bd37c787c2c2377034df11ee591922a38f9a41337fe2f59c38a24b985d537252",
+  "published/image-lifetimes-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "original-executed/image-lifetimes-verify-source.py": "7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44",
+  "validation-runner": "d274ac8b7dc9c87a1b5b6c699297aa4f41a13f6ef373100d76691929ac0f4f68"
+}
+
+New-source default/-O/owned-poisoned-Git replays restore all fourteen catalog
+payloads; historical a4 entry restores its own twelve. Outside owned repository,
+index, files/modes and refs remain unchanged. Bad record hashes/tree inventories
+fail under -O. Inherited GIT_* and external config/hooks/attributes/templates
+are disabled; no outside user repository or index is used.
+Published identity/source helpers exactly reproduce all 18 identity rows and
+all 6,417 files/symlinks under default/-O. Changed bytes, raw symlink alias and
+multiple drivers fail under -O. Source checks include complete filename sets,
+bytes, executable modes and raw os.readlink strings. Published code is the exact
+executed version. Full stdout/stderr and owned snapshots remain durable.
+
+Executed recipe/code SHA256:
+455c56bba52ee26ea2b2491a49c7f4a2b26783334c6a0f0baba424fdfbfe4450  prepare.sh
+d36f32ae067b3780bac452cdbea099370e7957742dc75ac9754fe516615f40ba  measure.sh
+7cbae392f0cd4d90a530fd75a376beae8bb047d41b7bdf3bb5e0de6c9b824c7f  check-baselines.py
+bd37c787c2c2377034df11ee591922a38f9a41337fe2f59c38a24b985d537252  record-identities.py
+7938ce89d26f41121a86f071c55ed5f1e4e75c031b160f315aca15bfc4c37e44  verify-source-archive.py
+6e353104aff79ef0f464882e035843a73c181829e43af81312c4cca770b4a57b  reconstruct-sources.py
+c2118fca7a7e55392b328e3949d1ffa6fe5f19f351ac098e5c7b773bb2641361  validate-replay.py
+d274ac8b7dc9c87a1b5b6c699297aa4f41a13f6ef373100d76691929ac0f4f68  validate-published-helpers.py
+79e168502a9dcd5aca9a755b5de63d58bf82c0f37b4ec61da4029097488af9ce  summarize.py
+ce7b58bebfd9643833f310a3096d0abc75ecec305b71c0c12ee9fcc490175291  bind-environment.py
+9d6293cd58b5be93607b6a37000fae1d800aa1def52e22a410aa242755abc383  verify-public.py
+
+Site formatting causality (wx):
+{
+  "baseline_revision": "3a52060a",
+  "baseline_sha256": "bbe8fd3c5d08c937f29c5c0641b39cf4589ae81886db5a08b948483f19cbf49d",
+  "candidate_sha256": "16fa94e8fc65136027b57ad92dbc15c8b8c5d64159bc5f168c5dd26c5be010e7",
+  "outside_changed_region_byte_identical": true,
+  "changed_region_byte_identical_to_rustfmt": true,
+  "baseline_whole_file_check_exit": 1,
+  "candidate_whole_file_check_exit": 1,
+  "scope": "Only the current SHM stage block changed. Its formatting is exact rustfmt output; inherited outside formatting remains unchanged."
+}
+
+Raw/doc/site metric validation (wx):
+{
+  "observations": 72,
+  "six_exact_balanced_orders": true,
+  "public_raw_rows_byte_identical": true,
+  "fullscreen_and_shared_doc_tables_match": true,
+  "combined_per_trial_pss_tables_match": true,
+  "site_unrounded_chart_medians_match": true,
+  "release_sets_match": true,
+  "measured_compile_source_matches": true,
+  "historical_mapping_context_preserved": true,
+  "sha256": {
+    "public-shm.md": "4460ae702c9c9bfb498769d5ed50bbee652948954b736a63da148ce206e648d5",
+    "public-performance.rs": "16fa94e8fc65136027b57ad92dbc15c8b8c5d64159bc5f168c5dd26c5be010e7",
+    "public-results.tsv": "f3c357fad8478c3af1a4416bc3ee9444c11789630a0aab939e5815770907bf63",
+    "summary.json": "4041b402bbb59c010990b4b6e5aa6b0a3e2ef313eb69a0fa7fef51875782e3e4"
+  }
+}

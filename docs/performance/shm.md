@@ -1,8 +1,119 @@
 # SHM buffer release costs in Aizome
 
+<a id="image-lifetimes"></a>
+
+## Image lifetimes
+
+This stage drops a Pixman image before its backing owner, preserving the
+backing memory through image destruction. Its frozen source is
+[3a52060ad518a055d60ce757430f9c48a2519004](https://github.com/bitemyapp/sekka/pull/604/commits/3a52060ad518a055d60ce757430f9c48a2519004).
+These whole-workload observations do not isolate image destruction or certify
+callback/backing lifetimes.
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify the exact payload after a squash merge without assuming topic ancestry.
+
+Production and timing-driver ELFs were compiled from this exact measured source.
+Every earlier observation retains its original source and actual compile origin.
+
+The [72 observations](data/shm/image-lifetimes.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. Logical Main identifies updated-root-lock
+e756c762; the reused Main ELFs retain original ede121c1 build origin. The
+[baseline binding](data/shm/image-lifetimes-baseline-binding.txt) verifies the
+relevant source/profile/ELF/compiler/native-library equivalence while keeping
+their distinct full inventories. All seven immutable baseline/client hashes
+passed the [reuse check](data/shm/image-lifetimes-baseline-reuse.tsv).
+The production binary and separate timing driver used new private targets,
+initialized by privately reflink-copying prior caches without changing them. All three
+measured images and the common client were freshly copied with reflink disabled;
+each image selected its own core/logic libraries. Coordinated builds/tests were
+paused; [SMT siblings](data/shm/image-lifetimes-cpu.tsv) averaged 0.03% busy.
+
+All 18 source/artifact identities, all 6,417 extracted files/symlinks, compiler
+and configured environment hashes, and observed host/GPU/CPU metadata stayed
+unchanged after timing. The [run record](data/shm/image-lifetimes-run.txt),
+[compiler receipt](data/shm/image-lifetimes-compiler.txt) and
+[identities](data/shm/image-lifetimes-identities.tsv) retain exact commands,
+original build origins and the separate logical-Main archive. Workload and
+order scripts were unchanged; all prior observations remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 850 (837–863) | 494 (463–505) | 252.0 (252.0–252.0) | 17.8 (17.8–17.8) | 19.8 |
+| GLES | PR #600 | 59.2 | 844 (838–851) | 505 (494–515) | 251.6 (251.6–251.6) | 17.8 (17.7–17.8) | 19.8 |
+| GLES | Image lifetimes | 59.2 | 841 (821–846) | 508 (496–512) | 251.7 (251.7–251.7) | 17.8 (17.8–17.8) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 922 (919–932) | 1800 (1789–1813) | 82.2 (82.2–82.2) | 27.6 (27.6–27.7) | 39.6 |
+| Pixman | PR #600 | 57.0 | 927 (913–937) | 1798 (1786–1829) | 81.7 (81.7–81.7) | 27.6 (27.6–27.7) | 39.6 |
+| Pixman | Image lifetimes | 57.0 | 924 (913–928) | 1799 (1785–1806) | 81.9 (81.9–81.9) | 27.7 (27.6–27.7) | 39.6 |
+
+GLES compositor CPU medians were 1.1% below Main snapshot and
+0.4% below PR #600. Pixman was 0.2% above Main snapshot and
+0.3% below PR #600. The current CPU range overlapped
+both baselines on GLES and both baselines on Pixman.
+Shared pixel storage stayed at one 19.8 MiB image on GLES and two on
+Pixman. Frame counts, timing and process clocks remain in the raw record.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.282 (9.230–9.327) | 0.825 (0.818–0.829) | 218.1 (218.0–218.3) | 16.2 (16.2–16.2) | 234.3 |
+| GLES | PR #600 | 262,144 | 9.582 (9.498–9.661) | 0.832 (0.820–0.836) | 217.5 (217.4–217.9) | 16.2 (16.2–16.2) | 233.7 |
+| GLES | Image lifetimes | 2,048 | 8.899 (8.802–9.385) | 0.587 (0.581–0.607) | 218.9 (218.3–222.1) | 16.2 (16.2–16.2) | 235.1 |
+| Pixman | Main snapshot | 0 | 2.371 (2.366–2.380) | 0.455 (0.452–0.457) | 58.8 (58.8–58.8) | 16.2 (16.2–16.2) | 75.0 |
+| Pixman | PR #600 | 0 | 2.316 (2.314–2.321) | 0.452 (0.451–0.453) | 58.3 (58.3–58.3) | 16.2 (16.2–16.2) | 74.5 |
+| Pixman | Image lifetimes | 0 | 2.095 (2.088–2.601) | 0.452 (0.451–0.558) | 58.9 (58.9–58.9) | 16.2 (16.2–16.2) | 75.1 |
+
+Median compositor CPU per child was 4.1% below Main snapshot and
+7.1% below PR #600 on GLES, and 11.7% below Main snapshot and
+9.6% below PR #600 on Pixman. The current CPU range overlapped
+Main snapshot on GLES and both baselines on Pixman.
+These are whole-workload observations, including parent commits, dispatch
+and redraws; they do not isolate release accounting or tree traversal.
+Current high-CPU observations were GLES 9.384819030761719 µs/child with 135 frames, and Pixman 2.6010780334472656 µs/child with 46 frames.
+Both remain in the medians/ranges and raw record.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Rendered frames at the median and observed range were:
+
+| Renderer | Main snapshot | PR #600 | Image lifetimes |
+|---|---:|---:|---:|
+| GLES | 137 (137–137) | 137 (136–137) | 136 (135–137) |
+| Pixman | 41 (41–41) | 40 (40–41) | 37 (37–46) |
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Image lifetimes |
+|---|---:|---:|---:|
+| GLES fullscreen | 269.77 (269.77–269.79) | 269.37 (269.36–269.38) | 269.41 (269.41–269.42) |
+| GLES shared | 234.34 (234.19–234.50) | 233.71 (233.61–234.10) | 235.12 (234.49–238.26) |
+| Pixman fullscreen | 109.81 (109.81–109.81) | 109.34 (109.32–109.34) | 109.52 (109.51–109.53) |
+| Pixman shared | 75.03 (75.02–75.03) | 74.49 (74.48–74.52) | 75.13 (75.12–75.13) |
+
+The largest current combined-PSS median difference from either baseline
+was 1.4150390625 MiB (GLES shared, against PR #600).
+GLES shared was 0.78 MiB above Main snapshot and
+1.42 MiB above PR #600; its current range was
+234.49–238.26 MiB; its exact high was 238.2626953125 MiB. Every observation remains in the raw table.
+These snapshots include resident library and device mappings. No new mapping
+or tree capture set was collected for this source. The historical ed9/f533
+mapping and traversal records below retain their original sources and limits;
+they do not identify this run's uncaptured mappings or cause. Peak memory,
+VRAM, position-request costs and GPU-buffer throughput need separate measurements.
+
 <a id="lifetime-cleanup"></a>
 
-## Lifetime cleanup
+## Lifetime-cleanup stage (prior measurement)
 
 This stage retires server-destroyed explicit-sync add-ons without clearing
 replacement state, and wakes initial paced commits without primary scanout
@@ -1313,12 +1424,12 @@ outside this measurement.
 Project agents run these commands through `ssh wx-workstation`; other users
 can use a comparable Linux build host. Start from a clean, committed checkout
 in its root `nix develop .#aizome --no-update-lock-file` shell.
-The Lifetime cleanup table measured exact ed9d779b source, with production and
+The Image lifetimes table measured exact 3a52060a source, with production and
 driver ELFs compiled from the same payload. Restore its [source inventory and
-reconstruction chain](data/shm/sources.md#lifetime-cleanup-reconstruction-anchor)
-for an exact stage rebuild. A new comparison at `HEAD`
-retains its own source identity and observations. The older a4 Nix recipe
-remains a historical, unmeasured replay entry.
+reconstruction chain](data/shm/sources.md#image-lifetimes-reconstruction-anchor)
+for an exact stage rebuild. A new comparison at `HEAD` retains its own source
+identity and observations. The older a4 recipe remains a historical, unmeasured
+replay entry.
 These commands build a new comparison at `HEAD` against the pinned main
 and #600 sources. They create independent source, production, client and
 driver directories; no previous `/tmp` cache or outside bundle is required.
@@ -1405,11 +1516,12 @@ scheduling can change its results; preserve the original records below.
 
 ### Recorded comparisons
 
-The current [Lifetime cleanup run record](data/shm/lifetime-cleanup-run.txt)
+The current [Image lifetimes run record](data/shm/image-lifetimes-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its
 [source inventory and reconstruction chain](data/shm/sources.md) identify
 the payload after a squash merge. The
+[Lifetime cleanup](data/shm/lifetime-cleanup-run.txt),
 [Native wakeups](data/shm/native-wakeups-run.txt),
 [Lifecycle and traversal](data/shm/lifecycle-traversal-run.txt),
 [Rejected attachments](data/shm/rejected-attachments-run.txt),

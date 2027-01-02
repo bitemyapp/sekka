@@ -1,0 +1,30 @@
+Image lifetimes binding, 2 January 2027 UTC
+Measured and current ELF compile source: 3a52060ad518a055d60ce757430f9c48a2519004
+Logical Main e756c762deaac48052273be633d3d324e5b658f4 retains immutable original
+ede121c1cacdee1efe1e1bd3c3125ccce3535f60 production/client build origin. Their
+Aizome trees are identical and full roots differ only in flake.lock; distinct
+inventories remain. The earlier lifecycle baseline binding preserves that proof.
+PR #600 source: a8c13206c55c293cf244c5cdee22a4c1e914e0e3.
+
+All seven baseline production/client hashes were freshly checked. No baseline
+rebuild is claimed. The common client retains its independently built ede origin.
+Current production and driver were compiled from exact 3a520 original Git source
+in separate new private targets, reflink-warmed from immutable Lifetime cleanup caches.
+All measured images/common client were freshly copied with reflink disabled.
+All current ELF origins identify actual 3a520 source, with no f8/ed9-origin relabeling.
+
+The structured environment/build binding independently parses actual archive
+release profiles for Main/#600/current: default optimized release, no LTO, four
+codegen units, line-tables-only debug. Current normal-root allowlisted exports
+equal f533's, and actual compiler executable hashes match Lifetime cleanup's receipt.
+Raw shell drv /nix/store/8xys8ihdliz863vfs2k9vcavxx9vclaj-nix-shell.drv has SHA256
+d05fc5d9f0300d7027beb390f982dce94fad5e5e6e773b319830441910e9da51.
+The 57 previously verified roots again resolve to the same 398-path closure,
+bdd69a0c216a53bb75ac71e69d713719e52051a3962a04e670a660fcc0473dfc.
+Earlier registered-content verification is linked, not claimed rerun. Full
+shell dumps stay wx-only; public selected exports use the strict allowlist.
+
+Image lifetimes source restores fourteen measured/baseline payloads through exact
+Lifetime cleanup ed9, then Native 006. The historical a4 recipe entry remains noncatalogue/unmeasured and
+retains its own twelve-payload replay. Ambient host/GPU/CPU and workload results
+are separate from this source/profile/environment/artifact binding.
