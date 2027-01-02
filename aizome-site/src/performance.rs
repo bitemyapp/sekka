@@ -244,35 +244,52 @@ fn compositor() -> String {
     )
 }
 
+/// The measured stage shown in both the comparison and its version metadata.
+/// Update this identity together with the stage's recorded measurements.
+struct ShmStage {
+    name: &'static str,
+    revision: &'static str,
+    section: &'static str,
+}
+
+const SHM_STAGE: ShmStage = ShmStage {
+    name: "Borrowed surface keys",
+    revision: "09174ba15ba162aa5d3e0b9de654ac8b69f61045",
+    section: "borrowed-surface-keys",
+};
+
 fn shm_buffers() -> String {
+    let stage = SHM_STAGE.name;
+    let gles_note = format!("{}; range 8.987–9.128 µs/child; 2,048 releases", &SHM_STAGE.revision[..8]);
     let gles = [
         other("Main snapshot", 9.183351516723633, "ede121c1; range 9.141–9.250 µs/child; 262,144 releases"),
         other("PR #600", 9.559795379638672, "a8c13206; range 9.495–9.660 µs/child; 262,144 releases"),
-        ours("Borrowed surface keys", 9.065668106079102, "09174ba1; range 8.987–9.128 µs/child; 2,048 releases"),
+        ours(stage, 9.065668106079102, &gles_note),
     ];
     let pixman = [
         other("Main snapshot", 2.366331100463867, "range 2.347–2.394 µs/child; buffer still in use at timing's end"),
         other("PR #600", 2.322824478149414, "range 2.313–2.342 µs/child; buffer still in use at timing's end"),
-        ours("Borrowed surface keys", 2.329648971557617, "range 2.321–2.333 µs/child; buffer still in use at timing's end"),
+        ours(stage, 2.329648971557617, "range 2.321–2.333 µs/child; buffer still in use at timing's end"),
     ];
     format!(
         r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
-<p>We compared the <strong>Borrowed surface keys</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage borrows surface keys for applied-descendant coverage lookups, avoiding a weak backend clone/drop at each covered node. It retains Applied trees' callback, role-identity and transaction-wake behavior. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
+<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage borrows surface keys for applied-descendant coverage lookups, avoiding a weak backend clone/drop at each covered node. It retains Applied trees' callback, role-identity and transaction-wake behavior. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
 <div class="charts">{gles}{pixman}</div>
 <p>Median compositor CPU per child was 1.3% below Main snapshot and 5.2% below PR #600 on GLES. Pixman was 1.6% below Main snapshot and 0.3% above PR #600. The current GLES range lay below both baselines; Pixman's range overlapped PR #600. The measurement includes parent commits, dispatch and redraws: Pixman drew a median of 40 frames during the current stage's interval, against 41 and 40.5 on the baselines, so it cannot isolate release accounting or borrowed lookups. Prior stages and their own results remain available.</p>
-<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below each baseline; Pixman was 0.1% above Main snapshot and 0.5% below PR #600. Observed ranges overlapped both baselines. GLES frame-rate medians rounded to 59.2 frames/s for every build. Pixman medians rounded to 57.0 for Main snapshot and Borrowed surface keys, and 56.9 for PR #600. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below each baseline; Pixman was 0.1% above Main snapshot and 0.5% below PR #600. Observed ranges overlapped both baselines. GLES frame-rate medians rounded to 59.2 frames/s for every build. Pixman medians rounded to 57.0 for Main snapshot and {stage}, and 56.9 for PR #600. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
 <div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
 <tr><th scope="row">Main snapshot</th><td>270.0</td><td>109.8</td><td>234.3</td><td>75.1</td></tr>
 <tr><th scope="row">PR #600</th><td>269.5</td><td>109.6</td><td>233.9</td><td>74.6</td></tr>
-<tr class="ours"><th scope="row">Borrowed surface keys</th><td>270.0</td><td>110.0</td><td>234.6</td><td>75.3</td></tr>
+<tr class="ours"><th scope="row">{stage}</th><td>270.0</td><td>110.0</td><td>234.6</td><td>75.3</td></tr>
 </tbody></table></div>
 <p>Current combined-PSS medians differed from either baseline by at most 0.755 MiB (the largest unrounded difference was 0.75439453125 MiB). GLES shared was 0.30 MiB above Main snapshot and 0.68 MiB above PR #600, with a current range of 233.87–237.55 MiB. One current trial reached that high end, above the baseline maxima of 235.14 and 234.85 MiB; it remains in the data and no mapping cause is established. The sub-MiB median gap did not warrant another mapping capture set. Historical matched mapping captures belong to their own production sources and do not identify this run's uncaptured mappings. All measured stages and unfavorable observations remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
 <p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with common clients and matching optimized bin-only builds. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
         gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 3, &gles,
             "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."),
         pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 3, &pixman,
-            "Borrowed surface keys varied from 2.321 to 2.333 µs/child, overlapping PR #600's 2.313–2.342. Its median was 0.3% higher. Rendered frame counts also differed."),
-        doc = doc("shm.md#borrowed-surface-keys", "Full results, identities and reproduction commands."),
+            &format!("{stage} varied from 2.321 to 2.333 µs/child, overlapping PR #600's 2.313–2.342. Its median was 0.3% higher. Rendered frame counts also differed.")),
+        revision = SHM_STAGE.revision,
+        doc = doc(&format!("shm.md#{}", SHM_STAGE.section), "Full results, identities and reproduction commands."),
         earlier = doc("shm.md#applied-trees", "Prior stages and matched mapping captures."),
         sources = doc("data/shm/sources.md", "Implementation-stage source identities and reconstruction records."),
     )
@@ -510,7 +527,7 @@ fn costs() -> String {
     )
 }
 
-pub fn page(_site: &Site) -> Result<Page> {
+fn body() -> String {
     let mut b = head(
         "Performance",
         &format!(
@@ -546,7 +563,7 @@ pub fn page(_site: &Site) -> Result<Page> {
 <p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen. The SHM comparison used the second workstation described above. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
 <details class="chart-table"><summary>Versions of everything measured</summary><div class="table-wrap"><table class="numbers versions"><thead><tr><th scope="col">Software</th><th scope="col">Version</th></tr></thead><tbody>
 <tr><th scope="row">Aizome (compositor, shell and apps, including Hotaru, Utsushi and Shiori)</th><td>0.1.0, Sekka d7ecbac (2 Nov); idle/update reruns 2711942e → 553dc6af (6–7 Nov)</td></tr>
-<tr><th scope="row">SHM Validated commits stage</th><td><a href="https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce">3fd2b2eff582662c68783b5719e46248a3ec31ce</a> (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
+<tr><th scope="row">SHM {shm_stage} stage</th><td><a href="https://github.com/bitemyapp/sekka/pull/604/commits/{shm_revision}">{shm_revision}</a> (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
 <tr><th scope="row">Shiori's renderer, hayro (Aizome's fork), and upstream hayro</th><td>a2e9e62b, 04a801de</td></tr>
 <tr><th scope="row">Sekka's Nixpkgs, November comparisons</th><td>26.11 (1c89083)</td></tr>
 <tr><th scope="row">Linux, systemd</th><td>7.3.0 (2 Nov), 7.3.1 (6–7 Nov); systemd 262</td></tr>
@@ -570,14 +587,80 @@ pub fn page(_site: &Site) -> Result<Page> {
 <tr><th scope="row">QEMU (the VMs)</th><td>11.1.2</td></tr>
 </tbody></table></div></details>"#,
             readme = doc("README.md", "dataset's README"),
+            shm_stage = SHM_STAGE.name,
+            shm_revision = SHM_STAGE.revision,
         ),
     );
 
+    b
+}
+
+pub fn page(_site: &Site) -> Result<Page> {
     Ok(Page {
         path: "/performance/".into(),
         title: "Aizome's performance: measured against GNOME, KDE and the rest".into(),
         description: "Why Aizome is fast and light, with the data: the desktop against GNOME and KDE Plasma in a small VM, Aizome's apps against GNOME's and KDE's, Hotaru against Ghostty and others, Utsushi's energy against mpv and VLC, and Shiori's PDF renderer against PDFium.".into(),
         menu: Menu::Performance,
-        body: b,
+        body: body(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn between<'a>(html: &'a str, start: &str, end: &str) -> &'a str {
+        html.split_once(start)
+            .unwrap_or_else(|| panic!("missing {start}"))
+            .1
+            .split_once(end)
+            .unwrap_or_else(|| panic!("missing {end} after {start}"))
+            .0
+    }
+
+    #[test]
+    fn current_shm_comparison_and_versions_describe_the_same_source() {
+        let html = body();
+        let shm = between(&html, r#"aria-labelledby="shm""#, "</section>");
+        let stage = between(shm, "<strong>", "</strong>");
+        let current_row = format!(r#"<th scope="row">{stage}</th>"#);
+        let mut chart_revision = "";
+        for id in ["shm-gles", "shm-pixman"] {
+            let figure = between(shm, &format!(r#"id="{id}">"#), "</figure>");
+            let row = between(figure, &current_row, "</tr>");
+            if id == "shm-gles" {
+                chart_revision = between(row, r#"class="chart-note">"#, ";");
+                assert!(chart_revision.len() >= 8);
+                assert!(chart_revision.bytes().all(|c| c.is_ascii_hexdigit()));
+            }
+        }
+        let pss_row = between(shm, r#"<tr class="ours">"#, "</tr>");
+        assert!(pss_row.starts_with(&current_row), "PSS stage differs");
+
+        let method = between(&html, r#"aria-labelledby="method""#, "</section>");
+        let versions = between(method, r#"class="numbers versions">"#, "</table>");
+        let rows: Vec<_> = versions
+            .split("<tr>")
+            .filter(|row| row.starts_with(r#"<th scope="row">SHM "#))
+            .collect();
+        assert_eq!(rows.len(), 1, "one current SHM source belongs in versions");
+        let version_stage = between(rows[0], r#"<th scope="row">SHM "#, " stage</th>");
+        assert_eq!(
+            version_stage, stage,
+            "versions stage differs from comparison"
+        );
+        let revision = between(rows[0], "/pull/604/commits/", "\"");
+        assert_eq!(revision.len(), 40, "versions must name the full source");
+        assert!(revision.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert!(
+            revision.starts_with(chart_revision),
+            "versions source differs from chart"
+        );
+        let link = rows[0].split_once("<a href=\"").unwrap().1;
+        assert_eq!(between(link, ">", "</a>"), revision);
+        assert!(
+            shm.contains(&format!("/pull/604/commits/{revision}\"")),
+            "comparison must link to the source named in versions"
+        );
+    }
 }

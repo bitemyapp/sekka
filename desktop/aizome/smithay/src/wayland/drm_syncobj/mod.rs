@@ -334,6 +334,11 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
                     // Discard rejected points before cached state can promote
                     // their ownership or teardown can signal their release.
                     *pending = DrmSyncobjCachedState::default();
+                    // Dispatch still commits the attachment change. Retire
+                    // points owned by the replaced attachment as well.
+                    if attrs.buffer.is_some() {
+                        pending.buffer = BufferReleaseOwnership::Replaced;
+                    }
                     syncobj_surface.post_error(code as u32, message);
                     return;
                 }
@@ -1081,6 +1086,7 @@ mod release_tests {
             client_dmabuf:
                 wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
             registry: wl_registry::WlRegistry,
+            server_client_id: wayland_server::backend::ClientId,
         }
 
         impl Fixture {
@@ -1119,9 +1125,10 @@ mod release_tests {
                 socket
                     .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                     .unwrap();
-                let _server_client = dh
+                let server_client_id = dh
                     .insert_client(server, Arc::new(LifecycleClient::default()))
-                    .unwrap();
+                    .unwrap()
+                    .id();
                 let connection = Connection::from_socket(socket).unwrap();
                 let queue = connection.new_event_queue();
                 let registry = connection.display().get_registry(&queue.handle(), ());
@@ -1167,6 +1174,7 @@ mod release_tests {
                     client_buffer,
                     client_dmabuf,
                     registry,
+                    server_client_id,
                 }
             }
 
@@ -1199,6 +1207,19 @@ mod release_tests {
                     .set_acquire_point(timeline, (acquire >> 32) as u32, acquire as u32);
                 self.role
                     .set_release_point(timeline, (release >> 32) as u32, release as u32);
+            }
+
+            fn assert_client_destroyed(&mut self) {
+                // Finish destructor callbacks queued by the fatal error.
+                self.display.dispatch_clients(&mut self.state).unwrap();
+                assert!(!self.server_child.is_alive());
+                assert!(!crate::utils::IsAlive::alive(&self.server_child));
+                assert!(self
+                    .display
+                    .handle()
+                    .backend_handle()
+                    .get_client_data(self.server_client_id.clone())
+                    .is_err());
             }
 
             fn destroy_server_surface(&mut self) {
@@ -1463,11 +1484,11 @@ mod release_tests {
             assert_eq!(error.code, expected_error as u32);
 
             let after_rejection = timeline.query_signalled_point().unwrap();
-            if !destroy_surface {
-                assert!(
-                    cleared.load(std::sync::atomic::Ordering::SeqCst),
-                    "post-commit cleanup did not run"
-                );
+            if !destroy_surface && !cleared.load(std::sync::atomic::Ordering::SeqCst) {
+                // A fatal error can kill the client before this commit
+                // submits. Missing post-commit cleanup is valid only after
+                // the real surface and client destruction path has run.
+                fixture.assert_client_destroyed();
             }
             fixture.destroy_server_surface();
             let after_cleanup = timeline.query_signalled_point().unwrap();
@@ -1518,6 +1539,138 @@ mod release_tests {
         #[test]
         fn rejected_conflicting_points_are_discarded_on_surface_destruction() {
             assert_rejected_points_are_discarded(RejectedBuffer::ConflictingDma, true);
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum RejectedAttachment {
+            Unchanged,
+            Null,
+            Shm,
+            ConflictingDma,
+        }
+
+        fn assert_rejected_attachment_retires_unconsumed_points(kind: RejectedAttachment) {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (timeline, client_timeline) = fixture.import_timeline(&device);
+            fixture.child.attach(Some(&fixture.client_buffer), 0, 0);
+            fixture.set_client_points(&client_timeline, 1, 2);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            // Leave these valid points current and unconsumed. Another
+            // reader of the old buffer must still delay their completion.
+            let retained = Buffer::with_implicit(fixture.server_buffer.clone());
+            fixture.subsurface.set_desync();
+            fixture.roundtrip().unwrap();
+
+            let expected_error = match kind {
+                RejectedAttachment::Unchanged => wp_linux_drm_syncobj_surface_v1::Error::NoBuffer,
+                RejectedAttachment::Null => {
+                    fixture.child.attach(None, 0, 0);
+                    wp_linux_drm_syncobj_surface_v1::Error::NoBuffer
+                }
+                RejectedAttachment::Shm => {
+                    let buffer = new_non_dma_client(&mut fixture, true);
+                    fixture.child.attach(Some(&buffer), 0, 0);
+                    wp_linux_drm_syncobj_surface_v1::Error::UnsupportedBuffer
+                }
+                RejectedAttachment::ConflictingDma => {
+                    fixture.child.attach(Some(&fixture.client_buffer), 0, 0);
+                    wp_linux_drm_syncobj_surface_v1::Error::ConflictingPoints
+                }
+            };
+            let observed = Arc::new(std::sync::Mutex::new(None));
+            let observed_by_hook = observed.clone();
+            let old_buffer = fixture.server_buffer.clone();
+            compositor::add_post_commit_hook::<LifecycleState, _>(
+                &fixture.server_child,
+                move |_, _, surface| {
+                    with_states(surface, |states| {
+                        let mut sync = states.cached_state.get::<DrmSyncobjCachedState>();
+                        let current = sync.current();
+                        let points = (
+                            current.acquire_point.as_ref().map(|point| point.point),
+                            current.release_point.as_ref().map(|point| point.point),
+                        );
+                        let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                        let attachment_matches = match (kind, attrs.current().buffer.as_ref()) {
+                            (RejectedAttachment::Null, Some(BufferAssignment::Removed)) => true,
+                            (RejectedAttachment::Shm, Some(BufferAssignment::NewBuffer(buffer))) => {
+                                buffer.id() != old_buffer.id()
+                            }
+                            (
+                                RejectedAttachment::Unchanged | RejectedAttachment::ConflictingDma,
+                                Some(BufferAssignment::NewBuffer(buffer)),
+                            ) => buffer.id() == old_buffer.id(),
+                            _ => false,
+                        };
+                        *observed_by_hook.lock().unwrap() = Some((points, attachment_matches));
+                    });
+                },
+            );
+            let acquire = if matches!(kind, RejectedAttachment::ConflictingDma) {
+                5
+            } else {
+                3
+            };
+            fixture.set_client_points(&client_timeline, acquire, 4);
+            fixture.child.commit();
+            assert!(fixture.roundtrip().is_err());
+            let error = fixture.client.connection.protocol_error().unwrap();
+            assert_eq!(error.object_id, fixture.role.id().protocol_id());
+            assert_eq!(error.code, expected_error as u32);
+            let after_rejection = timeline.query_signalled_point().unwrap();
+            let observed = *observed.lock().unwrap();
+            if observed.is_none() {
+                // Some backends kill the client before the commit submits.
+                // A missing observer must mean real teardown, not omission.
+                fixture.assert_client_destroyed();
+            }
+            fixture.destroy_server_surface();
+            let after_cleanup = timeline.query_signalled_point().unwrap();
+            drop(retained);
+            let after_reader = timeline.query_signalled_point().unwrap();
+            drop(fixture);
+            let after_teardown = timeline.query_signalled_point().unwrap();
+            assert_eq!(after_rejection, 0, "replacement completed an active old reader");
+            assert_eq!(after_cleanup, 0, "cleanup completed an active old reader");
+            assert_eq!(after_reader, 2, "valid completion lost or rejected point armed");
+            assert_eq!(after_teardown, 2, "teardown armed a rejected release point");
+            let expected = if matches!(kind, RejectedAttachment::Unchanged) {
+                (Some(1), Some(2))
+            } else {
+                (None, None)
+            };
+            if let Some(observed) = observed {
+                assert_eq!(
+                    observed,
+                    (expected, true),
+                    "rejected attachment left stale unconsumed points current: {kind:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejected_null_attachment_retires_unconsumed_points() {
+            assert_rejected_attachment_retires_unconsumed_points(RejectedAttachment::Null);
+        }
+
+        #[test]
+        fn rejected_shm_attachment_retires_unconsumed_points() {
+            assert_rejected_attachment_retires_unconsumed_points(RejectedAttachment::Shm);
+        }
+
+        #[test]
+        fn rejected_same_dma_attachment_retires_unconsumed_points() {
+            assert_rejected_attachment_retires_unconsumed_points(RejectedAttachment::ConflictingDma);
+        }
+
+        #[test]
+        fn rejected_attachment_free_commit_preserves_unconsumed_points() {
+            assert_rejected_attachment_retires_unconsumed_points(RejectedAttachment::Unchanged);
         }
 
         #[test]

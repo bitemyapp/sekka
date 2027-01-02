@@ -186,6 +186,10 @@ fn window(c: &Compositor) -> (TestClient, (i32, i32)) {
 
 fn whole_and_region(renderer: &str) {
     let c = start(renderer);
+    let aizome_ipc::Response::Stats { stats } = c.request(aizome_ipc::Request::Stats { reset: false }) else {
+        panic!()
+    };
+    assert_eq!(stats.renderer, renderer, "requested renderer unavailable\n{}", c.log_text());
     let (_client, (x, y)) = window(&c);
     let mut copier = Copier::new(&c);
     let frame = copier.frame(None);

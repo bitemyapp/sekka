@@ -174,7 +174,7 @@ impl PrivateSurfaceData {
         };
         let dh = handle.into();
         for child in orphans {
-            if child.is_alive() {
+            if child.alive() {
                 Self::desynchronize(&child, &dh, state);
             }
         }

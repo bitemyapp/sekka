@@ -343,8 +343,8 @@ impl<K, P> BufferUses<K, P> {
     }
 }
 
-// Opaque buffer implementations, such as EGL, own their resource user data.
-// Keep a fallback for those; ordinary DMA-BUF commits never take this lock.
+// EGL buffers own their resource user data; single-pixel buffers also use this
+// fallback. Ordinary DMA-BUF commits keep their accounting on the DMA-BUF.
 static OPAQUE_BUFFER_USES: LazyLock<Mutex<RetainedBufferUses>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug)]
@@ -411,9 +411,9 @@ fn signal_release_point(point: super::drm_syncobj::DrmSyncPoint) {
     }
 }
 
-/// A later unused commit may share a release timeline with an earlier commit
-/// still read by a renderer. Signaling the later point would signal both, so
-/// defer it until the resource's whole busy interval ends.
+/// An unused commit can share a release timeline with an earlier use of the
+/// same `wl_buffer`. Signaling the later point would signal both, so defer it
+/// until that buffer's whole busy interval ends.
 #[cfg(feature = "backend_drm")]
 pub(crate) fn defer_buffer_release(buffer: &wl_buffer::WlBuffer, point: super::drm_syncobj::DrmSyncPoint) {
     let mut uses = RetainedBufferUse::uses(buffer).lock().unwrap();
