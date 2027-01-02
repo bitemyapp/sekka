@@ -1,0 +1,14 @@
+processor	: 5
+model name	: AMD Ryzen Threadripper PRO 9985WX 64-Cores
+cpu MHz		: 5397.647
+physical id	: 0
+siblings	: 128
+core id		: 5
+cpu cores	: 64
+processor	: 69
+model name	: AMD Ryzen Threadripper PRO 9985WX 64-Cores
+cpu MHz		: 1220.619
+physical id	: 0
+siblings	: 128
+core id		: 5
+cpu cores	: 64

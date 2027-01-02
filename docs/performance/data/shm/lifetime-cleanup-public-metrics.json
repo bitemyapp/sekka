@@ -1,0 +1,17 @@
+{
+  "observations": 72,
+  "six_exact_balanced_orders": true,
+  "public_raw_rows_byte_identical": true,
+  "fullscreen_and_shared_doc_tables_match": true,
+  "combined_per_trial_pss_tables_match": true,
+  "site_unrounded_chart_medians_match": true,
+  "release_sets_match": true,
+  "measured_compile_source_matches": true,
+  "historical_mapping_context_preserved": true,
+  "sha256": {
+    "public-shm.md": "fd762928047f3ed8d9a1bb7ee7fd275f37d43c000823795d18a83be07f5354c5",
+    "public-performance.rs": "bbe8fd3c5d08c937f29c5c0641b39cf4589ae81886db5a08b948483f19cbf49d",
+    "public-results.tsv": "93b30fb2fc6dfc87d604db162da2ba86a8645e0bc4bb5f2122a4ad990ee0cbb3",
+    "summary.json": "ff09f49684d459a4adbe20b155bbac67d35daff914683c04d3d87c1d5d956714"
+  }
+}

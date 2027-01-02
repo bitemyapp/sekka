@@ -1,0 +1,10 @@
+{
+  "baseline_revision": "e36e9783",
+  "baseline_sha256": "5ea543fb6cda3ec3f7e67b1a634ae97d13b5015909ea1596c6d55204c915a215",
+  "candidate_sha256": "bbe8fd3c5d08c937f29c5c0641b39cf4589ae81886db5a08b948483f19cbf49d",
+  "outside_changed_region_byte_identical": true,
+  "changed_region_byte_identical_to_rustfmt": true,
+  "baseline_whole_file_check_exit": 1,
+  "candidate_whole_file_check_exit": 1,
+  "scope": "Current SHM block, including separate mapping note, is exact rustfmt output. Outside inherited formatting remains unchanged."
+}

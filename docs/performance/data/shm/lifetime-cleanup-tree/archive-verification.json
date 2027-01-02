@@ -1,0 +1,9 @@
+{
+  "archive": "tree-final-ed9-complete.tar.gz",
+  "sha256": "16b6e054e59e9b621d564d8c4319795df03f9bf4507a7aa70e636322cfbffa83",
+  "indexed_files": 1240,
+  "remote_archive_checksum_rechecked": true,
+  "extracted_archive_index_rechecked": true,
+  "checked_file_count": 1240,
+  "all_indexed_files_passed": true
+}

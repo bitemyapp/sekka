@@ -71,6 +71,10 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
     subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
     git("init", "--quiet", "--object-format=sha1", "--template=")
     git("add", "--force", ".")
+    newest = records / "lifetime-cleanup-tree.txt.gz"
+    if newest.exists() and inventory() == gzip.decompress(newest.read_bytes()):
+        verify("lifetime-cleanup")
+        apply("lifetime-to-native.patch.gz")
     recipe = records / "native-wakeups-final-recipe-tree.txt.gz"
     if recipe.exists() and inventory() == gzip.decompress(recipe.read_bytes()):
         apply("final-recipe-to-native.patch.gz")
@@ -118,5 +122,5 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
         verify("main-e756")
     if git("rev-list", "--all").strip():
         raise RuntimeError("replay unexpectedly contains commits")
-count = {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve"}.get(len(verified), str(len(verified)))
+count = {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve", 13: "thirteen"}.get(len(verified), str(len(verified)))
 print(f"all {count} measured/baseline payloads restored; no historical objects or commits used")

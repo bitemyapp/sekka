@@ -1,0 +1,10 @@
+lookup/Cargo.toml: OK
+lookup/Cargo.lock: OK
+lookup/src/main.rs: OK
+run-controlled.sh: OK
+run-quiet.sh: OK
+source-binding.json: OK
+compiler.txt: OK
+tool-binaries.sha256: OK
+selected-build-inputs.txt: OK
+final9-tree-summary.mjs: OK

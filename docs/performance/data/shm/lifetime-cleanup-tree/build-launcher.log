@@ -1,0 +1,20 @@
+warning: ignoring untrusted flake configuration setting 'extra-substituters'.
+Pass '--accept-flake-config' to trust it
+warning: ignoring untrusted flake configuration setting 'extra-trusted-public-keys'.
+Pass '--accept-flake-config' to trust it
+54 |     fn borrow(&mut self) -> bool {
+   |        ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `smithay` (lib) generated 1 warning
+   Compiling tree-walk-lookup-r7-final v0.1.0 (/tmp/sekka-tree-r7-final-refresh/lookup)
+    Finished `release` profile [optimized + debuginfo] target(s) in 13.02s
+54 |     fn borrow(&mut self) -> bool {
+   |        ^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `smithay` (lib) generated 1 warning
+   Compiling tree-walk-lookup-r7-final v0.1.0 (/tmp/sekka-tree-r7-final-refresh/lookup)
+    Finished `release` profile [optimized + debuginfo] target(s) in 13.87s

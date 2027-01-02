@@ -1,0 +1,54 @@
+{
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-main/aizome": {
+    "sha256": "230bab2c3d6d905898e9b1e62b588d794959c8f03a61be62531e1532fae7a895",
+    "bytes": 12864
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-main/libaizome_comp_core.so": {
+    "sha256": "5feee1fe2e0d2b7a3e28e769793a12e3f9c26230e01deea54b28b53ac16073c5",
+    "bytes": 180569200
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-main/libaizome_comp_logic.so": {
+    "sha256": "e053cedcd0eaccc533a056757446546eaf22c3bac287e747641028e403639876",
+    "bytes": 7545432
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-pr600/aizome": {
+    "sha256": "ea80dc54ab3ce62185caf0e0fe78d76d2ea7584651aa575e784aef918d6500c5",
+    "bytes": 12864
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-pr600/libaizome_comp_core.so": {
+    "sha256": "fff11ee9862ab5e6d68ecba0b687fb864f6fe75fcaecfb1fa084a390be88fc85",
+    "bytes": 180457160
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-pr600/libaizome_comp_logic.so": {
+    "sha256": "4f7cc46238aa87856ab6349ff6ce538d0fcf635288deaa4cf5fcbbe4ca7fdf08",
+    "bytes": 7532616
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-successor/aizome": {
+    "sha256": "d6e8d896fdaf7c35c9016fbb514fe8a10cf05508f6b3d44477602b2e00c91c9d",
+    "bytes": 12888
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-successor/libaizome_comp_core.so": {
+    "sha256": "3d5468a93112a11a607ea31eb2b032d107ff8a4c57d8eb4d1b21814037ddf4bd",
+    "bytes": 181094704
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-successor/libaizome_comp_logic.so": {
+    "sha256": "1b598d85058aeece36e62cb6a55d08ed189d5fffdb147f6193579a3779068146",
+    "bytes": 7624552
+  },
+  "/tmp/sekka-604-lifetime-cleanup.opInFxGP/compare-main/examples/sidestep_client": {
+    "sha256": "a6b5b8af58633f9e43fbe07d623a9b5a267a8c6f5cf99bd2be2c6cb04e19bd37",
+    "bytes": 65261120
+  },
+  "/tmp/sekka-604-lifetime-mappings.B7wFi9DO/driver-target/release/build/aizome-comp/cc8045dba98f87c4/out/protocols-cc8045dba98f87c4": {
+    "sha256": "485cae3d7eaefbf07bacddea712070c4b55467e8a32e6662fbfc6eab0ca6a358",
+    "bytes": 3903224
+  },
+  "/tmp/sekka-604-lifetime-mappings.B7wFi9DO/driver-target/release/libaizome_comp_core.so": {
+    "sha256": "1c903ef7a9a0a0a961a2a9df86603d9c9d17e5ad97666fb8a95f9da74b938c22",
+    "bytes": 181392720
+  },
+  "/tmp/sekka-604-lifetime-mappings.B7wFi9DO/driver-target/release/libaizome_comp_logic.so": {
+    "sha256": "f5edf64dc3c4439e7e4a2012ccca682789f0dc0bbe966bbb7ad32a06a719bef2",
+    "bytes": 7626560
+  }
+}

@@ -1,0 +1,41 @@
+Separate current ed9 mapping diagnostic controls
+{
+  "captures": 18,
+  "balanced_round_arm_identities": true,
+  "all_process_threads_stopped": true,
+  "selected_server_exes_and_core_maps_match": true,
+  "held_client_exes_match": true,
+  "logic_private_cache_path_matches_loader_and_server_pid": true,
+  "logic_cache_copy_bytes_not_separately_captured": true,
+  "stable_frozen_rollup_pairs": 36,
+  "normal_sample_equals_frozen_pss_count": 36,
+  "normal_frozen_pss_deltas": [],
+  "smt_sibling_average_busy_percent": 0.023481940523194654,
+  "diagnostic_elf_hashes_unchanged": true
+}
+
+validator_exit=0
+Primary source before/after:
+6122 source files/symlinks match immutable archive bytes, executable modes and symlink targets; no extra files
+6122 source files/symlinks match immutable archive bytes, executable modes and symlink targets; no extra files
+
+Held source before/after:
+6122 files/symlinks match exact ed9 archive with only the recorded post-sample held-driver patch; modes/links/bytes checked, no extras
+6122 files/symlinks match exact ed9 archive with only the recorded post-sample held-driver patch; modes/links/bytes checked, no extras
+
+Compiler before/after:
+/tmp/sekka-604-lifetime-cleanup.opInFxGP/dev-env.sh: OK
+/nix/store/c46schzqhspi9mwzyr64xyn4blb6w67y-rustc-wrapper-1.100.1/bin/rustc: OK
+/nix/store/iqlnslasiklamy4r7i1wxm187b4z4lms-cargo-1.100.1/bin/cargo: OK
+/nix/store/795crp5dkq1p6bjrafw289mmrjqww363-clang-wrapper-23.1.7/bin/clang: OK
+/nix/store/5j2bd3l6wsk13qi0ky9xixjakp2lbz3c-mold-unwrapped-wrapper-3.0.0/bin/mold: OK
+/nix/store/cwcq026jnqrfc3gf7rcakakncyqw3wfd-rustc-1.100.1/bin/rustc: OK
+/tmp/sekka-604-lifetime-cleanup.opInFxGP/dev-env.sh: OK
+/nix/store/c46schzqhspi9mwzyr64xyn4blb6w67y-rustc-wrapper-1.100.1/bin/rustc: OK
+/nix/store/iqlnslasiklamy4r7i1wxm187b4z4lms-cargo-1.100.1/bin/cargo: OK
+/nix/store/795crp5dkq1p6bjrafw289mmrjqww363-clang-wrapper-23.1.7/bin/clang: OK
+/nix/store/5j2bd3l6wsk13qi0ky9xixjakp2lbz3c-mold-unwrapped-wrapper-3.0.0/bin/mold: OK
+/nix/store/cwcq026jnqrfc3gf7rcakakncyqw3wfd-rustc-1.100.1/bin/rustc: OK
+
+All 18 primary identities compare byte-identically; 13 diagnostic selected ELF identities compare byte-identically; environment comparison files are empty/pass.
+Raw archive: c9d6e0df5e841e5ac02b57b2d21d913719e629dad954ba4332bc6a639f0d4e60  pr604-lifetime-cleanup-shm-mappings.tar.gz

@@ -1,0 +1,57 @@
+{
+  "main_commit": "ede121c1cacdee1efe1e1bd3c3125ccce3535f60",
+  "main_smithay_crate_sha256": "740cea6927892bc182d5bf70c8f79806c8bc9f68f2fb96e55a30be171b63af98",
+  "candidate_archived_commit": "adeb76308ddea437d713aa9a55b394502df3c7cc",
+  "prior_runtime_pin": "81a21f63af3372e9a844c29cde669a9d9090ece9",
+  "integrated_runtime": "377486a5dd91ed078e9f61b04231a84c0e3e10bd",
+  "production_files": {
+    "desktop/aizome/smithay/src/wayland/compositor/handlers.rs": {
+      "timed_source_sha256": "7cad0e15d154919c11c478ef4077987dd716d27a89416caf82a4e0261d9403a8",
+      "proposed_production_sha256": "7cad0e15d154919c11c478ef4077987dd716d27a89416caf82a4e0261d9403a8",
+      "integrated_runtime_sha256": "7cad0e15d154919c11c478ef4077987dd716d27a89416caf82a4e0261d9403a8",
+      "production_matches_integrated_runtime": true
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/tree.rs": {
+      "timed_source_sha256": "3ff7d5d373123e1c8648fe5e4a1ea45bb5e7416dd2ec76408d774d0e37787791",
+      "proposed_production_sha256": "b09fae1776a86db01c3ab1a83df1386a8eaf55b3f3065ddd35bc5fc9f61179b9",
+      "integrated_runtime_sha256": "b09fae1776a86db01c3ab1a83df1386a8eaf55b3f3065ddd35bc5fc9f61179b9",
+      "production_matches_integrated_runtime": true
+    },
+    "desktop/aizome/smithay/src/wayland/compositor/topology_tests.rs": {
+      "timed_source_sha256": "01cf6023a6fea4d7fe5878f0b7f8ac91a88498c36754a07d90687574317563e2",
+      "proposed_production_sha256": "01cf6023a6fea4d7fe5878f0b7f8ac91a88498c36754a07d90687574317563e2",
+      "integrated_runtime_sha256": "01cf6023a6fea4d7fe5878f0b7f8ac91a88498c36754a07d90687574317563e2",
+      "production_matches_integrated_runtime": true
+    }
+  },
+  "binaries": {
+    "main-rust-final": "e1d7cf82bc773a1e7d9ca0d1d6b02f36501636f5366bf220f24bf2795f74f8c4",
+    "candidate-rust-final": "e9c603f65ed6a873c8d567b13468454b18bb436ae66f6530f82d94539366d3f8",
+    "userdata-rust-final": "08367a69493f8e38e4e783b07d18ea5e94270943ee49e8476585ae434018aaef",
+    "main-system-final": "06a66070c4b5a0cca2a5490ac0f6be735d6e0b2b389e2723e1da8dfd6cdc10a4",
+    "candidate-system-final": "c0e3f3d28a04bacd4f7f57dc1ee2e8f53ea19384561f0fe523e1d50c08bf8014",
+    "userdata-system-final": "42e62320843d5b263cbd96984246e93642db286eb01f0d947f2258471be03a0d"
+  },
+  "manifests_and_resolved_locks": {
+    "main": {
+      "Cargo.toml": "107d250124f60a382fb401e014db8b692a0be6bd91d7aec49fd68506e4b32866",
+      "Cargo.lock": "729055ca1de1b4dbb7d51d474dd8102fd2631d611b9ded905170566631cd84ad"
+    },
+    "candidate": {
+      "Cargo.toml": "169158ad6da02bb1729221ebd824a3a29c5450bf93cba66cf3739d3bbe26bdb0",
+      "Cargo.lock": "4b6471ca831e4741d32b307f342169dc2f95af5d2deec021ebe4449c502ed006"
+    },
+    "userdata": {
+      "Cargo.toml": "d92029936e0cdb95df259d366ad51b66b7e07f9cd0d78f69ea8b51e9cb828234",
+      "Cargo.lock": "0aca9ca88aea23e69af51587b1d43b788fe3b06618f2eefa4eb4c55adb7be97e"
+    }
+  },
+  "harnesses": {
+    "main": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d",
+    "candidate": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d",
+    "userdata": "abcb971d045cabf60e9efb6e67015f145c5e6b319a68808df050e6a38a137d5d"
+  },
+  "compiler_receipt_sha256": "e2e5a52f04a60c333360088a0cde303fd51e39e07777b9bea39397964682b739",
+  "review_patch_sha256": "69b14757c0ac01a417e3cbf0612cc71b766a1cc31cfe83247c4a7589a0e41cc5",
+  "scope": "Production files listed match the integrated runtime exactly; the frozen typed benchmark is an adeb-based overlay, not a complete build of every later integrated runtime change. The only omitted timed-source lines are a cfg(test) layout probe."
+}

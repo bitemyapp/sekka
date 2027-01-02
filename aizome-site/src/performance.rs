@@ -253,59 +253,60 @@ struct ShmStage {
 }
 
 const SHM_STAGE: ShmStage = ShmStage {
-    name: "Native wakeups",
-    revision: "006ae25535069dad3ca0fc553d44c7595586c170",
-    section: "native-wakeups",
+    name: "Lifetime cleanup",
+    revision: "ed9d779be6df4165330cbcd6676218fb698a1b42",
+    section: "lifetime-cleanup",
 };
 
 fn shm_buffers() -> String {
     let stage = SHM_STAGE.name;
     let gles_note = format!(
-        "{}; range 8.855–8.936 µs/child; 2,048 releases",
+        "{}; range 8.835–9.454 µs/child; 2,048 releases",
         &SHM_STAGE.revision[..8]
     );
     let gles = [
         other(
             "Main snapshot",
-            9.301155090332031,
-            "e756c762; range 9.200–9.354 µs/child; 262,144 releases",
+            9.28024673461914,
+            "e756c762; range 9.269–10.001 µs/child; 262,144 releases",
         ),
         other(
             "PR #600",
-            9.686403274536133,
-            "a8c13206; range 9.676–9.979 µs/child; 262,144 releases",
+            9.600240707397461,
+            "a8c13206; range 9.549–9.696 µs/child; 262,144 releases",
         ),
-        ours(stage, 8.902935028076172, &gles_note),
+        ours(stage, 8.905523300170898, &gles_note),
     ];
     let pixman = [
         other(
             "Main snapshot",
-            2.355684280395508,
-            "range 2.349–2.931 µs/child; buffer still in use at timing's end",
+            2.389219284057617,
+            "range 2.382–2.393 µs/child; buffer still in use at timing's end",
         ),
         other(
             "PR #600",
-            2.3886680603027344,
-            "range 2.368–2.937 µs/child; buffer still in use at timing's end",
+            2.3498592376708984,
+            "range 2.329–2.362 µs/child; buffer still in use at timing's end",
         ),
         ours(
             stage,
-            2.1161556243896484,
-            "range 2.112–2.576 µs/child; buffer still in use at timing's end",
+            2.090627670288086,
+            "range 2.088–2.095 µs/child; buffer still in use at timing's end",
         ),
     ];
     format!(
         r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
-<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This source restores timed output eligibility for cursor, drag, lock and not-yet-mapped surfaces and strengthens native buffer lifecycle guards. These ordinary SHM workloads do not exercise presentation timestamps or the native GPU-buffer path and do not isolate those correctness changes. Logical Main identifies updated-root-lock e756c762; preserved Main ELFs retain their original ede121c1 build origin. The measured source was 006ae255, with unchanged f8c5eda5-origin runtime ELFs rechecked by both Cargo commands after its final Nix-only fixture change. The later a4d310ab Nix gate dependency-closure correction is unmeasured. The linked source/profile/environment and artifact records preserve these separate identities and a verified twelve-payload reconstruction chain. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer at timing's end, so none sent a release.</p>
+<p>We compared the <strong>{stage}</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604/commits/{revision}">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This source retires server-destroyed explicit-sync add-ons without clearing replacement state, and wakes initial paced commits without primary scanout metadata. These ordinary SHM workloads do not exercise presentation timestamps or explicit-sync add-on destruction and do not isolate those correctness changes. Logical Main identifies updated-root-lock e756c762; preserved Main ELFs retain their original ede121c1 build origin. Measured source and current ELF compile origin are both ed9d779b. The linked source/profile/environment and artifact records preserve these separate identities and a verified thirteen-payload reconstruction chain. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer at timing's end, so none sent a release.</p>
 <div class="charts">{gles}{pixman}</div>
-<p>Median compositor CPU per child was 4.3% below Main snapshot and 8.1% below PR #600 on GLES, and 10.2% below Main snapshot and 11.4% below PR #600 on Pixman. The current CPU range overlapped neither baseline on GLES and both baselines on Pixman. The measurement includes parent commits, dispatch and redraws. Rendered frames, median (range): GLES: current 137 (136–137), Main 137 (137–137), PR #600 137 (137–143); Pixman: current 37 (37–45), Main 41 (41–50), PR #600 41 (41–51). These whole-workload observations cannot isolate release accounting or tree traversal. Every observation, including highs, remains available.</p>
-<p>Percentages use unrounded medians. In fullscreen SHM animation, compositor CPU was 0.3% below Main snapshot and 1.5% below PR #600 on GLES, and 0.1% below Main snapshot and 0.1% above PR #600 on Pixman. The current CPU range overlapped both baselines on GLES and both baselines on Pixman. Frame-rate medians in frames/s were GLES: Main snapshot 59.2, PR #600 59.2, Native wakeups 59.2; Pixman: Main snapshot 57.0, PR #600 57.0, Native wakeups 57.0. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<p>Median compositor CPU per child was 4.0% below Main snapshot and 7.2% below PR #600 on GLES, and 12.5% below Main snapshot and 11.0% below PR #600 on Pixman. The current CPU range overlapped Main snapshot on GLES and neither baseline on Pixman. The measurement includes parent commits, dispatch and redraws. Rendered frames, median (range): GLES: current 137 (137–137), Main 137 (137–147), PR #600 137 (137–137); Pixman: current 37 (37–37), Main 41 (41–41), PR #600 41 (41–41). These whole-workload observations cannot isolate release accounting or tree traversal. Every observation, including highs, remains available.</p>
+<p>The separate <a href="https://github.com/bitemyapp/sekka/blob/main/docs/performance/data/shm/lifetime-cleanup-tree/README.md">current ed9 tree control</a> measured 128-child full-state walks at 2.352× Main on Rust and 1.106× on the system backend. It improves on the original candidate while retaining overhead against Main, especially on Rust. Its 720 observations use a different workload and a separate timing window; they do not explain the cause of these whole-workload SHM results.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, compositor CPU was 0.1% above Main snapshot and 0.2% below PR #600 on GLES, and 0.1% above Main snapshot and 0.7% below PR #600 on Pixman. The current CPU range overlapped both baselines on GLES and both baselines on Pixman. Frame-rate medians in frames/s were GLES: Main snapshot 59.2, PR #600 59.2, Lifetime cleanup 59.2; Pixman: Main snapshot 57.0, PR #600 57.0, Lifetime cleanup 57.0. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
 <div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
-<tr><th scope="row">Main snapshot</th><td>269.8</td><td>109.9</td><td>234.2</td><td>75.0</td></tr>
-<tr><th scope="row">PR #600</th><td>269.4</td><td>109.4</td><td>233.8</td><td>74.5</td></tr>
-<tr class="ours"><th scope="row">{stage}</th><td>269.7</td><td>109.7</td><td>234.3</td><td>74.7</td></tr>
+<tr><th scope="row">Main snapshot</th><td>269.7</td><td>109.8</td><td>234.1</td><td>75.0</td></tr>
+<tr><th scope="row">PR #600</th><td>269.3</td><td>109.3</td><td>233.6</td><td>74.4</td></tr>
+<tr class="ours"><th scope="row">{stage}</th><td>269.3</td><td>109.4</td><td>236.2</td><td>75.0</td></tr>
 </tbody></table></div>
-<p>The largest primary timing-run median PSS difference from either baseline was 0.45 MiB (exactly 0.4521484375 MiB), GLES shared against PR #600. GLES shared was 0.12 MiB above Main snapshot and 0.45 MiB above PR #600, with a current range of 234.08–241.47 MiB. All 72 observations remain in the raw record. No new mapping capture set was collected. The historical f533 Lifecycle and traversal mapping captures and state-only tree microbenchmark retain their original source and artifacts; they were not rerun for 006ae and do not identify this run's uncaptured mappings or their cause. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
+<p>The largest primary timing-run median PSS difference from either baseline was 2.53 MiB (exactly 2.529296875 MiB), GLES shared against PR #600. GLES shared was 2.04 MiB above Main snapshot and 2.53 MiB above PR #600, with a current range of 234.23–237.96 MiB. All 72 primary observations remain unchanged. A separate <a href="https://github.com/bitemyapp/sekka/blob/main/docs/performance/data/shm/lifetime-cleanup-mappings.md">18-capture current ed9 mapping follow-up</a> had smaller combined median gaps, +0.282/+0.896 MiB, and a current range of 235.25–238.87 MiB. It does not replace the primary +2.529296875 MiB gap or its 237.9580078125 MiB high. One current /dev/nvidiactl cluster had 3,584 KiB more Size/RSS/PSS/private dirty than the other five; the lower current cluster was 512 KiB above the baselines. Current compositor anonymous/heap medians lay between the baselines. Those are locations in the diagnostic set, not evidence of an originating operation, avoidable Rust retention or its absence, or the primary run's uncaptured mappings. All 36 ordinary/frozen PSS values matched and all frozen rollup pairs were stable. No CPU/frame claim uses these captures. Historical f533 captures keep their own source and artifacts. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
 <p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with a common client and matching optimized bin-only profiles. Current production and driver targets stayed separate; each measured image was freshly copied with reflink disabled. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
         gles = chart(
             "shm-gles",
@@ -329,7 +330,7 @@ fn shm_buffers() -> String {
             "Full results, identities and reproduction commands."
         ),
         earlier = doc(
-            "shm.md#lifecycle-traversal",
+            "shm.md#native-wakeups",
             "Historical stages, mapping captures and tree control."
         ),
         sources = doc(

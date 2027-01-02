@@ -2,11 +2,11 @@
 
 These names identify source payloads, not review outcomes or moving branch
 heads. The Parent snapshots, Leaf traversal, Attachment lifetimes, Validated commits,
-Applied trees, Borrowed surface keys, Rejected attachments and Lifecycle and traversal
+Applied trees, Borrowed surface keys, Rejected attachments, Lifecycle and traversal, and Native wakeups
 measurements are preserved prior stages of
 [PR #604](https://github.com/bitemyapp/sekka/pull/604).
 A later correctness change does not retroactively qualify any prior payload.
-This reconstruction record covers the twelve distinct measured/baseline source payloads listed here;
+This reconstruction record covers the thirteen distinct measured/baseline source payloads listed here;
 the 1 January comparisons retain their original provenance in `shm.md`.
 
 | Implementation / snapshot | Historical revision and PR context | Measurements | Source inventory |
@@ -22,7 +22,8 @@ the 1 January comparisons retain their original provenance in `shm.md`.
 | Rejected attachments | [`81a21f63af3372e9a844c29cde669a9d9090ece9`](https://github.com/bitemyapp/sekka/pull/604/commits/81a21f63af3372e9a844c29cde669a9d9090ece9) | [72 observations](rejected-attachments.tsv), `successor` | [Tree inventory](sources/rejected-attachments-tree.txt.gz), [recorded Aizome manifest](sources/rejected-attachments-aizome.sha256) |
 | Lifecycle and traversal | [`f5332e636ad0e9d11814053810def8e1fe85e10e`](https://github.com/bitemyapp/sekka/pull/604/commits/f5332e636ad0e9d11814053810def8e1fe85e10e) | [72 observations](lifecycle-traversal.tsv), `successor` | [Tree inventory](sources/lifecycle-traversal-tree.txt.gz), [recorded Aizome manifest](sources/lifecycle-traversal-aizome.sha256) |
 | Native wakeups | [`006ae25535069dad3ca0fc553d44c7595586c170`](https://github.com/bitemyapp/sekka/pull/604/commits/006ae25535069dad3ca0fc553d44c7595586c170) | [72 observations](native-wakeups.tsv), `successor` | [Tree inventory](sources/native-wakeups-tree.txt.gz), [recorded Aizome manifest](sources/native-wakeups-aizome.sha256) |
-| Main snapshot (updated root lock) | [`e756c762deaac48052273be633d3d324e5b658f4`](https://github.com/bitemyapp/sekka/commit/e756c762deaac48052273be633d3d324e5b658f4) | `main` in [Lifecycle and traversal](lifecycle-traversal.tsv) and [Native wakeups](native-wakeups.tsv); [original-ELF source/environment binding](lifecycle-traversal-baseline-binding.txt) | [Tree inventory](sources/main-e756-tree.txt.gz) |
+| Lifetime cleanup | [`ed9d779be6df4165330cbcd6676218fb698a1b42`](https://github.com/bitemyapp/sekka/pull/604/commits/ed9d779be6df4165330cbcd6676218fb698a1b42) | [72 observations](lifetime-cleanup.tsv), `successor` | [Tree inventory](sources/lifetime-cleanup-tree.txt.gz), [recorded Aizome manifest](sources/lifetime-cleanup-aizome.sha256) |
+| Main snapshot (updated root lock) | [`e756c762deaac48052273be633d3d324e5b658f4`](https://github.com/bitemyapp/sekka/commit/e756c762deaac48052273be633d3d324e5b658f4) | `main` in [Lifecycle and traversal](lifecycle-traversal.tsv), [Native wakeups](native-wakeups.tsv) and [Lifetime cleanup](lifetime-cleanup.tsv); [original-ELF source/environment binding](lifecycle-traversal-baseline-binding.txt) | [Tree inventory](sources/main-e756-tree.txt.gz) |
 
 The Leaf traversal evidence was first recorded in documentation revision
 [`e149a3a239fe2548827b3677321d8ec55de00a3d`](https://github.com/bitemyapp/sekka/pull/604/commits/e149a3a239fe2548827b3677321d8ec55de00a3d).
@@ -75,6 +76,7 @@ The SHA-256 digests of the **decompressed inventory contents** are:
 | Rejected attachments | `e2c6b7c0e22bbeeb5009e2a53be3bc4a62073805670ceb50ba2a053ad0d3bebe` |
 | Lifecycle and traversal | `269508a4514bad5357e2603cfb49c217cf6e918b96226d5358c6cfeae7cbeccd` |
 | Native wakeups | `39d63adacaecda962bf7b24b891d127bd2d5b78a8a1ad21e517ce13264a8a415` |
+| Lifetime cleanup | `bc70b9dc7e6f4e1aa77a79edb965dd4ac34a2436ea2158889319c1fc8977edd5` |
 | Main snapshot (updated root lock) | `ec9d318948e1e11fcc2d5809f2d7d3981584affd6da5fc18a6c7aba4a7fba1ec` |
 
 [SHA256SUMS](sources/SHA256SUMS) also binds the exported files' actual bytes.
@@ -355,7 +357,7 @@ After the Native wakeups timing source was frozen,
 [`a4d310ab5fbfc403d93e8ad1c05d5d99381e51ac`](https://github.com/bitemyapp/sekka/pull/604/commits/a4d310ab5fbfc403d93e8ad1c05d5d99381e51ac)
 changed only the Nix gate's generated-unit dependency closure in
 `desktop/aizome/nix/shm-tests.nix`. It is an unmeasured packaging recipe, not a
-thirteenth measured/baseline payload. The Native measurements still identify
+additional measured/baseline payload. The Native measurements still identify
 006ae and f8c5 ELF compile origins exactly as recorded above.
 
 The [final-recipe inventory](sources/native-wakeups-final-recipe-tree.txt.gz)
@@ -374,3 +376,38 @@ replay and controls. No production build or timing at a4d310ab is implied.
 To reproduce the exact measured stage, restore 006ae before building. A fresh
 comparison at the later `HEAD` uses that later source and must retain its own
 source identity and observations.
+
+
+## Lifetime-cleanup reconstruction anchor
+
+This stage cleans up server-destroyed explicit-sync add-ons without clearing
+replacement state, and restores initial paced-commit wakeups for special roots and their applied
+children without primary scanout metadata. Its frozen measured source and original
+production/driver ELF compile source are both
+`ed9d779be6df4165330cbcd6676218fb698a1b42`. The 280,934-byte Aizome manifest
+has SHA-256 `8c1da447183b28c038dccb18195d158b520077f7c355433e96c1b6212dc83315`.
+These ordinary SHM workloads do not exercise explicit-sync add-on destruction
+or presentation timestamps, and do not isolate the correctness changes.
+
+The [direct bridge to Native wakeups](sources/lifetime-to-native.patch.gz)
+restores its exact 006ae measured payload before replaying the existing chain.
+The [complete replay](sources/lifetime-cleanup-reconstruction.log) verifies all
+thirteen distinct measured/baseline inventories and every recorded Aizome
+manifest in a disposable repository without historical commit objects or a
+new commit. The count derives from the actual verified catalog. The earlier
+a4 unmeasured recipe entry remains available for its own twelve-payload chain;
+it is not added to the measured catalog.
+
+The [fresh validation receipt](lifetime-cleanup-validation.txt) records default
+and optimized-Python replays, owned poisoned-Git-environment controls and
+failing hash/tree/source/raw-symlink/driver-count controls under `python -O`.
+The [baseline binding](lifetime-cleanup-baseline-binding.txt) keeps original
+Main ELF source ede separate from logical Main e756 and records current
+source/profile/environment/ELF identities. Native wakeups and every earlier
+measurement remain unchanged. Historical mapping captures identify only their
+own samples, not the new run's uncaptured mappings.
+
+After a squash merge, compare the published tree's declared inventory with
+Lifetime cleanup before replaying. Equal bytes, executable modes and symlink
+blobs establish this runtime-source equivalence independently of commit
+ancestry. Evidence and public-page source remain outside that identity domain.
