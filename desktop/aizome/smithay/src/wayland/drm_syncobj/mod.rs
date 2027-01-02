@@ -98,6 +98,16 @@ pub struct DrmSyncobjCachedState {
     buffer: BufferReleaseOwnership,
 }
 
+impl compositor::MergeReleasePoint for DrmSyncPoint {
+    fn merge_same_timeline(&mut self, other: &Self) -> bool {
+        if self.timeline != other.timeline {
+            return false;
+        }
+        self.point = self.point.max(other.point);
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 enum BufferReleaseOwnership {
     #[default]
@@ -678,6 +688,39 @@ mod release_tests {
         assert_eq!(timeline.query_signalled_point().unwrap(), 0);
         drop(second);
         assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
+    #[test]
+    fn coalesced_explicit_points_signal_only_after_the_final_owner() {
+        let Some((_first_device, first_timeline)) = timeline() else {
+            return;
+        };
+        let Some((_second_device, second_timeline)) = timeline() else {
+            return;
+        };
+        let (_display, _client, buffer) = resource();
+        let mut current = Buffer::with_explicit(
+            buffer.clone(),
+            point(&first_timeline, 1),
+            point(&first_timeline, 2),
+        );
+        for (timeline, release) in [
+            (&first_timeline, 100),
+            (&second_timeline, 50),
+            (&first_timeline, 4),
+            (&second_timeline, 500),
+            (&first_timeline, 1_000),
+            (&second_timeline, 10),
+            (&first_timeline, 8),
+        ] {
+            let next = Buffer::with_explicit(buffer.clone(), point(timeline, 1), point(timeline, release));
+            drop(std::mem::replace(&mut current, next));
+            assert_eq!(first_timeline.query_signalled_point().unwrap(), 0);
+            assert_eq!(second_timeline.query_signalled_point().unwrap(), 0);
+        }
+        drop(current);
+        assert_eq!(first_timeline.query_signalled_point().unwrap(), 1_000);
+        assert_eq!(second_timeline.query_signalled_point().unwrap(), 500);
     }
 
     #[test]

@@ -223,6 +223,13 @@ type DeferredReleasePoint = std::convert::Infallible;
 
 pub(crate) type RetainedBufferUses = BufferUses<wayland_server::backend::ObjectId, DeferredReleasePoint>;
 
+#[cfg(any(feature = "backend_drm", test))]
+pub(crate) trait MergeReleasePoint {
+    /// Merge points on the same timeline to their maximum. Return false for
+    /// distinct timelines, whose completion must remain independent.
+    fn merge_same_timeline(&mut self, other: &Self) -> bool;
+}
+
 impl<K: PartialEq, P> BufferUses<K, P> {
     fn commit(&mut self, id: K) {
         match self.0.iter_mut().find(|busy| busy.resource == id) {
@@ -256,10 +263,19 @@ impl<K: PartialEq, P> BufferUses<K, P> {
     }
 
     #[cfg(any(feature = "backend_drm", test))]
-    fn defer_release(&mut self, id: K, point: P) -> Result<(), P> {
+    fn defer_release(&mut self, id: K, point: P) -> Result<(), P>
+    where
+        P: MergeReleasePoint,
+    {
         match self.0.iter_mut().find(|busy| busy.resource == id) {
             Some(busy) => {
-                busy.release_points.push(point);
+                if !busy
+                    .release_points
+                    .iter_mut()
+                    .any(|saved| saved.merge_same_timeline(&point))
+                {
+                    busy.release_points.push(point);
+                }
                 Ok(())
             }
             None => Err(point),
@@ -326,7 +342,25 @@ pub(crate) fn defer_buffer_release(buffer: &wl_buffer::WlBuffer, point: super::d
 
 #[cfg(test)]
 mod buffer_usage_tests {
-    use super::BufferUses;
+    use super::{BufferUses, MergeReleasePoint};
+
+    // Scalar points model a single timeline for the reader-count tests.
+    impl MergeReleasePoint for u64 {
+        fn merge_same_timeline(&mut self, other: &Self) -> bool {
+            *self = (*self).max(*other);
+            true
+        }
+    }
+
+    impl MergeReleasePoint for (u32, u64) {
+        fn merge_same_timeline(&mut self, other: &Self) -> bool {
+            if self.0 != other.0 {
+                return false;
+            }
+            self.1 = self.1.max(other.1);
+            true
+        }
+    }
 
     #[test]
     fn later_release_points_wait_for_the_last_reader() {
@@ -336,7 +370,7 @@ mod buffer_usage_tests {
         uses.defer_release(1, 40).unwrap();
         assert!(uses.finish(1).is_none());
         uses.defer_release(1, 20).unwrap();
-        assert_eq!(uses.finish(1).unwrap().as_slice(), &[40, 20]);
+        assert_eq!(uses.finish(1).unwrap().as_slice(), &[40]);
         assert!(uses.0.is_empty());
         assert_eq!(uses.defer_release(1, 60), Err(60));
     }
@@ -361,6 +395,29 @@ mod buffer_usage_tests {
         uses.commit(1);
         uses.defer_release(1, 50).unwrap();
         assert_eq!(uses.finish(1).unwrap().as_slice(), &[50]);
+        assert!(uses.0.is_empty());
+    }
+
+    #[test]
+    fn release_points_are_bounded_by_timeline_count() {
+        let mut uses = BufferUses::<u32, (u32, u64)>::default();
+        uses.commit(1);
+        uses.commit(1);
+        for value in 0..10_000 {
+            uses.defer_release(1, (10, value)).unwrap();
+        }
+        assert_eq!(uses.0[0].release_points.len(), 1);
+        assert!(
+            !uses.0[0].release_points.spilled(),
+            "one timeline must stay inline"
+        );
+        for value in (0..10_000).rev() {
+            uses.defer_release(1, (20, value * 3)).unwrap();
+            uses.defer_release(1, (10, value)).unwrap();
+        }
+        assert_eq!(uses.0[0].release_points.len(), 2);
+        assert!(uses.finish(1).is_none());
+        assert_eq!(uses.finish(1).unwrap().as_slice(), &[(10, 9_999), (20, 29_997)]);
         assert!(uses.0.is_empty());
     }
 }

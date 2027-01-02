@@ -59,6 +59,11 @@ The local behavior changes are concentrated in three places.
   single-resource case uses inline storage. Explicit release points
   wait for the last read of that resource, including a cached commit
   discarded while an earlier renderer still reads the same buffer.
+  Points on the same timeline coalesce to their maximum, keeping
+  deferred storage bounded by distinct timelines rather than commits.
+  Only a commit arms a release point. Pending points can be discarded,
+  and surface cleanup survives destruction and recreation of the
+  explicit-sync protocol object.
 - Request generations in the shared typestate library use invariant
   lifetime brands. Tickets from two issuers of the same request kind
   cannot be exchanged. A synchronous or asynchronous owner establishes
