@@ -829,9 +829,8 @@ fn snapshot(checkout: &Path) -> BTreeMap<PathBuf, SystemTime> {
 }
 
 fn path_patches(checkout: &Path) -> Vec<PathBuf> {
-    let Some(manifest) = std::fs::read_to_string(checkout.join("Cargo.toml"))
-        .ok()
-        .and_then(|s| s.parse::<toml::Table>().ok())
+    let Some(manifest) =
+        std::fs::read_to_string(checkout.join("Cargo.toml")).ok().and_then(|s| s.parse::<toml::Table>().ok())
     else {
         return Vec::new();
     };

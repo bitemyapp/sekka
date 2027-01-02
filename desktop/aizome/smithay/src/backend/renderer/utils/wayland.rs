@@ -223,9 +223,12 @@ impl RendererSurfaceState {
     fn update_buffer(&mut self, states: &SurfaceData, visible: bool, upload: &mut impl FnMut(ShmUpload<'_>)) {
         let mut new_shm = None;
         #[cfg(feature = "backend_drm")]
-        let mut syncobj_guard = states.cached_state.get::<DrmSyncobjCachedState>();
-        #[cfg(feature = "backend_drm")]
-        let syncobj_state = syncobj_guard.current();
+        // Implicit-only surfaces need no syncobj cache or empty snapshot
+        // on every commit. Once installed, its permanent hook creates it.
+        let mut syncobj_guard = states
+            .cached_state
+            .has::<DrmSyncobjCachedState>()
+            .then(|| states.cached_state.get::<DrmSyncobjCachedState>());
 
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
         let attrs = guard.current();
@@ -249,7 +252,9 @@ impl RendererSurfaceState {
                     self.reset();
                     #[cfg(feature = "backend_drm")]
                     {
-                        *syncobj_state = DrmSyncobjCachedState::default();
+                        if let Some(syncobj) = syncobj_guard.as_mut() {
+                            *syncobj.current() = DrmSyncobjCachedState::default();
+                        }
                     }
                     return;
                 }
@@ -260,12 +265,17 @@ impl RendererSurfaceState {
                 if buffer.is_shm() {
                     #[cfg(feature = "backend_drm")]
                     {
-                        *syncobj_state = DrmSyncobjCachedState::default();
+                        if let Some(syncobj) = syncobj_guard.as_mut() {
+                            *syncobj.current() = DrmSyncobjCachedState::default();
+                        }
                     }
                     new_shm = Some(buffer);
                 } else {
                     #[cfg(feature = "backend_drm")]
-                    let (acquire_point, release_point) = syncobj_state.take_points(&buffer);
+                    let (acquire_point, release_point) = syncobj_guard
+                        .as_mut()
+                        .map(|syncobj| syncobj.current().take_points(&buffer))
+                        .unwrap_or_default();
                     self.buffer = SurfaceBuffer::Retained {
                         retry: None,
                         buffer: Buffer {
@@ -285,7 +295,9 @@ impl RendererSurfaceState {
             Some(BufferAssignment::Removed) => {
                 #[cfg(feature = "backend_drm")]
                 {
-                    *syncobj_state = DrmSyncobjCachedState::default();
+                    if let Some(syncobj) = syncobj_guard.as_mut() {
+                        *syncobj.current() = DrmSyncobjCachedState::default();
+                    }
                 }
                 self.reset();
                 return;
