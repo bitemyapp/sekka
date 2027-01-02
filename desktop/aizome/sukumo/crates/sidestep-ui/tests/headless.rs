@@ -349,7 +349,7 @@ mod linux {
                     assert_ne!(showing, testing::render_id(w), "a showing of its own");
                     self.reshown = Some(showing);
                     self.mark = self.events.len();
-                    self.draws.truncate(draws);
+                    self.draws.drain(..draws);
                     self.next(10);
                 }
                 10 => {

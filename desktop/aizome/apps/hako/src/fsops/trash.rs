@@ -22,6 +22,10 @@
 //! hold it, `/`, trash cans and what's in them (that is deleted from the
 //! Trash instead), and items that aren't there.
 
+// Typestate code: every state and every case is named, so a new one
+// added later can't fall into an arm written for others.
+#![deny(clippy::wildcard_enum_match_arm)]
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -65,15 +69,65 @@ impl Can {
     }
 }
 
-/// An item just trashed.
+/// An item just trashed, bound to the info file that claimed its name.
+/// Its paths are read-only: a record cannot be retargeted to another item.
+///
+/// ```compile_fail,E0616
+/// use hako::fsops::trash::Trashed;
+/// fn retarget(item: &mut Trashed) {
+///     item.file = "/another/Trash/files/item".into();
+/// }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trashed {
     /// Where it was.
-    pub original: PathBuf,
+    original: PathBuf,
     /// Where it is now, in a can's `files/`.
-    pub file: PathBuf,
+    file: PathBuf,
     /// Its `.trashinfo`.
-    pub info: PathBuf,
+    info: PathBuf,
+    receipt: InfoId,
+}
+
+impl Trashed {
+    pub fn original(&self) -> &Path {
+        &self.original
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    pub fn info(&self) -> &Path {
+        &self.info
+    }
+
+    /// This item, if its own receipt is still at the recorded name. A
+    /// restoration can free a name which a later replacement immediately
+    /// reuses; that replacement must never become this record's undo target.
+    /// Check again after reading the entry, and keep partial folders whose
+    /// original receipt remains. Filesystem changes still require a runtime
+    /// check; the private receipt prevents constructing one from a path alone.
+    pub fn entry(&self, trash: &Trash) -> Option<Entry> {
+        let ours = || fs::symlink_metadata(&self.info).is_ok_and(|m| InfoId::of(&m) == self.receipt);
+        if !ours() {
+            return None;
+        }
+        trash
+            .entry_for(&self.file)
+            .filter(|e| e.info.as_ref() == Some(&self.info) && e.original.as_ref() == Some(&self.original) && ours())
+    }
+
+    /// Whether an unsuccessful restore should keep this receipt to retry.
+    /// Failure to read it isn't proof that the item went away. A different
+    /// receipt, however, belongs to a later item and must never be retried.
+    pub(crate) fn may_remain(&self) -> bool {
+        match fs::symlink_metadata(&self.info) {
+            Ok(m) if InfoId::of(&m) != self.receipt => false,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Ok(_) | Err(_) => !fs::symlink_metadata(&self.file).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        }
+    }
 }
 
 /// An item in a trash can.
@@ -102,6 +156,63 @@ impl Entry {
             .map(names::display)
             .unwrap_or_else(|| names::display(&self.name))
     }
+
+    /// The proof that its item has left its can (put back, or deleted),
+    /// if it has: nothing is at its name in its can's `files/`. An entry
+    /// whose paths aren't its can's own for its name (one edited to point
+    /// elsewhere) proves nothing.
+    pub fn gone(&self) -> Option<Gone> {
+        let (file, info) = (self.can.files().join(&self.name), self.can.info().join(info_name(&self.name)));
+        if self.file != file || self.info.as_ref().is_some_and(|i| *i != info) {
+            return None;
+        }
+        match fs::symlink_metadata(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // The info as it is now, so that forgetting takes only it,
+                // not one a later item made under the name.
+                let info = fs::symlink_metadata(&info).ok().map(|m| InfoId::of(&m));
+                Some(Gone { can: self.can.clone(), name: self.name.clone(), info })
+            }
+            Ok(_) | Err(_) => None,
+        }
+    }
+}
+
+/// Proof that an entry's item is no longer in its can. Only
+/// [`Entry::gone`] makes one, by looking, and [`Trash::forget`] takes it,
+/// so an item that's still there (a folder put back in part) keeps its
+/// info and where it came from:
+///
+/// ```compile_fail,E0451
+/// use hako::fsops::trash::{Entry, Gone};
+/// fn forge(entry: Entry) -> Gone {
+///     Gone { can: entry.can, name: entry.name, info: None }
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "a gone entry is for forgetting"]
+pub struct Gone {
+    can: Can,
+    name: OsString,
+    /// Its info file when the item was found gone.
+    info: Option<InfoId>,
+}
+
+/// Which info file a [`Gone`] found. A device and inode alone don't say:
+/// ext4 gives a freed inode to the next file it makes, so the info of an
+/// item trashed later under the name can have them. Its change time tells
+/// the two apart, as far as the filesystem's clock does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InfoId {
+    dev: u64,
+    ino: u64,
+    ctime: (i64, i64),
+}
+
+impl InfoId {
+    fn of(m: &fs::Metadata) -> InfoId {
+        InfoId { dev: m.dev(), ino: m.ino(), ctime: (m.ctime(), m.ctime_nsec()) }
+    }
 }
 
 impl Trash {
@@ -110,7 +221,7 @@ impl Trash {
         let home_dir = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
         let data = match std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
             Some(p) if p.is_absolute() => p,
-            _ => home_dir.clone().unwrap_or_else(|| PathBuf::from("/tmp")).join(".local/share"),
+            Some(_) | None => home_dir.clone().unwrap_or_else(|| PathBuf::from("/tmp")).join(".local/share"),
         };
         Trash { home: data.join("Trash"), home_dir, uid: sys::uid(), topdirs: None }
     }
@@ -187,7 +298,7 @@ impl Trash {
         while let Some(up) = top.parent() {
             match fs::metadata(up) {
                 Ok(m) if m.dev() == dev => top = up.to_path_buf(),
-                _ => break,
+                Ok(_) | Err(_) => break,
             }
         }
         Ok(top)
@@ -263,6 +374,20 @@ impl Trash {
         out
     }
 
+    /// Whether `can` is one of this Trash's cans: what `cans()` listing it
+    /// would say, from a look at the named can alone. The home trash takes
+    /// no look, and another can only one at its own filesystem's top folder,
+    /// where listing every can looks at the top of every filesystem mounted
+    /// (and waits on one that doesn't answer).
+    pub fn has_can(&self, can: &Can) -> bool {
+        let Some(top) = &can.topdir else { return *can == self.home_can() };
+        let is_top = match &self.topdirs {
+            Some(tops) => tops.contains(top),
+            None => mount_points().contains(top),
+        };
+        is_top && self.topdir_cans(top).contains(can)
+    }
+
     /// The cans there are at a filesystem's top folder: its shared
     /// `.Trash/$uid` (if `.Trash` is fit for use) and its `.Trash-$uid`.
     fn topdir_cans(&self, top: &Path) -> Vec<Can> {
@@ -316,41 +441,21 @@ impl Trash {
                         && fs::symlink_metadata(info.join(info_name(n))).is_err()
                 });
             }
-            if fs::symlink_metadata(files.join(&name)).is_ok() {
-                continue;
-            }
-            let info_path = info.join(info_name(&name));
-            let mut f = match OpenOptions::new().write(true).create_new(true).mode_private().open(&info_path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
-            };
-            if let Err(e) = f.write_all(body.as_bytes()).and_then(|()| f.sync_all()) {
-                let _ = fs::remove_file(&info_path);
-                return Err(e);
-            }
-            drop(f);
-            let target = files.join(&name);
-            match sys::rename_noreplace(path, &target) {
-                Ok(()) => {
+            let Some(claim) = Claim::make(&can, &name, &body)? else { continue };
+            match claim.fill(path) {
+                Ok((file, info_path, receipt)) => {
                     let _ = sys::sync_dir(&files);
                     let _ = sys::sync_dir(&info);
                     if meta.is_dir()
-                        && let Some((_, bytes)) = super::delete::measure(&target, &super::Control::new(), 20_000)
+                        && let Some((_, bytes)) = super::delete::measure(&file, &super::Control::new(), 20_000)
                     {
                         let mtime = fs::metadata(&info_path).map(|m| m.mtime()).unwrap_or(0);
                         let _ = edit_sizes(&can, |lines| lines.push(format!("{bytes} {mtime} {}", encode_name(&name))));
                     }
-                    return Ok(Trashed { original, file: target, info: info_path });
+                    return Ok(Trashed { original, file, info: info_path, receipt });
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(&info_path);
-                    continue;
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&info_path);
-                    return Err(e);
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -379,13 +484,114 @@ impl Trash {
     }
 
     /// Take an entry's info (and its folder size) out of its can, once
-    /// its item has gone (restored or deleted).
-    pub fn forget(&self, entry: &Entry) {
-        if let Some(info) = &entry.info {
+    /// its item has gone (put back or deleted). An entry whose Put Back
+    /// left something in the can isn't gone, so it can't be forgotten:
+    ///
+    /// ```compile_fail,E0308
+    /// use hako::fsops::trash::{Entry, Trash};
+    /// // What Put Back did once the placement reported Done, though a
+    /// // merge had skipped some of the folder.
+    /// fn put_back(trash: &Trash, entry: &Entry) {
+    ///     trash.forget(entry);
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use hako::fsops::trash::{Entry, Trash};
+    /// fn put_back(trash: &Trash, entry: &Entry) {
+    ///     if let Some(gone) = entry.gone() {
+    ///         trash.forget(gone);
+    ///     }
+    /// }
+    /// ```
+    pub fn forget(&self, gone: Gone) {
+        let Gone { can, name, info } = gone;
+        // Only in one of this Trash's cans (an entry's can is a public
+        // field, so a proof could name any folder). Asked of the can named:
+        // this runs once for each item put back or deleted.
+        if !self.has_can(&can) {
+            return;
+        }
+        let path = can.info().join(info_name(&name));
+        // A later item may have the name now. While it's in `files/`, its
+        // info stays whatever inode it got.
+        let still_gone =
+            fs::symlink_metadata(can.files().join(&name)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+        // And only the info found with it.
+        let ours = still_gone && info.is_some_and(|id| fs::symlink_metadata(&path).is_ok_and(|m| InfoId::of(&m) == id));
+        if ours {
+            let _ = fs::remove_file(&path);
+        }
+        if ours || (info.is_none() && still_gone) {
+            let key = encode_name(&name);
+            let _ = edit_sizes(&can, |lines| lines.retain(|l| l.rsplit(' ').next() != Some(key.as_str())));
+        }
+    }
+
+    /// Remove the infos whose items are gone from every can: ghosts a
+    /// crash between claiming a name and trashing left (or another
+    /// program's), which [`list`](Self::list) doesn't show.
+    pub fn forget_ghosts(&self) {
+        for can in self.cans() {
+            let Ok(rd) = fs::read_dir(can.info()) else { continue };
+            for e in rd.flatten() {
+                let fname = e.file_name();
+                if let Some(name) = fname.as_bytes().strip_suffix(b".trashinfo")
+                    && fs::symlink_metadata(can.files().join(OsStr::from_bytes(name)))
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+/// A name claimed in a can: its `.trashinfo`, made with `O_EXCL` and
+/// written. It becomes the info of the item renamed in under the name
+/// ([`fill`](Self::fill)); dropped unfilled, it takes the info back, so no
+/// failed trashing leaves a ghost behind.
+struct Claim {
+    info: Option<PathBuf>,
+    file: PathBuf,
+    handle: fs::File,
+}
+
+impl Claim {
+    /// Claim `name` in `can`, its info saying `body`: `None` if the name
+    /// is taken.
+    fn make(can: &Can, name: &OsStr, body: &str) -> io::Result<Option<Claim>> {
+        let file = can.files().join(name);
+        if fs::symlink_metadata(&file).is_ok() {
+            return Ok(None);
+        }
+        let info = can.info().join(info_name(name));
+        let f = match OpenOptions::new().write(true).create_new(true).mode_private().open(&info) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut claim = Claim { info: Some(info), file, handle: f };
+        claim.handle.write_all(body.as_bytes()).and_then(|()| claim.handle.sync_all())?;
+        Ok(Some(claim))
+    }
+
+    /// Rename `item` in under the claimed name: its file and info.
+    fn fill(mut self, item: &Path) -> io::Result<(PathBuf, PathBuf, InfoId)> {
+        // Read through the owned handle before moving the item: failure
+        // leaves the source in place and Drop removes the unfilled claim.
+        let receipt = InfoId::of(&self.handle.metadata()?);
+        sys::rename_noreplace(item, &self.file)?;
+        let info = self.info.take().expect("a claim is filled once");
+        Ok((std::mem::take(&mut self.file), info, receipt))
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if let Some(info) = self.info.take() {
             let _ = fs::remove_file(info);
         }
-        let key = encode_name(&entry.name);
-        let _ = edit_sizes(&entry.can, |lines| lines.retain(|l| l.rsplit(' ').next() != Some(key.as_str())));
     }
 }
 
@@ -412,7 +618,7 @@ pub fn list_can(can: &Can) -> Vec<Entry> {
             let (path, deleted) = parse_info(&text);
             let original = path.map(|p| match (&can.topdir, p.is_absolute()) {
                 (Some(top), false) => top.join(p),
-                _ => p,
+                (Some(_), true) | (None, _) => p,
             });
             seen.insert(name.clone());
             out.push(Entry {
@@ -554,7 +760,7 @@ fn real_path(path: &Path) -> PathBuf {
     let path = names::normalize(path);
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()).join(name),
-        _ => path,
+        (None, _) | (_, None) => path,
     }
 }
 
@@ -784,6 +990,56 @@ mod tests {
     }
 
     #[test]
+    fn a_can_is_known_from_a_look_at_it_alone() {
+        let t = TempDir::new("trash-known-cans");
+        let (top, other) = (t.dir("volume"), t.dir("other"));
+        let tr = Trash { topdirs: Some(vec![top.clone()]), ..trash_in(&t) };
+        let can_at = |top: &Path| Can { root: top.join(format!(".Trash-{}", tr.uid)), topdir: Some(top.to_path_buf()) };
+        for top in [&top, &other] {
+            fs::create_dir_all(can_at(top).files()).unwrap();
+            fs::create_dir_all(can_at(top).info()).unwrap();
+        }
+        let named = [
+            tr.home_can(),
+            can_at(&top),
+            // Made like a can, at the top of no filesystem of this Trash's.
+            can_at(&other),
+            // Another folder at the right top.
+            Can { root: top.join("elsewhere"), topdir: Some(top.clone()) },
+            // Each can's folder, named as the other kind.
+            Can { root: tr.home_can().root, topdir: Some(top.clone()) },
+            Can { root: can_at(&top).root, topdir: None },
+        ];
+        // What listing every can says of each, without listing them.
+        let listed = tr.cans();
+        for can in &named {
+            assert_eq!(tr.has_can(can), listed.contains(can), "{can:?}");
+        }
+        assert_eq!(named.iter().filter(|can| tr.has_can(can)).count(), 2, "its own two, and no other");
+
+        // So a proof naming a folder that isn't one of them forgets nothing
+        // there, and one naming a can of its own is taken.
+        let entry_in = |can: Can| {
+            let info = can.info().join("a.trashinfo");
+            fs::write(&info, "[Trash Info]\nPath=a\nDeletionDate=2020-01-01T00:00:00\n").unwrap();
+            Entry {
+                name: "a".into(),
+                file: can.files().join("a"),
+                info: Some(info),
+                original: None,
+                deleted: None,
+                can,
+                is_dir: false,
+            }
+        };
+        let (foreign, own) = (entry_in(can_at(&other)), entry_in(can_at(&top)));
+        tr.forget(foreign.gone().expect("nothing is at its name"));
+        assert!(foreign.info.as_ref().unwrap().exists(), "another folder's info stays");
+        tr.forget(own.gone().expect("nothing is at its name"));
+        assert!(!own.info.as_ref().unwrap().exists(), "its own can's info goes");
+    }
+
+    #[test]
     fn uses_a_volume_s_own_trash() {
         let t = TempDir::new("trash-topdir-home");
         let Some(vol) = TempDir::elsewhere("trash-topdir") else {
@@ -835,9 +1091,53 @@ mod tests {
         let a = t.file("home/a", "a");
         tr.trash(&a).unwrap();
         let e = tr.entry_for(&t.join("data/Trash/files/a")).unwrap();
+        assert!(e.gone().is_none(), "it's still in the can");
         fs::remove_file(&e.file).unwrap();
-        tr.forget(&e);
+        tr.forget(e.gone().expect("it's gone now"));
         assert!(!t.join("data/Trash/info/a.trashinfo").exists());
+        // Ghost infos go only once their items have.
+        tr.forget_ghosts();
+        assert!(!t.join("data/Trash/info/ghost.trashinfo").exists());
+        assert!(t.join("data/Trash/files/stray").exists());
+    }
+
+    #[test]
+    fn only_a_gone_item_s_own_info_is_forgotten() {
+        let t = TempDir::new("trash-gone");
+        let tr = trash_in(&t);
+        let a = t.file("home/a", "a");
+        tr.trash(&a).unwrap();
+        let e = tr.list().into_iter().next().unwrap();
+        // An entry pointed elsewhere proves nothing about its item.
+        let mut elsewhere = e.clone();
+        elsewhere.file = t.join("home/nowhere");
+        assert!(elsewhere.gone().is_none());
+        // Two proofs of one entry: the second mustn't take the info of an
+        // item trashed under the name since.
+        fs::remove_file(&e.file).unwrap();
+        let (first, second) = (e.gone().unwrap(), e.gone().unwrap());
+        tr.forget(first);
+        let b = t.file("home/a", "b");
+        tr.trash(&b).unwrap();
+        tr.forget(second);
+        let later = tr.list().into_iter().find(|e| e.name == "a").expect("the later item");
+        assert_eq!(later.original.as_deref(), Some(a.as_path()), "it keeps its info");
+    }
+
+    #[test]
+    fn a_failed_trashing_takes_its_claim_back() {
+        if crate::fsops::testing::is_root() {
+            return;
+        }
+        let t = TempDir::new("trash-claim");
+        let tr = trash_in(&t);
+        t.dir("data/Trash/info");
+        let a = t.file("home/locked/a.txt", "a");
+        // The item can't be renamed out of a folder it can't write to.
+        fs::set_permissions(t.join("home/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(tr.trash(&a).is_err());
+        assert_eq!(fs::read_dir(t.join("data/Trash/info")).unwrap().count(), 0, "no ghost info is left");
+        assert!(a.exists());
     }
 
     #[test]
