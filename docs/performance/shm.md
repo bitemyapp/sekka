@@ -1,11 +1,72 @@
 # SHM buffer release costs in Aizome
 
 We compared main (`ede121c1`), PR #600 (`a8c13206`) and the in-tree
-Smithay implementation (`b7d6ee67`). We measured each optimized build
+Smithay fork after the blocker cleanup and FIFO fix (`7316f580`).
+For these [72 observations](data/shm/final.tsv), we used byte-for-byte
+copies of all three optimized builds to control for [library page
+residency](#where-the-extra-resident-pages-came-from). We kept the
+client binary and four physical cores fixed and ran all six build
+orders. Other jobs kept the four [SMT siblings](data/shm/final-cpu.tsv)
+0.6% busy on average.
+
+Each figure is a median of six trials. Parentheses give the range.
+CPU time includes all threads. Memory is proportional set size (PSS)
+in MiB. SHM is the shared-memory portion of the two processes combined.
+
+## Fullscreen animation on the final build
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 59.2 | 875 (845–914) | 559 | 250.8 (250.3–251.4) | 16.6 | 19.8 |
+| GLES | #600 | 59.2 | 859 (855–963) | 553 | 251.1 (250.5–251.4) | 16.6 | 19.8 |
+| GLES | successor | 59.2 | 883 (845–924) | 559 | 251.5 (251.1–251.9) | 16.5 | 19.8 |
+| Pixman | main | 57.0 | 932 (913–1031) | 1797 | 80.9 (80.3–81.1) | 26.3 | 39.6 |
+| Pixman | #600 | 57.0 | 934 (921–970) | 1806 | 81.4 (80.6–81.6) | 26.5 | 39.6 |
+| Pixman | successor | 57.0 | 929 (920–935) | 1807 | 81.7 (81.2–81.9) | 26.3 | 39.6 |
+
+The successor's median compositor CPU on GLES was 0.9% above main and
+2.8% above #600. On Pixman it was 0.3% below main and 0.5% below #600.
+The ranges overlap. On each renderer the three median frame rates
+agree to one decimal place. The SHM footprint stayed at one image on
+GLES and two on Pixman.
+
+## One SHM buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 262,144 | 9.38 (9.13–10.64) | 0.84 | 217.0 (215.9–220.4) | 13.6 | 230.5 |
+| GLES | #600 | 262,144 | 9.62 (9.56–10.42) | 0.84 | 217.3 (215.9–220.7) | 13.7 | 231.1 |
+| GLES | successor | 2,048 | 8.77 (8.65–8.83) | 0.60 | 217.7 (217.0–221.0) | 13.3 | 231.4 |
+| Pixman | main | 0 | 2.37 (2.35–2.39) | 0.45 | 57.5 (57.0–57.9) | 13.5 | 71.0 |
+| Pixman | #600 | 0 | 2.35 (2.32–2.58) | 0.46 | 57.5 (56.8–57.7) | 13.6 | 71.1 |
+| Pixman | successor | 0 | 1.83 (1.80–1.84) | 0.46 | 58.1 (57.4–58.5) | 13.5 | 71.6 |
+
+The successor's median compositor CPU per child commit fell 6.6% from
+main and 8.8% from #600 on GLES, and 22.8% and 22.2% respectively on
+Pixman. Its highest observed CPU time per child was below either
+baseline's lowest on each renderer. Each GLES batch emitted one release
+after 128 uses of the buffer. The baselines emitted 128. Pixman still
+needed the buffer when timing ended.
+
+Each trial measured 262,144 child commits. The median number of frames
+rendered during them fell from 137 on both baselines to 130 on the
+successor under GLES, and from 41 to 32 under Pixman. The CPU figures
+include these redraws, so we cannot isolate the cost of release
+accounting alone.
+
+Across both workloads and renderers, median combined PSS increased by
+0.60–0.95 MiB over main and 0.21–0.51 MiB over #600. We summed the two
+processes' PSS before taking the median. These are resident memory
+snapshots, including library pages.
+
+## Earlier comparison and memory controls
+
+The first comparison used the same two baselines and the in-tree
+Smithay implementation at `b7d6ee67`. We measured each optimized build
 six times per renderer and workload. We repeated all 72 observations
 with byte-for-byte copies to investigate an apparent memory increase.
 
-## Fullscreen animation
+### Fullscreen animation
 
 The compositor and client together used 19.8 MiB of shared memory on
 GLES and 39.6 MiB on Pixman in all three builds. One 2880×1800 image
@@ -31,7 +92,7 @@ successor was 7.7% above main and 6.5% below #600 in the first run,
 then 7.1% below main and 3.8% above #600 in the repeat. Pixman's
 differences also changed sign. The ranges overlap.
 
-## One buffer shared by 128 synchronized children
+### One buffer shared by 128 synchronized children
 
 The successor sent one release after the last use in each GLES batch.
 Both baselines sent one per child. On Pixman the compositor still needed
@@ -58,7 +119,7 @@ higher. The ranges overlap. The GLES client's median CPU fell in both
 runs while it handled one event for every 128 in the baselines.
 This stress case amplifies bookkeeping by keeping the pixel count small.
 
-## Where the extra resident pages came from
+### Where the extra resident pages came from
 
 The original builds showed 4–5 MiB more total proportional set size
 (PSS) for the successor on both renderers. The difference was in clean,
@@ -82,7 +143,8 @@ Each cell below gives the compositor and client PSS medians in MiB.
 | Pixman | successor | 80.7 + 26.3 | 80.1 + 26.2 | 57.2 + 13.1 | 56.7 + 12.8 |
 
 A separate [mapping check](data/shm/mappings.tsv) during the Pixman
-fullscreen workload locates the difference. Two seconds after each
+fullscreen workload locates the difference. The `fresh` rows in that
+file refer to the copies in the tables. Two seconds after each
 compositor started, we read `/proc/PID/smaps_rollup` for whole-process
 figures and summed `Pss` and `Private_Clean` for the core library's
 mappings in `/proc/PID/smaps`.
@@ -106,11 +168,12 @@ Measured on 1 January 2027 on an AMD Threadripper PRO 9985WX, Linux
 6000 Blackwell Max-Q on `/dev/dri/renderD128` with driver 615.78.08.
 All runs used Linux CPUs 24, 27, 29 and 31, four physical cores on one
 L3 cache with amd-pstate-epp set to balance_performance. Unrelated Nix
-builds and VMs shared the host. The four SMT siblings averaged 10.3%
-busy in the [original run](data/shm/cpu.tsv) and 13.8% in the
-[repeat](data/shm/copies-cpu.tsv).
-These files give changes in the first eight CPU counters from
-`/proc/stat` across each run. Busy excludes idle and I/O wait.
+builds and VMs shared the host. For `b7d6ee67` the four SMT siblings
+averaged 10.3% busy in the [original run](data/shm/cpu.tsv) and 13.8%
+in the [repeat](data/shm/copies-cpu.tsv). The [final run](data/shm/final-cpu.tsv)
+was quieter at 0.6%. These files give changes in the first eight CPU
+counters from `/proc/stat` across each run. Busy excludes idle and I/O
+wait.
 
 The [driver](../../tests/performance/shm/run.sh) runs all six orderings
 of the three builds, one session at a time. Every sample starts a fresh
@@ -134,8 +197,8 @@ compositor library's resident pages with just one build.
   This includes parent commits, event dispatch and any redraws.
   The client here is the protocol test process itself.
 
-The [original observations](data/shm/results.tsv) and
-[repeat](data/shm/copies.tsv) give both Linux process clocks in µs,
+The [original observations](data/shm/results.tsv), [repeat](data/shm/copies.tsv)
+and [final run](data/shm/final.tsv) give both Linux process clocks in µs,
 including all threads. Counting just time inside the draw
 loop would miss the GLES upload at commit. Memory is proportional set
 size (PSS) from `/proc/PID/smaps_rollup` immediately after timing.
@@ -147,31 +210,41 @@ outside this measurement.
 
 ## Reproducing
 
-Start at the repository root on the successor revision with the two
-baseline commits fetched. Use Bash in the root `nix develop .#aizome` shell
-for all builds. Choose four available physical cores sharing a cache for
-`taskset` and keep other builds and benchmarks off those cores.
+Use Bash in the root `nix develop .#aizome` shell with all four commits
+fetched. The block builds main (`ede121c1`) and PR #600 (`a8c13206`)
+once. It runs both the original and copy comparisons for `b7d6ee67`
+and the copy comparison for `7316f580`. Choose four physical cores
+sharing an L3 cache and keep the same set for every invocation.
 
 ```bash
 scratch=$(mktemp -d)
-mkdir "$scratch/main" "$scratch/pr600"
-git archive ede121c1 | tar -x -C "$scratch/main"
-git archive a8c13206 | tar -x -C "$scratch/pr600"
-for tree in "$scratch/main" "$scratch/pr600" "$PWD"; do
+release=desktop/aizome/target/release
+for rev in ede121c1 a8c13206 b7d6ee67 7316f580; do
+  tree="$scratch/$rev"
+  mkdir "$tree"
+  git archive "$rev" | tar -x -C "$tree"
   cargo build --locked --release -j 24 --manifest-path "$tree/desktop/aizome/Cargo.toml" \
     --target-dir "$tree/desktop/aizome/target" -p aizome-comp --bin aizome \
     --example sidestep_client --example frame_bench
 done
 
-release=desktop/aizome/target/release
-originals=("$scratch/main/$release" "$scratch/pr600/$release" "$PWD/$release")
 run=(tests/performance/lock-measure taskset --cpu-list "24,27,29,31" tests/performance/shm/run.sh)
-"${run[@]}" "${originals[@]}" > "$scratch/results.tsv"
-
-for i in 0 1 2; do
-  mkdir "$scratch/copy-$i"
-  cp --reflink=never "${originals[$i]}"/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} "$scratch/copy-$i/"
+for rev in b7d6ee67 7316f580; do
+  (
+    cd "$scratch/$rev" || exit 1
+    originals=("$scratch/ede121c1/$release" "$scratch/a8c13206/$release" "$PWD/$release")
+    if [[ $rev == b7d6ee67 ]]; then
+      "${run[@]}" "${originals[@]}" > "$scratch/results.tsv"
+      output=copies
+    else
+      output=final
+    fi
+    for i in 0 1 2; do
+      mkdir "copy-$i"
+      cp --reflink=never "${originals[$i]}"/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} "copy-$i/"
+    done
+    ln -s "${originals[0]}/examples" copy-0/examples
+    "${run[@]}" copy-{0,1,2} > "$scratch/$output.tsv"
+  )
 done
-ln -s "${originals[0]}/examples" "$scratch/copy-0/examples"
-"${run[@]}" "$scratch"/copy-{0,1,2} > "$scratch/copies.tsv"
 ```
