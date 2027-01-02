@@ -429,10 +429,15 @@ struct Snapshot {
 impl Snapshot {
     fn prepare(setup: &Setup, staged: PathBuf) -> Result<Self> {
         let snapshot = Self { staged };
-        if snapshot.staged.try_exists()? {
-            std::fs::remove_dir_all(&snapshot.staged)?;
-        }
-        copy_configuration(&setup.dir, &snapshot.staged)?;
+        let stage = || {
+            if snapshot.staged.try_exists()? {
+                std::fs::remove_dir_all(&snapshot.staged)?;
+            }
+            copy_configuration(&setup.dir, &snapshot.staged)
+        };
+        stage().map_err(|e| {
+            Failure(format!("Could not stage the configuration in {} ({})", snapshot.staged.display(), e.0))
+        })?;
         Ok(snapshot)
     }
 

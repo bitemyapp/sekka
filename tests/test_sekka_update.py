@@ -251,7 +251,9 @@ class Update(unittest.TestCase):
         blocked = self.root / 'var/lib/yukimi/configurations/proposed.new'
         blocked.parent.mkdir(parents=True)
         blocked.write_text('occupied')
-        self.run_cmd('/bin/sekka-update', ok=False)
+        result = self.run_cmd('/bin/sekka-update', ok=False)
+        self.assertIn('Could not stage the configuration', result.stderr)
+        self.assertIn('proposed.new', result.stderr)
         self.unchanged()
         self.assertEqual((self.root / 'nix/var/nix/profiles/system').readlink(), Path('system-1-link'))
         self.assertFalse((self.root / 'nix/var/nix/gcroots/yukimi-recovery').exists())
