@@ -57,6 +57,9 @@ pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   # Tests, not a program: no debug info, as in a developer's runs.
   CARGO_PROFILE_DEV_DEBUG = "0";
+  # As the packages name them, so the engine's compose test runs and a skip
+  # fails (desktop/aizome/nix/workspace.nix, composeTables).
+  SIDESTEP_XLOCALEDIR = "${pkgs.libx11}/share/X11/locale";
   checkPhase = ''
     runHook preCheck
     export HOME=$TMPDIR
@@ -68,7 +71,8 @@ pkgs.rustPlatform.buildRustPackage {
     # take for the output's size.
     unset WAYLAND_DISPLAY DISPLAY SIZE
     flags=(--offline --locked -j "$NIX_BUILD_CORES")
-    cargo test "''${flags[@]}" -p sidestep-engine --lib
+    # The compose tables are chosen by locale, and a sandbox has none set.
+    LC_ALL=en_US.UTF-8 cargo test "''${flags[@]}" -p sidestep-engine --lib
     cargo test "''${flags[@]}" -p sidestep-ui --lib \
       --test headless --test offscreen --test desktop --test scrolling --test drag_out
     # The Wayland tests under a headless sway, with a session bus of their

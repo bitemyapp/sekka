@@ -515,7 +515,10 @@ mod tests {
         // US international: the apostrophe key is a dead acute.
         let Some(map) = layout("us", "intl") else { return };
         let Some(_) = compose_table() else {
-            // No compose data on this system; nothing to check.
+            // No compose data on this system; nothing to check. A build that
+            // named the tables' directory has them, and skipping there
+            // would hide a package without dead keys.
+            assert_eq!(option_env!("SIDESTEP_XLOCALEDIR"), None, "the build's compose tables didn't load");
             return;
         };
         let mut compose = Compose::new();

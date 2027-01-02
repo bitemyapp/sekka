@@ -263,6 +263,8 @@ let
         # Vulkan build makes its own; package.nix).
         WHISPER_DONT_GENERATE_BINDINGS = "1";
         AIZOME_DEV_SHELL = "1";
+        # Dead keys and the Compose key in what the shell builds (workspace.nix).
+        SIDESTEP_XLOCALEDIR = "${pkgs.libx11}/share/X11/locale";
         AIZOME_FONT_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.fonts}";
         HOTARU_FONT_DIR = "${self.packages.${pkgs.stdenv.hostPlatform.system}.hotaruFonts}";
         HOTARU_RESOURCES_DIR = "${../../../apps/hotaru/resources}";
