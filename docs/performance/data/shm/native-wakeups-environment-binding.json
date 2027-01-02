@@ -1,0 +1,10 @@
+{
+  "measured006_selected_exports_equal_f533": true,
+  "final_recipe_a4_selected_exports_equal_f533": true,
+  "shell_drv": "/nix/store/8xys8ihdliz863vfs2k9vcavxx9vclaj-nix-shell.drv",
+  "raw_shell_drv_sha256": "d05fc5d9f0300d7027beb390f982dce94fad5e5e6e773b319830441910e9da51",
+  "prior_verified_store_roots": 57,
+  "current_runtime_closure_paths": 398,
+  "current_runtime_closure_identity_sha256": "bdd69a0c216a53bb75ac71e69d713719e52051a3962a04e670a660fcc0473dfc",
+  "scope": "Fresh exact selected-export/raw-drv/store-closure comparison to the historical 57-root/398-path integrity proof. That prior registered-content verification is linked, not claimed rerun here. Compiler executable hashes are freshly checked in build binding."
+}

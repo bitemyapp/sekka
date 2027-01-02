@@ -1,0 +1,11 @@
+{
+  "baseline_revision": "37575894",
+  "baseline_sha256": "f80ef58ad4919ef4417c831f17df1b075756ed187ccfc4138a048267f09a8aa4",
+  "candidate_sha256": "5ea543fb6cda3ec3f7e67b1a634ae97d13b5015909ea1596c6d55204c915a215",
+  "rustfmt_edition": 2024,
+  "outside_changed_region_byte_identical": true,
+  "changed_region_byte_identical_to_rustfmt": true,
+  "baseline_whole_file_check_exit": 1,
+  "candidate_whole_file_check_exit": 1,
+  "scope": "Inherited whole-file formatting outside the changed SHM stage block is preserved. No newly changed lines need rustfmt changes."
+}

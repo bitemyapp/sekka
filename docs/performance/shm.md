@@ -1,8 +1,124 @@
 # SHM buffer release costs in Aizome
 
+<a id="native-wakeups"></a>
+
+## Native wakeups
+
+This stage restores timed output eligibility for cursor, drag, lock and
+not-yet-mapped surfaces and strengthens native buffer lifecycle guards. Its
+frozen source is [006ae25535069dad3ca0fc553d44c7595586c170](https://github.com/bitemyapp/sekka/pull/604/commits/006ae25535069dad3ca0fc553d44c7595586c170).
+The ordinary SHM workloads do not exercise presentation timestamps or the native
+GPU-buffer path and do not isolate these correctness changes.
+The [content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify the exact payload after a squash merge without assuming topic ancestry.
+
+The selected runtime ELFs were compiled at f8c5eda5 during unmeasured setup.
+The exact 006ae source differs only in a Nix service-fixture inclusion; both
+production and independent-driver Cargo commands were rerun and retained the
+same ELFs on cache hits. ELF identity rows preserve f8c5 compile origin, with
+separate 006ae source records. A later a4d310ab Nix dependency-closure correction
+is an unmeasured packaging recipe; its direct replay entry is recorded in the
+source chain. No f8c5 or a4d310ab timing observations are claimed.
+
+The [72 observations](data/shm/native-wakeups.tsv) ran on 2 January 2027 UTC
+in all six balanced orders. Logical Main identifies updated-root-lock
+e756c762; the reused Main ELFs retain original ede121c1 build origin. The
+[baseline binding](data/shm/native-wakeups-baseline-binding.txt) verifies the
+relevant source/profile/ELF/compiler/native-library equivalence while keeping
+their distinct full inventories. All seven immutable baseline/client hashes
+passed the [reuse check](data/shm/native-wakeups-baseline-reuse.tsv).
+The production binary and separate timing driver used new private targets,
+warm-started by reflink-copying prior caches without mutating them. All three
+measured images and the common client were freshly copied with reflink disabled;
+each image selected its own core/logic libraries. Coordinated builds/tests were
+paused; [SMT siblings](data/shm/native-wakeups-cpu.tsv) averaged 0.03% busy.
+
+All 19 source/artifact identities, all 6,098 extracted files/symlinks, compiler
+and configured environment hashes, and observed host/GPU/CPU metadata stayed
+unchanged after timing. The [run record](data/shm/native-wakeups-run.txt),
+[compiler receipt](data/shm/native-wakeups-compiler.txt) and
+[identities](data/shm/native-wakeups-identities.tsv) retain exact commands,
+original build origins and the separate logical-Main archive. Workload and
+order scripts were unchanged; all prior observations remain below.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 842 (833–847) | 490 (480–506) | 252.0 (252.0–252.0) | 17.8 (17.8–17.8) | 19.8 |
+| GLES | PR #600 | 59.2 | 853 (838–859) | 493 (484–501) | 251.6 (251.6–251.6) | 17.8 (17.8–17.8) | 19.8 |
+| GLES | Native wakeups | 59.2 | 840 (832–857) | 499 (483–507) | 251.9 (251.9–251.9) | 17.8 (17.8–17.8) | 19.8 |
+| Pixman | Main snapshot | 57.0 | 924 (918–931) | 1802 (1795–1814) | 82.2 (82.2–82.2) | 27.7 (27.7–27.7) | 39.6 |
+| Pixman | PR #600 | 57.0 | 922 (918–938) | 1792 (1778–1823) | 81.7 (81.7–81.7) | 27.7 (27.7–27.7) | 39.6 |
+| Pixman | Native wakeups | 57.0 | 923 (913–926) | 1788 (1761–1800) | 82.0 (82.0–82.0) | 27.7 (27.7–27.7) | 39.6 |
+
+GLES compositor CPU medians were 0.3% below Main snapshot and
+1.5% below PR #600. Pixman was 0.1% below Main snapshot and
+0.1% above PR #600. The current CPU range overlapped
+both baselines on GLES and both baselines on Pixman.
+Shared pixel storage stayed at one 19.8 MiB image on GLES and two on
+Pixman. Frame counts, timing and process clocks remain in the raw record.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.301 (9.200–9.354) | 0.839 (0.833–0.844) | 218.0 (217.8–218.1) | 16.2 (16.2–16.2) | 234.2 |
+| GLES | PR #600 | 262,144 | 9.686 (9.676–9.979) | 0.824 (0.819–0.848) | 217.7 (217.5–218.6) | 16.2 (16.2–16.2) | 233.8 |
+| GLES | Native wakeups | 2,048 | 8.903 (8.855–8.936) | 0.589 (0.588–0.597) | 218.1 (217.9–225.3) | 16.2 (16.2–16.2) | 234.3 |
+| Pixman | Main snapshot | 0 | 2.356 (2.349–2.931) | 0.456 (0.452–0.563) | 58.9 (58.9–58.9) | 16.2 (16.2–16.2) | 75.0 |
+| Pixman | PR #600 | 0 | 2.389 (2.368–2.937) | 0.457 (0.455–0.557) | 58.3 (58.3–58.3) | 16.2 (16.2–16.2) | 74.5 |
+| Pixman | Native wakeups | 0 | 2.116 (2.112–2.576) | 0.455 (0.454–0.550) | 58.5 (58.5–58.5) | 16.2 (16.2–16.2) | 74.7 |
+
+Median compositor CPU per child was 4.3% below Main snapshot and
+8.1% below PR #600 on GLES, and 10.2% below Main snapshot and
+11.4% below PR #600 on Pixman. The current CPU range overlapped
+neither baseline on GLES and both baselines on Pixman.
+These are whole-workload observations, including parent commits, dispatch
+and redraws; they do not isolate release accounting or tree traversal.
+
+GLES emitted one release per batch of 128 uses, against 128 on both
+baselines; Pixman still needed the buffer and emitted none. These release
+counts held in every trial. Each trial measured 262,144 child commits.
+Rendered frames at the median and observed range were:
+
+| Renderer | Main snapshot | PR #600 | Native wakeups |
+|---|---:|---:|---:|
+| GLES | 137 (137–137) | 137 (137–143) | 137 (136–137) |
+| Pixman | 41 (41–50) | 41 (41–51) | 37 (37–45) |
+
+### Combined resident memory
+
+The processes are summed per trial before taking medians. Each entry is
+combined PSS in MiB, with its observed range.
+
+| Renderer / workload | Main snapshot | PR #600 | Native wakeups |
+|---|---:|---:|---:|
+| GLES fullscreen | 269.82 (269.81–269.83) | 269.41 (269.41–269.42) | 269.67 (269.66–269.68) |
+| GLES shared | 234.17 (233.97–234.30) | 233.84 (233.67–234.79) | 234.29 (234.08–241.47) |
+| Pixman fullscreen | 109.87 (109.85–109.87) | 109.39 (109.38–109.39) | 109.69 (109.68–109.70) |
+| Pixman shared | 75.04 (75.03–75.06) | 74.50 (74.50–74.50) | 74.72 (74.71–74.72) |
+
+The largest current combined-PSS median difference from either baseline
+was 0.4521484375 MiB (GLES shared, against PR #600).
+GLES shared was 0.12 MiB above Main snapshot and
+0.45 MiB above PR #600; its current range was
+234.08–241.47 MiB; the exact current high was 241.46875 MiB.
+Every observation remains in the raw table.
+These snapshots include resident library and device mappings. No new mapping
+capture set was collected. The f533 mapping captures and tree microbenchmark
+below are historical observations of their own source/artifacts and were not
+rerun for 006ae; they do not identify this run's uncaptured mappings. Peak memory,
+VRAM, position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
 <a id="lifecycle-traversal"></a>
 
-## Lifecycle and traversal
+## Lifecycle-and-traversal stage (prior measurement)
 
 This stage combines protocol/helper lifecycle corrections, weak role handles resolved through one validating backend
 lookup and FIFO capacity reclamation after quiet periods. Its frozen source is
@@ -1044,6 +1160,11 @@ outside this measurement.
 Project agents run these commands through `ssh wx-workstation`; other users
 can use a comparable Linux build host. Start from a clean, committed checkout
 in its root `nix develop .#aizome --no-update-lock-file` shell.
+The Native wakeups table measured exact 006ae source, with f8c5 ELF compile
+origin. The later a4d310ab Nix recipe is unmeasured. To reproduce that exact
+stage, restore the measured inventory with the [source replay entry](data/shm/sources.md#final-packaging-recipe-unmeasured-replay-entry)
+before building the current arm. A new comparison at `HEAD` retains its own
+source identity and results.
 These commands build a new comparison at `HEAD` against the pinned main
 and #600 sources. They create independent source, production, client and
 driver directories; no previous `/tmp` cache or outside bundle is required.
@@ -1130,11 +1251,12 @@ scheduling can change its results; preserve the original records below.
 
 ### Recorded comparisons
 
-The current [Lifecycle and traversal run record](data/shm/lifecycle-traversal-run.txt)
+The current [Native wakeups run record](data/shm/native-wakeups-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its
 [source inventory and reconstruction chain](data/shm/sources.md) identify
 the payload after a squash merge. The
+[Lifecycle and traversal](data/shm/lifecycle-traversal-run.txt),
 [Rejected attachments](data/shm/rejected-attachments-run.txt),
 [Borrowed surface keys](data/shm/surface-keys-run.txt),
 [Applied trees](data/shm/applied-trees-run.txt),

@@ -71,7 +71,16 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
     subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
     git("init", "--quiet", "--object-format=sha1", "--template=")
     git("add", "--force", ".")
-    initial_tree = git("write-tree").decode().strip()
+    recipe = records / "native-wakeups-final-recipe-tree.txt.gz"
+    if recipe.exists() and inventory() == gzip.decompress(recipe.read_bytes()):
+        apply("final-recipe-to-native.patch.gz")
+        print("unmeasured final packaging recipe restored to measured Native wakeups source")
+    newest = records / "native-wakeups-tree.txt.gz"
+    starts_with_native = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
+    if starts_with_native:
+        verify("native-wakeups")
+        apply("native-to-lifecycle.patch.gz")
+    lifecycle_tree = git("write-tree").decode().strip()
     newest = records / "lifecycle-traversal-tree.txt.gz"
     starts_with_lifecycle = newest.exists() and inventory() == gzip.decompress(newest.read_bytes())
     if starts_with_lifecycle:
@@ -104,10 +113,10 @@ with tempfile.TemporaryDirectory(prefix="sekka-shm-replay.") as temporary:
         apply(patch)
         verify(target)
     if starts_with_lifecycle:
-        git("read-tree", "--reset", "-u", initial_tree)
+        git("read-tree", "--reset", "-u", lifecycle_tree)
         apply("lifecycle-to-main-e756.patch.gz")
         verify("main-e756")
     if git("rev-list", "--all").strip():
         raise RuntimeError("replay unexpectedly contains commits")
-count = {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven"}.get(len(verified), str(len(verified)))
+count = {7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve"}.get(len(verified), str(len(verified)))
 print(f"all {count} measured/baseline payloads restored; no historical objects or commits used")

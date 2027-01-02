@@ -1,0 +1,39 @@
+Native wakeups baseline/source/environment binding, 2 January 2027 UTC
+Measured source: 006ae25535069dad3ca0fc553d44c7595586c170
+Current runtime ELF compile origin: f8c5eda577df2a863d7511b07788adcdfd5ed1df
+Logical Main: e756c762deaac48052273be633d3d324e5b658f4
+Main ELF/client original build source: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600 source: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+
+Main e756 differs from original ede only in root flake.lock; their complete
+Aizome trees are identical. Their full inventories remain distinct. The prior
+lifecycle-traversal-baseline-binding.json records that source/compiler/profile
+binding. All seven immutable baseline production/client hashes were freshly
+checked before fresh nonreflink image/client copies; no baseline rebuild is
+claimed. The exact new reuse table is native-wakeups-baseline-reuse.tsv.
+
+The new native-wakeups-build-binding.json independently checks the profiles
+from actual Main/#600/current/original-compile archives: default optimized
+release, no LTO, four codegen units, line-tables-only debug. The only f8->006ae
+source change is desktop/aizome/nix/shm-tests.nix. Original f8 production and
+separate-driver builds took 73s/72s; exact 006ae cache validation took 0.11s/0.12s.
+All thirteen selected ELFs stayed identical to the f8 setup receipts. Their
+rows keep f8 compile origin, while source manifests/archive rows identify 006ae.
+The extra nineteenth row preserves the original f8 archive independently.
+
+Fresh selected normal-root compiler/build/library exports for measured 006ae
+and the later unmeasured a4 recipe exactly match the prior f533 allowlisted
+exports. Current raw shell drv SHA-256 is
+ d05fc5d9f0300d7027beb390f982dce94fad5e5e6e773b319830441910e9da51
+for /nix/store/8xys8ihdliz863vfs2k9vcavxx9vclaj-nix-shell.drv.
+Fresh compiler executable hashes match the prior receipts. Querying the prior
+57 verified roots again yields the same 398 store paths and closure identity
+ bdd69a0c216a53bb75ac71e69d713719e52051a3962a04e670a660fcc0473dfc.
+The new environment-binding JSON retains these exact comparisons. The prior
+registered-content verification is linked, not claimed rerun. Full shell dumps
+stay wx-only; public exports use the prior strict compiler/build/library allowlist.
+
+The later a4d310ab correction affects only the Nix unit dependency closure; it
+is not a measured stage. Its direct recipe-to 006ae bridge supports source replay
+without adding a thirteenth measured/baseline payload. Ambient host/GPU/CPU
+metadata and raw workload observations remain separate from this source proof.

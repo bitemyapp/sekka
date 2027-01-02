@@ -1,0 +1,144 @@
+Native wakeups, primary timing measured 2 January 2027 UTC
+Measured source: 006ae25535069dad3ca0fc553d44c7595586c170
+Root tree: 5625329ee4a2b4c8b61b0eb88bd8e6d989986cb5
+Aizome tree: e04efa8d754950f317f3f7e1ad914f829082f73f
+Selected current ELF compile origin: f8c5eda577df2a863d7511b07788adcdfd5ed1df
+Main logical snapshot: e756c762deaac48052273be633d3d324e5b658f4
+Main immutable ELF/client origin: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+Unmeasured final Nix recipe: a4d310ab5fbfc403d93e8ad1c05d5d99381e51ac
+Evidence/documentation commits remain distinct from measured production.
+
+All builds/tests/benchmarks ran through ssh wx-workstation. The exact original
+Git archive for measured 006ae was captured before these evidence edits. All
+6,098 files/symlinks match immutable archive bytes, executable modes and raw
+symlink targets before build/checks, before timing and after timing, no extras.
+The content inventory and direct bridge restore the measured twelve-payload
+chain. The later recipe-to-measured entry is explicitly unmeasured/noncatalogue.
+
+New private target preparation, without modifying any old targets:
+ cp -a --reflink=always /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/production-target /tmp/sekka-604-native-wakeups.rwr1emsm/production-target
+ cp -a --reflink=always /tmp/sekka-604-lifecycle-traversal.yqAfr4z5/driver-target /tmp/sekka-604-native-wakeups.rwr1emsm/driver-target
+ rm -rf /tmp/sekka-604-native-wakeups.rwr1emsm/driver-target/release/build/aizome-comp
+Initial original-Git f8 source setup compiled bin-only production and a separate
+protocol driver under its normal current root flake shell. These unmeasured f8
+logs/archive/receipts remain preserved in setup-f8c5eda5. No timings ran at f8.
+Before timing, exact 006ae archive bytes replaced only the Nix service-fixture
+line, preserving timestamps of unchanged bytes. The complete filename/mode/
+symlink/byte verifier passed; fresh normal 006ae shell exports were identical.
+Actual final validation commands from /tmp/sekka-604-native-wakeups.rwr1emsm/source:
+ nix develop .#aizome --no-update-lock-file -c bash /tmp/sekka-604-native-wakeups.rwr1emsm/prepare.sh
+ RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+ cargo build --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml --target-dir /tmp/sekka-604-native-wakeups.rwr1emsm/production-target -p aizome-comp --bin aizome
+ cargo test --locked --release -j 24 --manifest-path desktop/aizome/Cargo.toml --target-dir /tmp/sekka-604-native-wakeups.rwr1emsm/driver-target -p aizome-comp --test protocols --no-run
+The exact 006ae commands were cache hits (0.11s/0.12s) and all 13 selected ELFs
+retained identical bytes and original f8 compile IDs. Production/driver targets
+stay separate to avoid dev-dependency feature unification. The build-binding,
+baseline-binding and compiler receipts retain profiles/flags/compiler hashes.
+
+Baseline reuse is explicit, not a new baseline compilation. Seven unchanged
+Main/#600 production/client hashes match the historical record. Main e756 and
+original ede have identical Aizome trees and differ only in root flake.lock;
+full declared inventories/archives stay separate. The independent common client
+was originally built at ede in /tmp/sekka-604-perf.UHAMincb/main-client-target;
+its preserved source receipt verifies all 5,552 original files/symlinks.
+All images and common client were freshly copied with reflink disabled:
+ cp --remove-destination --reflink=never RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+Each image selects its own core/logic libraries before the driver's libs via
+LD_LIBRARY_PATH. All19 identity rows (13 ELFs plus separate archives/manifests)
+matched before/after timing. Current source and original ELF compile IDs remain
+distinct. Private full shell dumps stay wx-only; only strict allowlisted current
+exports and safe compiler/store fields are public. Fresh current006ae/a4 shell
+exports/raw drv/store closure match the prior 57-root/398-path proof; prior
+registered-content verification was not rerun. See environment-binding JSON.
+
+Root and all other workers explicitly confirmed idle, gate orchestration was
+stopped, and no builds/tests overlapped the exclusive primary window. The
+original four physical cores 24,27,29,31 and siblings 88,91,93,95 were retained.
+CPU 5/69 counters are extra ambient fields; they are not primary/micro timings.
+Actual locked command:
+ cd /tmp/sekka-604-native-wakeups.rwr1emsm/source
+ nix develop .#aizome --no-update-lock-file -c tests/performance/lock-measure bash /tmp/sekka-604-native-wakeups.rwr1emsm/measure.sh
+Actual measure script:
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+perf=$PWD
+export RUSTFLAGS='-C link-arg=-fuse-ld=mold'
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+cd source
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/results.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/record-identities.py" "$perf" > "$perf/identities-after.tsv"
+cmp "$perf/identities-before.tsv" "$perf/identities-after.tsv" > "$perf/identity-comparison.txt"
+sha256sum --check "$perf/source-all.sha256" > "$perf/source-after-timing-check.txt"
+sha256sum --check "$perf/compiler-env-before.sha256" > "$perf/compiler-env-after-check.txt"
+/nix/store/00msx46rwymz0kjr5c09khqdjry1rs3r-python3-3.14.10-env/bin/python3 "$perf/verify-source-archive.py" "$perf" > "$perf/source-archive-after-check.txt"
+
+{
+  uname -sr
+  lscpu | sed -n "/Model name:/p"
+  nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+  pkg-config --modversion pixman-1
+  for cpu in 24 27 29 31; do
+    printf "cpu%s siblings=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list"
+    printf "cpu%s energy_performance_preference=" "$cpu"
+    cat "/sys/devices/system/cpu/cpu$cpu/cpufreq/energy_performance_preference"
+  done
+} > "$perf/environment-after.txt"
+cmp "$perf/environment.txt" "$perf/environment-after.txt" > "$perf/environment-comparison.txt"
+
+UTC primary interval:
+2027-01-02T13:43:57Z
+2027-01-02T13:48:18Z
+
+Observed ambient metadata, unchanged after timing:
+Linux 7.3.1
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+0.46.4
+cpu24 siblings=24,88
+cpu24 energy_performance_preference=balance_performance
+cpu27 siblings=27,91
+cpu27 energy_performance_preference=balance_performance
+cpu29 siblings=29,93
+cpu29 energy_performance_preference=balance_performance
+cpu31 siblings=31,95
+cpu31 energy_performance_preference=balance_performance
+
+SMT sibling average busy, idle+iowait excluded: 0.030646790973195403%.
+Raw first-eight /proc/stat counters/deltas are preserved. Exact all-six balanced
+orders and all 72 raw rows were checked. GLES shared current CPU 8.902935028076172
+us/child, range 8.855224609375–8.935874938964844; Pixman 2.1161556243896484,
+range 2.1118621826171875–2.5756492614746094. Ranges overlap neither baseline on
+GLES and both on Pixman. Current Pixman high drew 45 frames versus median 37;
+Main/#600 highs drew 50/51. #600 GLES high drew 143. All adverse rows remain.
+GLES releases 2,048 versus 262,144 both baselines; Pixman 0 for every arm/trial.
+Fullscreen CPU ranges overlap both baselines. The maximum combined-PSS median
+gap is 0.4521484375 MiB, while current GLES shared high is 241.46875 MiB, well
+above its 234.294921875 median; the full range 234.078125–241.46875 is retained.
+There are no captured current maps to attribute that high. Historical f533
+mapping captures and state-only tree controls retain their original artifacts;
+they were not rerun for 006ae and do not identify this run's mappings or cause.
+These are ordinary SHM whole-workload observations, not isolated traversal,
+presentation-timestamp/native-buffer path or explicit-sync GPU-throughput tests.
+
+After the window was released, source-only final-recipe/default/-O/poisoned-Git
+replays and helper negative controls passed; all twelve measured/baseline
+payloads restore. The unmeasured a4 entry changes only the Nix unit dependency
+closure and is not added to that count. Site changed-region formatting and
+raw/doc/site metrics were verified on wx, while inherited formatting elsewhere
+remains byte-identical to 37575894. No additional diagnostic timing was collected.
+
+Durable selected ELF archive:
+871e3e0fbd461b589aa218ba04cfcfb6a97b06618db0d9df1948a8920f2602dc  pr604-native-wakeups-selected-elfs.tar.gz
+
+Durable original archives, primary/raw counters/results, initial f8 setup,
+source scripts, replay/helper controls and receipts:
+/home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/final-performance/native-wakeups
+Remote evidence:/tmp/sekka-604-native-wakeups.rwr1emsm
