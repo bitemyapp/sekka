@@ -734,27 +734,10 @@ impl EditorWidget {
         let width = self.wrap_width(&t, self.size.width);
         let focused = cx.state::<EditorState>().focused;
         let lines = self.line_count();
-        let (mut top, mut off) = (
-            cx.state::<EditorState>().top_line.min(lines.saturating_sub(1)),
-            cx.state::<EditorState>().top_offset + delta.y,
-        );
-        while off < 0.0 && top > 0 {
-            top -= 1;
-            off += self.lay(&t, cx.text_cache(), top, width, "", focused).h;
-        }
-        loop {
-            if off <= 0.0 {
-                break;
-            }
-            let h = self.lay(&t, cx.text_cache(), top, width, "", focused).h;
-            if off < h || top + 1 >= lines {
-                off = off.min(h - self.line_h).max(0.0);
-                break;
-            }
-            off -= h;
-            top += 1;
-        }
-        let off = off.max(0.0);
+        let (cur_top, cur_off) = (cx.state::<EditorState>().top_line, cx.state::<EditorState>().top_offset);
+        let (top, off) = advance_vertical_scroll(cur_top, cur_off, delta.y, lines, self.line_h, |line| {
+            self.lay(&t, cx.text_cache(), line, width, "", focused).h
+        });
         let mut x = cx.state::<EditorState>().scroll_x;
         if !self.opts.wrap {
             x = (x + delta.x).max(0.0);
@@ -960,13 +943,25 @@ impl Widget for EditorWidget {
         if !prefetched && top.abs_diff(st_top) > rows / 2 {
             self.prefetch(t, cx.env.text, top..(top + rows + 2).min(lines), width, focused, caret_line, &preedit);
         }
+        let top_y = (pad - off + 0.5).floor();
         let mut laid = Vec::new();
-        let mut y = pad - off;
+        let mut y = top_y;
+        let mut prev = top;
+        while prev > 0 && y > 0.0 {
+            prev -= 1;
+            let p = if prev == caret_line { preedit.as_str() } else { "" };
+            let mut l = self.lay(t, cx.env.text, prev, width, p, focused);
+            y -= l.h;
+            l.y = y;
+            laid.push(l);
+        }
+        laid.reverse();
+        let mut y = top_y;
         let mut line = top;
         while line < lines && y < size.height {
             let p = if line == caret_line { preedit.as_str() } else { "" };
             let mut l = self.lay(t, cx.env.text, line, width, p, focused);
-            l.y = y.round();
+            l.y = y;
             y += l.h;
             laid.push(l);
             line += 1;
@@ -1444,5 +1439,89 @@ impl Widget for EditorWidget {
             actions: vec![SemanticAction::Focus, SemanticAction::SetValue],
             ..Default::default()
         })
+    }
+}
+
+/// Advance `(top, off)` vertically by `delta`, clamping at the top of line 0
+/// and at the last visual row of the last line.
+fn advance_vertical_scroll(
+    top: usize,
+    off: f64,
+    delta: f64,
+    lines: usize,
+    line_h: f64,
+    mut height_of: impl FnMut(usize) -> f64,
+) -> (usize, f64) {
+    let mut top = top.min(lines.saturating_sub(1));
+    let mut off = off + delta;
+    while off < 0.0 && top > 0 {
+        top -= 1;
+        off += height_of(top);
+    }
+    loop {
+        if off <= 0.0 {
+            break;
+        }
+        let h = height_of(top);
+        if top + 1 >= lines {
+            off = off.min(h - line_h).max(0.0);
+            break;
+        }
+        if off < h {
+            break;
+        }
+        off -= h;
+        top += 1;
+    }
+    (top, off.max(0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advance_vertical_scroll;
+
+    #[test]
+    fn small_downward_deltas_accumulate_across_single_and_wrapped_lines() {
+        let heights = [21.0, 63.0, 21.0, 21.0];
+        let (mut top, mut off) = (0, 0.0);
+
+        // Four 5pt ticks stay on line 0 with sub-line offsets, then the 5th crosses to line 1.
+        for expected_off in [5.0, 10.0, 15.0, 20.0] {
+            (top, off) = advance_vertical_scroll(top, off, 5.0, heights.len(), 21.0, |i| heights[i]);
+            assert_eq!((top, off), (0, expected_off));
+        }
+        (top, off) = advance_vertical_scroll(top, off, 5.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (1, 4.0));
+
+        // Scrolling through a wrapped 3-row line (63pt) must not stall at h - line_h (42pt).
+        (top, off) = advance_vertical_scroll(top, off, 38.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (1, 42.0));
+        (top, off) = advance_vertical_scroll(top, off, 10.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (1, 52.0));
+        (top, off) = advance_vertical_scroll(top, off, 15.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (2, 4.0));
+    }
+
+    #[test]
+    fn small_upward_deltas_cross_line_boundaries_without_snapping() {
+        let heights = [21.0, 21.0, 21.0];
+        let (top, off) = advance_vertical_scroll(2, 0.0, -5.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (1, 16.0));
+        let (top, off) = advance_vertical_scroll(top, off, -10.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (1, 6.0));
+        let (top, off) = advance_vertical_scroll(top, off, -10.0, heights.len(), 21.0, |i| heights[i]);
+        assert_eq!((top, off), (0, 17.0));
+    }
+
+    #[test]
+    fn scroll_clamps_at_document_start_and_last_visual_row() {
+        let heights = [21.0, 63.0];
+        // Past the top: clamps to (0, 0.0).
+        assert_eq!(advance_vertical_scroll(0, 4.0, -20.0, heights.len(), 21.0, |i| heights[i]), (0, 0.0));
+        // Past the bottom on a wrapped last line: stops at its last visual row (h - line_h).
+        assert_eq!(advance_vertical_scroll(0, 0.0, 500.0, heights.len(), 21.0, |i| heights[i]), (1, 42.0));
+        // Single-row last line: stops at (last, 0.0).
+        let single = [21.0, 21.0];
+        assert_eq!(advance_vertical_scroll(0, 0.0, 500.0, single.len(), 21.0, |i| single[i]), (1, 0.0));
     }
 }

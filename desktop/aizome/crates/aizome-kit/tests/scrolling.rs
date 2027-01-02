@@ -332,6 +332,16 @@ fn an_editor_moves_its_lines() {
 }
 
 #[test]
+fn an_editor_scrolls_smoothly_by_sub_line_deltas() {
+    let (mut h, w) = harness(Page::Editor);
+    // Touchpad-sized deltas (< 21pt line height) moving down across line
+    // boundaries and back up must move pixels every step and compose cleanly.
+    for d in [5.0, 5.0, 5.0, 5.0, 5.0, 5.0, -5.0, -5.0, -5.0, -5.0] {
+        moved(scroll_by(&mut h, w, Vec2::new(0.0, d)), WINDOW * 0.35);
+    }
+}
+
+#[test]
 fn two_editor_moves_carry_a_fixed_marks_pixels_to_their_final_destination() {
     let mut h = Harness::new(Pages::new(Page::MarkedEditor));
     let w = h.window();
