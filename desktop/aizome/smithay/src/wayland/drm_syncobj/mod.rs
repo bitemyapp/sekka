@@ -287,7 +287,14 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
         let mut syncobj_cached = states.cached_state.get::<DrmSyncobjCachedState>();
         let pending = syncobj_cached.pending();
         if let Some(data) = states.data_map.get::<SyncobjSurfaceState>() {
-            if let Some(syncobj_surface) = data.object.borrow().as_ref() {
+            let mut object = data.object.borrow_mut();
+            // Backend-initiated destruction may defer its callback until
+            // after this commit has run. Retire pending state before use.
+            if object.as_ref().is_some_and(|object| !object.is_alive()) {
+                object.take();
+                *pending = DrmSyncobjCachedState::default();
+            }
+            if let Some(syncobj_surface) = object.as_ref() {
                 let error = if (pending.acquire_point.is_some() || pending.release_point.is_some())
                     && new_buffer.is_none()
                 {
@@ -390,7 +397,17 @@ where
             wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, surface } => {
                 let (already_exists, install_cleanup) = with_states(&surface, |states| {
                     match states.data_map.get::<SyncobjSurfaceState>() {
-                        Some(data) => (data.object.borrow().is_some(), false),
+                        Some(data) => {
+                            let mut object = data.object.borrow_mut();
+                            // The backend may process this request before a
+                            // queued destroyed callback for the old add-on.
+                            if object.as_ref().is_some_and(|object| !object.is_alive()) {
+                                object.take();
+                                *states.cached_state.get::<DrmSyncobjCachedState>().pending() =
+                                    DrmSyncobjCachedState::default();
+                            }
+                            (object.is_some(), false)
+                        }
                         None => (false, true),
                     }
                 });
@@ -452,6 +469,32 @@ pub struct DrmSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
 }
 
+// Both client destructor requests and backend-initiated resource destruction
+// retire only this add-on's pending state. Committed points belong to the
+// wl_surface and keep their release ownership across add-on recreation.
+fn clear_syncobj_surface(resource: &WpLinuxDrmSyncobjSurfaceV1, data: &DrmSyncobjSurfaceData) {
+    let Ok(surface) = data.surface.upgrade() else {
+        return;
+    };
+    with_states(&surface, |states| {
+        let Some(data) = states.data_map.get::<SyncobjSurfaceState>() else {
+            return;
+        };
+        let mut object = data.object.borrow_mut();
+        if !object.as_ref().is_some_and(|object| {
+            object.id() == resource.id() && object.handle().same_backend(resource.handle())
+        }) {
+            // A delayed callback for an old resource must not clear a new
+            // add-on or the points it has set since recreation.
+            return;
+        }
+        object.take();
+        // Never signal uncommitted points: a later point could advance a
+        // timeline still used by an earlier committed buffer.
+        *states.cached_state.get::<DrmSyncobjCachedState>().pending() = DrmSyncobjCachedState::default();
+    });
+}
+
 impl<D> Dispatch<WpLinuxDrmSyncobjSurfaceV1, DrmSyncobjSurfaceData, D> for DrmSyncobjState
 where
     D: DrmSyncobjHandler,
@@ -467,21 +510,7 @@ where
     ) {
         match request {
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
-                if let Ok(surface) = data.surface.upgrade() {
-                    with_states(&surface, |states| {
-                        *states
-                            .data_map
-                            .get::<SyncobjSurfaceState>()
-                            .unwrap()
-                            .object
-                            .borrow_mut() = None;
-                        // The protocol permits discarding uncommitted points.
-                        // Never signal them: a later point can implicitly
-                        // signal an earlier commit that is still being read.
-                        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-                        *cached.pending() = DrmSyncobjCachedState::default();
-                    });
-                }
+                clear_syncobj_surface(resource, data);
             }
             wp_linux_drm_syncobj_surface_v1::Request::SetAcquirePoint {
                 timeline,
@@ -539,6 +568,15 @@ where
             }
             _ => unreachable!(),
         }
+    }
+
+    fn destroyed(
+        _state: &mut D,
+        _client: wayland_server::backend::ClientId,
+        resource: &WpLinuxDrmSyncobjSurfaceV1,
+        data: &DrmSyncobjSurfaceData,
+    ) {
+        clear_syncobj_surface(resource, data);
     }
 }
 
@@ -1885,6 +1923,249 @@ mod release_tests {
             apply_parent(&mut fixture);
             render_child(&fixture);
             assert_acquire(&fixture, Some(3));
+        }
+
+        fn r7_server_role(fixture: &Fixture) -> WpLinuxDrmSyncobjSurfaceV1 {
+            with_states(&fixture.server_child, |states| {
+                states
+                    .data_map
+                    .get::<SyncobjSurfaceState>()
+                    .unwrap()
+                    .object
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .clone()
+            })
+        }
+
+        fn r7_destroy_server_role(fixture: &mut Fixture) -> WpLinuxDrmSyncobjSurfaceV1 {
+            let old = r7_server_role(fixture);
+            fixture
+                .display
+                .handle()
+                .backend_handle()
+                .destroy_object::<LifecycleState>(&old.id())
+                .unwrap();
+            assert!(!old.is_alive());
+            assert!(fixture.server_child.is_alive());
+            old
+        }
+
+        #[test]
+        fn r7_valid_client_destroy_recreate_preserves_committed_points() {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (timeline, object) = fixture.import_timeline(&device);
+            fixture.child.attach(Some(&fixture.client_buffer), 0, 0);
+            fixture.set_client_points(&object, 1, 2);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            fixture.set_client_points(&object, 3, 4);
+            fixture.roundtrip().unwrap();
+            let old = r7_server_role(&fixture);
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            assert!(!old.is_alive());
+            with_states(&fixture.server_child, |states| {
+                assert!(states
+                    .data_map
+                    .get::<SyncobjSurfaceState>()
+                    .unwrap()
+                    .object
+                    .borrow()
+                    .is_none());
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                assert!(cached.pending().acquire_point.is_none());
+                assert!(cached.pending().release_point.is_none());
+            });
+            fixture.role = fixture
+                .manager
+                .get_surface(&fixture.child, &fixture.client.queue.handle(), ());
+            fixture.roundtrip().unwrap();
+            let replacement = r7_server_role(&fixture);
+            assert!(replacement.is_alive());
+            assert_ne!(
+                old.id(),
+                replacement.id(),
+                "replacement must have a new resource identity"
+            );
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, Some(1));
+            let retained = crate::backend::renderer::utils::with_renderer_surface_state(
+                &fixture.server_child,
+                |state| state.buffer().unwrap().clone(),
+            )
+            .unwrap();
+            fixture.child.attach(None, 0, 0);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            drop(retained);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+        }
+
+        #[test]
+        fn r7_backend_destroy_clears_association() {
+            let mut fixture = Fixture::new();
+            r7_destroy_server_role(&mut fixture);
+            fixture.roundtrip().unwrap();
+            with_states(&fixture.server_child, |states| {
+                assert!(
+                    states
+                        .data_map
+                        .get::<SyncobjSurfaceState>()
+                        .unwrap()
+                        .object
+                        .borrow()
+                        .is_none(),
+                    "backend destruction left a dead addon associated with a live wl_surface"
+                );
+            });
+        }
+
+        #[test]
+        fn r7_backend_destroy_discards_pending_points() {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (timeline, object) = fixture.import_timeline(&device);
+            fixture.set_client_points(&object, 1, 2);
+            fixture.roundtrip().unwrap();
+            r7_destroy_server_role(&mut fixture);
+            fixture.roundtrip().unwrap();
+            with_states(&fixture.server_child, |states| {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                assert!(
+                    cached.pending().acquire_point.is_none(),
+                    "pending acquire survives backend destruction"
+                );
+                assert!(
+                    cached.pending().release_point.is_none(),
+                    "pending release survives backend destruction"
+                );
+            });
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        }
+
+        #[test]
+        fn r7_backend_destroy_permits_new_get_surface() {
+            let mut fixture = Fixture::new();
+            let old = r7_destroy_server_role(&mut fixture);
+            fixture.role = fixture
+                .manager
+                .get_surface(&fixture.child, &fixture.client.queue.handle(), ());
+            let result = fixture.roundtrip();
+            assert!(
+                result.is_ok(),
+                "get_surface rejected after backend destruction: {:?}; protocol error: {:?}",
+                result,
+                fixture.client.connection.protocol_error()
+            );
+            let replacement = r7_server_role(&fixture);
+            assert_ne!(old.id(), replacement.id());
+            assert!(replacement.is_alive());
+        }
+
+        #[test]
+        fn r7_batched_client_recreation_keeps_new_pending_points() {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (_timeline, object) = fixture.import_timeline(&device);
+            let old = r7_server_role(&fixture);
+            fixture.role.destroy();
+            fixture.role = fixture
+                .manager
+                .get_surface(&fixture.child, &fixture.client.queue.handle(), ());
+            fixture.set_client_points(&object, 3, 4);
+            fixture.roundtrip().unwrap();
+            let replacement = r7_server_role(&fixture);
+            assert_ne!(old.id(), replacement.id());
+            assert!(replacement.is_alive());
+            with_states(&fixture.server_child, |states| {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                assert_eq!(cached.pending().acquire_point.as_ref().unwrap().point, 3);
+                assert_eq!(cached.pending().release_point.as_ref().unwrap().point, 4);
+            });
+        }
+
+        #[test]
+        fn r7_backend_destroy_before_callback_discards_pending_on_implicit_commit() {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (timeline, object) = fixture.import_timeline(&device);
+            fixture.child.attach(Some(&fixture.client_buffer), 0, 0);
+            fixture.set_client_points(&object, 1, 2);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            fixture.set_client_points(&object, 3, 4);
+            fixture.roundtrip().unwrap();
+            r7_destroy_server_role(&mut fixture);
+            // There has been no readable-client dispatch since destruction.
+            // The next commit precedes Rust's queued destroyed callback.
+            fixture.child.attach(Some(&fixture.client_buffer), 0, 0);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, None);
+            let retained = crate::backend::renderer::utils::with_renderer_surface_state(
+                &fixture.server_child,
+                |state| state.buffer().unwrap().clone(),
+            )
+            .unwrap();
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            fixture.child.attach(None, 0, 0);
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            drop(retained);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+        }
+
+        #[test]
+        fn r7_backend_recreation_before_callback_keeps_new_pending_points() {
+            let Some((device, _)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::with_device(Some(device.clone()));
+            let (_timeline, object) = fixture.import_timeline(&device);
+            let old = r7_server_role(&fixture);
+            fixture
+                .display
+                .handle()
+                .backend_handle()
+                .destroy_object::<LifecycleState>(&old.id())
+                .unwrap();
+            // Queue replacement and its points before dispatching the old
+            // resource's deferred destroyed callback on either backend.
+            fixture.role = fixture
+                .manager
+                .get_surface(&fixture.child, &fixture.client.queue.handle(), ());
+            fixture.set_client_points(&object, 3, 4);
+            fixture.roundtrip().unwrap();
+            let replacement = r7_server_role(&fixture);
+            assert_ne!(old.id(), replacement.id());
+            assert!(replacement.is_alive());
+            with_states(&fixture.server_child, |states| {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                assert_eq!(cached.pending().acquire_point.as_ref().unwrap().point, 3);
+                assert_eq!(cached.pending().release_point.as_ref().unwrap().point, 4);
+            });
         }
     }
 }

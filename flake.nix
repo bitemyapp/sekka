@@ -388,7 +388,7 @@
         };
       };
       checks.${system} = {
-        # Component tests with Pixman; the GLES cases require an explicit
+        # Component tests with Pixman; the GLES protocol cases require an explicit
         # runner with a real render node (DEVELOPERS.md, Aizome's builds).
         aizome-shm = inputs.aizome.checks.${system}.shm;
         cargo-geiger = self.packages.${system}.cargo-geiger;

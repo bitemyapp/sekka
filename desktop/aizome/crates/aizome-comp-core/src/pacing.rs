@@ -29,7 +29,9 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource, Weak};
 use smithay::utils::{Monotonic, Time};
 use smithay::wayland::commit_timing::{CommitTimerBarrierStateUserData, CommitTimerStateUserData, Timestamp};
-use smithay::wayland::compositor::{Barrier, CompositorHandler, SurfaceData, is_sync_subsurface, with_states};
+use smithay::wayland::compositor::{
+    Barrier, CompositorHandler, SurfaceData, get_parent, is_sync_subsurface, with_states,
+};
 use smithay::wayland::fifo::{FifoBarrierCachedState, FifoCachedState};
 
 use crate::state::{Aizome, State};
@@ -81,6 +83,7 @@ impl Pacing {
 }
 
 /// Whose frames a surface goes with.
+#[derive(Clone)]
 enum Shown {
     /// An output's: its primary output (windows and layer surfaces, with
     /// their popups and subsurfaces), or a lock surface's output.
@@ -122,6 +125,12 @@ pub fn commit_requested(state: &mut State, surface: &WlSurface) {
         let at = states.data_map.get::<CommitTimerStateUserData>().and_then(|t| t.borrow().timestamp);
         (barrier, at, surface_primary_scanout_output(surface, states))
     });
+    if barrier.is_none() && at.is_none() {
+        return;
+    }
+    // Most commits do not pace, and windows/layers already name their
+    // output. Only a real wait without one needs the callback-tree lookup.
+    let output = output.or_else(|| requested_output(&state.az, surface));
     if let Some(barrier) = barrier {
         state.az.pacing.fifo_waiters.push((surface.downgrade(), barrier));
         // Its output's next frame clears the barrier; the backstop clears
@@ -307,22 +316,53 @@ fn each_surface(az: &Aizome, f: &mut dyn FnMut(&WlSurface, &SurfaceData, Shown))
         for layer in map.layers() {
             layer.with_surfaces(|s, d| f(s, d, primary(s, d)));
         }
-        drop(map);
-        if let Some(lock) = az.out.get(output).and_then(|o| o.lock_surface.as_ref()) {
-            with_surfaces_surface_tree(lock.wl_surface(), |s, d| f(s, d, Shown::On(output.clone())));
+    }
+    for (root, shown) in special_roots(az) {
+        with_surfaces_surface_tree(root, |s, d| f(s, d, shown.clone()));
+    }
+}
+
+/// Roots whose frame callbacks do not use a primary scanout output.
+fn special_roots(az: &Aizome) -> impl Iterator<Item = (&WlSurface, Shown)> {
+    let locks = az.outputs.iter().filter_map(|output| {
+        az.out
+            .get(output)
+            .and_then(|o| o.lock_surface.as_ref())
+            .map(|lock| (lock.wl_surface(), Shown::On(output.clone())))
+    });
+    let cursor = match &az.cursor_status {
+        CursorImageStatus::Surface(surface) => Some((surface, Shown::Anywhere)),
+        _ => None,
+    };
+    let drag = az.dnd_icon.as_ref().map(|surface| (surface, Shown::Anywhere));
+    let unmapped = az.unmapped.iter().filter_map(|u| u.window.toplevel().map(|t| (t.wl_surface(), Shown::Anywhere)));
+    locks.chain(cursor).chain(drag).chain(unmapped)
+}
+
+/// The next frame for a paced commit without a primary output. Ordinary
+/// commits skip this, as do primary-output requests. A direct special root
+/// needs no tree walk; a child must belong to that root's applied tree,
+/// since its parent association can precede the parent's commit.
+fn requested_output(az: &Aizome, surface: &WlSurface) -> Option<Output> {
+    let mut root = surface.clone();
+    while let Some(parent) = get_parent(&root) {
+        root = parent;
+    }
+    let (_, shown) = special_roots(az).find(|(candidate, _)| *candidate == &root)?;
+    if surface != &root {
+        let mut applied = false;
+        with_surfaces_surface_tree(&root, |s, _| applied |= s == surface);
+        if !applied {
+            return None;
         }
     }
-    let mut anywhere = |surface: &WlSurface| with_surfaces_surface_tree(surface, |s, d| f(s, d, Shown::Anywhere));
-    if let CursorImageStatus::Surface(s) = &az.cursor_status {
-        anywhere(s);
-    }
-    if let Some(icon) = &az.dnd_icon {
-        anywhere(icon);
-    }
-    for u in &az.unmapped {
-        if let Some(t) = u.window.toplevel() {
-            anywhere(t.wl_surface());
-        }
+    // An inactive output keeps the existing deadline/backstop fallback.
+    // Do not change the recent-frame policy used when clearing barriers.
+    let eligible = |o: &&Output| az.out.get(*o).is_some_and(|s| s.powered) && drawing(az, o);
+    match &shown {
+        Shown::On(output) => Some(output).filter(eligible).cloned(),
+        Shown::Anywhere => az.outputs.iter().find(eligible).cloned(),
+        Shown::Nowhere => None,
     }
 }
 

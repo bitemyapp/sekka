@@ -108,6 +108,10 @@ The local behavior changes are concentrated in these areas.
   If the only drawing context is lost, new content needs a new commit.
 - `commit_synchronized` identifies callbacks covered by the root.
   Effective desynchronization submits previously synchronized commits.
+  A subsurface whose parent has died is effectively desynchronized even
+  if its own sync flag remains set. It stays unmapped while its old role
+  exists, but locally queued content can apply and release client storage.
+  The conservative GLES commit helper may copy that content while hidden.
   Destroying a subsurface role removes the association and submits
   locally queued content that has become independent. Dependencies
   already reachable from an independent update retain their constraints.

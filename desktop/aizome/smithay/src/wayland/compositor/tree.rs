@@ -623,6 +623,8 @@ impl PrivateSurfaceData {
                         index
                     }];
                     if let Some(entry) = entry {
+                        // A role can already be dead in the backend while
+                        // its deferred callback has not cleared the child's association.
                         let Some(data) = entry.upgrade_data() else {
                             continue;
                         };
