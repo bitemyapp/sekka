@@ -21,8 +21,8 @@ mod profiles;
 mod upower;
 
 pub use backlight::{Backlight, BacklightDevice, BacklightState, MIN_STEP_FRACTION, stepped as stepped_brightness};
-pub(crate) use logind::session_id;
 pub use logind::{Can, Inhibition, Inhibitor, Logind, LogindState, SessionEvent};
+pub(crate) use logind::{display_session_chosen, polkit_session_id};
 pub use profiles::{PowerProfiles, Profile, ProfileHold, ProfilesState};
 pub use upower::{
     BatteryState, HistoryPoint, KeyboardBacklight, PowerDevice, PowerKind, Upower, UpowerState, WarningLevel,

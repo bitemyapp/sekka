@@ -209,6 +209,35 @@ class Launcher(unittest.TestCase):
         imported = self.names("imported")
         self.assertTrue({"XDG_SESSION_DESKTOP", "TEST_DIR", "AIZOME_ENVIRONMENT_KEYS"} <= imported, imported)
         self.assertEqual(self.names("unset"), imported)
+        # Started outside any login, it has none to name.
+        self.assertNotIn("XDG_SESSION_ID", imported)
+
+    def test_launcher_names_its_login_for_the_compositor(self):
+        # pam_systemd's name for the login the launcher runs in reaches the
+        # manager, where the compositor takes its seat from it, and leaves
+        # with the session. It is no setting: the record does not name it.
+        self.env["XDG_SESSION_ID"] = "7"
+        process = self.start()
+        self.ready()
+        (self.root / "active").unlink()
+        self.assertEqual(process.wait(timeout=3), 7)
+        imported = (self.root / "imported").read_text().split()
+        self.assertEqual(imported.count("XDG_SESSION_ID"), 1, imported)
+        self.assertEqual(self.names("unset"), set(imported))
+        self.assertNotIn("XDG_SESSION_ID", (self.root / "watch-keys").read_text().split())
+
+    def test_login_also_named_by_an_environment_file_is_imported_once(self):
+        # systemctl refuses a whole list in which a name repeats.
+        self.env["XDG_SESSION_ID"] = "7"
+        with (self.root / "config/aizome/environment").open("a") as environment:
+            environment.write("XDG_SESSION_ID=9\n")
+        process = self.start()
+        self.ready()
+        (self.root / "active").unlink()
+        self.assertEqual(process.wait(timeout=3), 7)
+        for names in ("imported", "unset"):
+            listed = (self.root / names).read_text().split()
+            self.assertEqual(listed.count("XDG_SESSION_ID"), 1, listed)
 
     def test_only_the_session_units_are_reset(self):
         cases = [
@@ -327,11 +356,25 @@ class Launcher(unittest.TestCase):
         self.assertFalse((self.root / "active").exists())
         self.assertEqual(self.calls(), LAUNCH + ["start", "shutdown", "unset"])
         self.assertEqual(self.names("unset"), self.names("imported"))
+        self.assertNotIn("XDG_SESSION_ID", self.names("unset"))
         (self.root / "ready").unlink()
         next_login = self.start()
         self.ready()
         (self.root / "active").unlink()
         self.assertEqual(next_login.wait(timeout=3), 7)
+
+    def test_watch_removes_the_login_a_killed_launcher_named(self):
+        # The manager gives the watch the login with the launcher's record.
+        self.env["XDG_SESSION_ID"] = "7"
+        launcher = self.start()
+        self.ready()
+        watch = self.watch()
+        launcher.kill()
+        launcher.wait(timeout=3)
+        self.assertEqual(watch.wait(timeout=3), 0)
+        unset = (self.root / "unset").read_text().split()
+        self.assertEqual(unset.count("XDG_SESSION_ID"), 1, unset)
+        self.assertEqual(set(unset), self.names("imported"))
 
     def check_signal(self, sig, scope=False):
         process = self.start()

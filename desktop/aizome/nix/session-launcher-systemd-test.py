@@ -182,9 +182,12 @@ try:
 
     # Killed outright, the launcher runs no trap. The watch takes the lock
     # the kernel released with it and ends the session in its place.
-    process = start('killed')
+    # The launcher's login, which it named for the compositor, goes with the
+    # rest (`ended` compares the manager's environment with the baseline).
+    process = start('killed', extra_env={'XDG_SESSION_ID': '42'})
     until(lambda: state() == 'active')
     assert watch_state() == 'active'
+    assert 'XDG_SESSION_ID=42' in environment()
     process.kill()
     assert process.wait(timeout=5) == -signal.SIGKILL
     ended()
@@ -264,7 +267,10 @@ try:
         raw_env = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
         return dict(entry.decode().split('=', 1) for entry in raw_env if b'=' in entry)
 
-    process = start('watchdog-restart')
+    # The login the launcher runs in (pam_systemd's XDG_SESSION_ID) reaches
+    # the compositor, which takes its seat from the session named, and the
+    # restarted one as well. It is no setting, so the record leaves it out.
+    process = start('watchdog-restart', extra_env={'XDG_SESSION_ID': '42'})
     until(lambda: state() == 'active')
     main_pid = lambda: int(ctl('show', '-p', 'MainPID', '--value', 'aizome.service').stdout.strip())
     first_pid = main_pid()
@@ -272,10 +278,13 @@ try:
     first_env = proc_env(first_pid)
     recorded_keys = first_env.get('AIZOME_ENVIRONMENT_KEYS', '').removeprefix('1 ').split()
     assert {'XDG_CURRENT_DESKTOP', 'XDG_SESSION_DESKTOP', 'XDG_SESSION_TYPE'} <= set(recorded_keys), recorded_keys
+    assert first_env.get('XDG_SESSION_ID') == '42', first_env.get('XDG_SESSION_ID')
+    assert 'XDG_SESSION_ID' not in recorded_keys, recorded_keys
     (ROOT / 'trigger-watchdog').touch()
     until(lambda: state() == 'active' and main_pid() not in (0, first_pid))
     second_pid = main_pid()
     second_env = proc_env(second_pid)
+    assert second_env.get('XDG_SESSION_ID') == '42', second_env.get('XDG_SESSION_ID')
     assert second_env.get('AIZOME_ENVIRONMENT_KEYS') == first_env.get('AIZOME_ENVIRONMENT_KEYS')
     assert second_env.get('AIZOME_ENVIRONMENT_FILE') == first_env.get('AIZOME_ENVIRONMENT_FILE')
     missing = [key for key in recorded_keys if key not in second_env]

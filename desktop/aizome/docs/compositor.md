@@ -79,7 +79,11 @@ aizome --build-info                      # how the core was built (what a logic 
 
 `aizome-session` (from `session/aizome.desktop`) starts `aizome.service` in
 the user's systemd manager (or runs the compositor in a D-Bus session
-without one). Once its Wayland socket and IPC are up the compositor:
+without one). There the compositor is in no login session, so the launcher
+names its own for it (`XDG_SESSION_ID`): the seat library opens the seat of
+the session named, and would otherwise take the user's display session, which
+is another login when a text login was open first. Once its Wayland socket
+and IPC are up the compositor:
 
 - imports `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP=Aizome`,
   `XDG_SESSION_DESKTOP=aizome`, `XDG_SESSION_TYPE`, `AIZOME_SESSION`,

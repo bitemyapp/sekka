@@ -174,9 +174,11 @@ Each exported variable has one owner, which removes it:
 
 - The launcher imports the desktop names (`XDG_CURRENT_DESKTOP`,
   `XDG_SESSION_DESKTOP`, `XDG_SESSION_TYPE`), the keys of the system and user
-  environment files, and its own record (`AIZOME_ENVIRONMENT_KEYS`,
-  `AIZOME_ENVIRONMENT_FILE`). The launcher, or the watch in its place, removes
-  them.
+  environment files, its own record (`AIZOME_ENVIRONMENT_KEYS`,
+  `AIZOME_ENVIRONMENT_FILE`), and the login it runs in (`XDG_SESSION_ID`, when
+  it has one; see [the login session](#the-login-session)). The launcher, or
+  the watch in its place, removes them. The login is not a setting, so the
+  record does not name it: the watch removes it when the manager gave it one.
 - The compositor exports its sockets and session flags: `WAYLAND_DISPLAY`,
   `DISPLAY`, `AIZOME_SOCKET`, `AIZOME_SHELL_SOCKET`, `AIZOME_SESSION`, and the
   desktop names again. `aizome.service` removes them in `ExecStopPost=`, which
@@ -186,6 +188,53 @@ Each exported variable has one owner, which removes it:
 
 The launcher previously removed a fixed list on the compositor's behalf. That
 list omitted `AIZOME_SESSION`, which then outlived every session.
+
+### The login session
+
+The compositor runs in the user manager, in no login session, and needs one:
+logind gives the display and the input devices to the program that controls a
+session on the seat. The launcher runs in the login (greetd's, or a text
+console's) and names it for the compositor by importing `XDG_SESSION_ID`.
+
+Without the name, the compositor's seat library (libseat) looks for a session
+itself: the one its process is in, which is none, and then the user's
+"display" session. logind chooses that one among the user's logins: a
+graphical login before a text one, and among logins of one kind the first,
+which it keeps while that login lasts. A login the login screen starts is
+registered as a Wayland session and wins. Two are registered as text logins:
+the one greetd starts by itself (`services.displayManager.autoLogin`), and one
+at a text console that `aizome-session` is typed into. If the user had another
+text login open first, that one stays the display session. One over SSH or on a
+serial console has no seat: the seat library's logind backend fails
+(`No data available`), its built-in one stands in and cannot open the display
+(`skipping /dev/dri/card0: open: … Operation not permitted`), and the
+compositor runs on with a black screen. The seat library marks the session it
+controls as a Wayland one, but logind chooses the display session again only
+when a login starts or ends.
+
+The shell's lock and Yukimi's Sign Out read the same name. polkit does not:
+it places a process of the user manager in the display session, and takes an
+authentication agent only for the session it places the agent's own process
+in. So the shell registers its agent for that session
+(`polkit_session_id` in `aizome-sys`), whatever the launcher named. Where the
+two differ, polkit judges the desktop's programs by the earlier login. One
+without a seat is not a local session to polkit, so what it allows a local,
+active session without a password (shutting down, changing a network, mounting
+a disk) asks for an administrator's, and Sekka's rules for a local session do
+not apply. That lasts until logind next chooses, when any login of the user's
+starts or ends: the desktop's login, a Wayland session since the compositor
+took it, then becomes the display session. The agent follows. Told by logind
+that it chose, it asks which session polkit finds it in now, and for another
+one starts over on a fresh connection: polkit takes the removal of a
+registration, like the registration, only for the caller's own session, and
+drops the old one with the old connection. A password dialog open at that
+moment is cancelled.
+
+`nix build .#aizome-checks.prior-login -L` starts the desktop each of the three
+ways after a login over SSH. Each must put the desktop on the screen and answer
+an administrator's task with the password dialog, and Sign Out must end that
+login and no other. After greetd's own login, another login over SSH comes and
+goes, and the password dialog must answer again.
 
 Unsetting a variable removes only the value set through the manager's API. A
 value the manager had from PAM or its environment generators, such as NixOS's
