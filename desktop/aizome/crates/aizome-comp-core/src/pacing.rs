@@ -180,11 +180,29 @@ impl State {
     fn backstop_due(&mut self) {
         let mut clients = Vec::new();
         let az = &self.az;
+        // A subsurface can leave every display tree while its FIFO wait
+        // still holds a committed buffer. Track only outstanding waits.
+        let mut detached = HashSet::new();
+        for (surface, barrier) in &az.pacing.fifo_waiters {
+            if !barrier.is_signaled() {
+                detached.insert(surface);
+            }
+        }
         each_surface(az, &mut |surface, states, shown| {
+            if !detached.is_empty() {
+                detached.remove(&surface.downgrade());
+            }
             if drawn_by(az, &shown).is_none() && clear_barrier(states) {
                 add(&mut clients, surface);
             }
         });
+        // Signal only an installed barrier. A timer may still be holding
+        // back the commit that sets the barrier a later commit waits on.
+        for surface in detached.into_iter().filter_map(|s| s.upgrade().ok()) {
+            if with_states(&surface, clear_barrier) {
+                add(&mut clients, &surface);
+            }
+        }
         unblock(self, clients);
         // A barrier can still be waiting for its commit's timestamp, or
         // its output can have stopped drawing less than BACKSTOP ago.

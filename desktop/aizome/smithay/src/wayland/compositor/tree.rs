@@ -166,7 +166,7 @@ impl PrivateSurfaceData {
         drop(guard);
         let hooks = std::mem::take(&mut my_data.destruction_hooks);
         // A compositor may hold a dead surface handle long after teardown.
-        // Release any unsubmitted fences and timers outside its lock.
+        // Drop our handles to unsubmitted blockers outside the surface lock.
         let synchronized = std::mem::take(&mut my_data.synchronized);
         let blockers = std::mem::take(&mut my_data.blockers);
         drop(my_data);

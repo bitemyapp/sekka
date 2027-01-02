@@ -13,15 +13,24 @@ fn releases(buffer: &wl_buffer::WlBuffer) -> usize {
 /// for a stray release before wl_display.delete_id (Rust and libwayland backends).
 fn destroy_traced(c: &Compositor, a: &mut Client, buffer: wl_buffer::WlBuffer) {
     let id = buffer.id().protocol_id();
-    let rust = format!("-> wl_buffer@{id}.release()");
-    let sys = format!("-> wl_buffer#{id}.release()");
-    let count = || c.log_text().lines().filter(|l| l.contains(&rust) || l.contains(&sys)).count();
+    let rust = format!("wl_buffer@{id}.");
+    let sys = format!("wl_buffer#{id}.");
+    let counts = || {
+        let (mut released, mut destroyed) = (0, 0);
+        for line in c.log_text().lines() {
+            if let Some((_, event)) = line.split_once(&rust).or_else(|| line.split_once(&sys)) {
+                released += usize::from(event.starts_with("release("));
+                destroyed += usize::from(event.starts_with("destroy"));
+            }
+        }
+        (released, destroyed)
+    };
     // A previous client could have used the same numeric ID.
-    let before = count();
-    assert!(before >= releases(&buffer), "missing server trace for wl_buffer {id}");
+    let (released, destroyed) = counts();
+    assert!(released >= releases(&buffer), "missing server trace for wl_buffer {id}");
     buffer.destroy();
     a.roundtrip();
-    assert_eq!(count(), before, "no spurious wire release when destroying wl_buffer {id}");
+    assert_eq!(counts(), (released, destroyed + 1), "expected only a destroy for wl_buffer {id}");
 }
 
 /// This valid one-row buffer exceeds the render node's maximum texture
@@ -851,6 +860,54 @@ fn orphaned_child_timer_gles() {
 fn orphaned_child_timer_pixman() {
     orphaned_child_timer("pixman", true);
     orphaned_child_timer("pixman", false);
+}
+
+/// A FIFO wait can outlive the subsurface role. The timer ensures the
+/// barrier cannot become current until the child has left the display tree.
+fn detached_fifo_waiter(renderer: &str) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let sub = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    sub.set_desync();
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = timing.get_timer(&child, &a.qh, ());
+    let fifos: wp_fifo_manager_v1::WpFifoManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let fifo = fifos.get_fifo(&child, &a.qh, ());
+    let first = a.buffer(60, 40, 0xaa2244);
+    let next = a.buffer(60, 40, 0x22aa44);
+
+    delay_commit(&timer, Duration::from_millis(300));
+    fifo.set_barrier();
+    child.attach(Some(&first), 0, 0);
+    child.commit();
+    fifo.wait_barrier();
+    child.attach(Some(&next), 0, 0);
+    child.commit();
+    child.attach(None, 0, 0);
+    child.commit();
+    sub.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&first), 0);
+    assert_eq!(releases(&next), 0);
+    a.wait("the detached FIFO wait and detach", |_| releases(&first) == 1 && releases(&next) == 1);
+    fifo.destroy();
+    timer.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&first), 1);
+    assert_eq!(releases(&next), 1);
+}
+
+#[test]
+fn detached_fifo_waiter_gles() {
+    detached_fifo_waiter("gles");
+}
+
+#[test]
+fn detached_fifo_waiter_pixman() {
+    detached_fifo_waiter("pixman");
 }
 
 enum ChildProgress {
