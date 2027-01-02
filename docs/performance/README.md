@@ -11,6 +11,7 @@ write-up names it.
 |---|---|---|---|
 | How Aizome is built for speed, with targeted benchmarks | [design.md](design.md) | [data/design](data/design) | [tests/performance/design](../../tests/performance/design) |
 | Idle-update follow-up, 6–7 November 2026 | [design.md §9](design.md#9-idle-updates-november-2026) | [data/design/idle-updates-2026-11-07](data/design/idle-updates-2026-11-07) | [supplemental fixtures](../../tests/performance/design/idle-updates) |
+| SHM release costs on GLES and Pixman | [shm.md](shm.md) | [data/shm](data/shm) | [tests/performance/shm](../../tests/performance/shm) |
 | Aizome, GNOME and KDE Plasma in a small VM | [desktops.md](desktops.md) | [data/desktops](data/desktops) | [tests/performance/desktops](../../tests/performance/desktops) |
 | Hotaru against Ghostty, GNOME's and KDE's terminals | [terminals.md](terminals.md) | [data/terminals](data/terminals) | [tests/performance/terminals](../../tests/performance/terminals) |
 | Utsushi's energy against mpv and VLC | [media.md](media.md) | [data/media](data/media) | [tests/performance/media](../../tests/performance/media) |
