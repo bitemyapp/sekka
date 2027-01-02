@@ -413,6 +413,13 @@ version = "0.25"
 version = "0.3.16"
 features = ["env-filter"]
 
+[dev-dependencies.wayland-client]
+version = "0.31.10"
+
+[dev-dependencies.wayland-protocols]
+version = "0.32.8"
+features = ["client", "staging"]
+
 [build-dependencies.cc]
 version = "1.0.79"
 optional = true

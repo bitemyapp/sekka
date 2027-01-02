@@ -20,7 +20,9 @@
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
   smithay = builtins.fromTOML (builtins.readFile ../smithay/Cargo.toml);
-  selected = manifest.workspace.dependencies.smithay.features;
+  smithaySpec = manifest.workspace.dependencies.smithay;
+  selected =
+    (smithaySpec.features or [ ]) ++ lib.optional (smithaySpec.default-features or true) "default";
   enabled = map (item: item.key) (
     builtins.genericClosure {
       startSet = map (key: { inherit key; }) selected;
@@ -35,6 +37,12 @@ let
   needed = lib.filterAttrs (name: spec: !(spec.optional or false) || enabledDependency name);
   dependencies = needed smithay.dependencies;
   buildDependencies = needed smithay.build-dependencies;
+  unitDevDependencies = builtins.removeAttrs (smithay.dev-dependencies or { }) [
+    "clap"
+    "criterion"
+    "image"
+    "tracing-subscriber"
+  ];
   featureAvailable =
     feature:
     let
@@ -48,8 +56,9 @@ let
   # existing lock/vendor closure. Cargo also resolves disabled optional
   # dependencies in a standalone root package: keep only the feature and
   # dependency closure Aizome activates (without adding e.g. Vulkan's ash).
-  # A unit test that starts needing a dev-dependency fails to compile here
-  # until the test closure is deliberately extended.
+  # Keep actual unit-test dev-dependencies (e.g. generated Wayland clients).
+  # Using one of the omitted upstream dependencies in a unit test fails
+  # compilation until the omission and vendor closure are updated.
   unitManifest = (formats.toml { }).generate "smithay-unit-Cargo.toml" (
     builtins.removeAttrs smithay [
       "dev-dependencies"
@@ -59,6 +68,7 @@ let
     // {
       inherit dependencies;
       build-dependencies = buildDependencies;
+      dev-dependencies = unitDevDependencies;
       # Keep the declared cfg names, but do not resolve inactive feature
       # edges such as use_bindgen -> drm-ffi/use_bindgen.
       features = lib.mapAttrs (

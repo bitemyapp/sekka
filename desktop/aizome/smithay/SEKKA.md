@@ -94,20 +94,26 @@ The location and packaging follow Aidan Coyne's
 That work uses a different Smithay base. Keep one fork when combining
 the two, and preserve the release tests for both renderers.
 
-Build through Aizome's workspace and lockfile. Keep Smithay's build
-inputs in [the Nix source filter](../nix/default.nix) and in the
-[core's ABI fingerprint](../crates/aizome-comp-core/build.rs) so a
+Build through Aizome's workspace and lockfile. Add library build inputs to
+the [shared input manifest](../scripts/smithay-inputs.txt). The Nix source
+filter, core ABI fingerprint and checkout watcher all consume it, so a
 logic library built from a different fork cannot load into the session.
 
 ## Testing the fork
 
+`nix build .#checks.x86_64-linux.aizome-shm` runs the GPU-free component
+gate: every Pixman protocol case (including `ownership::`), the checkout
+watcher and the fork's library unit tests under Aizome's feature set.
+Kernel syncobj cases may skip when no suitable render node exists in the
+sandbox. This does not replace the local device gates below.
+
 Run the [Aizome protocol tests](../../../DEVELOPERS.md) against both
-renderers. A machine without a render node can still run the Pixman
-cases from the repository root.
+renderers. A machine without a render node can still run all Pixman
+cases directly from the repository root.
 
 ```sh
 nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo.toml \
-  -p aizome-comp --test protocols -- shm:: --skip _gles
+  -p aizome-comp --test protocols -- --skip _gles
 ```
 
 For the library tests, including the SHM state transitions, use a
@@ -115,7 +121,9 @@ standalone copy. This keeps the upstream development dependencies
 outside the compositor's lockfile. Start in the repository root in
 `nix develop .#aizome`. The first invocation needs registry access for
 any missing development dependencies. Subsequent runs in that copy can
-use `--locked`.
+use `--locked`. On a machine with syncobj timeline support, require the
+kernel cases to execute with `SMITHAY_TEST_REQUIRE_SYNCOBJ=1`; an absent
+or unsuitable device then fails the suite instead of skipping them.
 
 ```sh
 scratch=$(mktemp -d)
@@ -123,6 +131,6 @@ git archive HEAD desktop/aizome/smithay desktop/aizome/crates/aizome-typestate |
   tar -x -C "$scratch"
 fork="$scratch/desktop/aizome/smithay"
 cp desktop/aizome/Cargo.lock "$fork/Cargo.lock"
-cargo test --manifest-path "$fork/Cargo.toml" --lib --no-default-features \
+SMITHAY_TEST_REQUIRE_SYNCOBJ=1 cargo test --manifest-path "$fork/Cargo.toml" --lib --no-default-features \
   --features backend_drm,backend_gbm,backend_egl,backend_libinput,backend_udev,backend_session_libseat,backend_winit,desktop,renderer_gl,renderer_pixman,renderer_multi,wayland_frontend
 ```

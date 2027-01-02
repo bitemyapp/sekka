@@ -2383,6 +2383,12 @@ nix develop .#aizome -c cargo test --locked --manifest-path desktop/aizome/Cargo
   -p aizome-comp --test protocols -- --skip _pixman --test-threads=1
 ```
 
+The fork's kernel syncobj regressions are another local device gate. Run
+the [standalone library suite](desktop/aizome/smithay/SEKKA.md#testing-the-fork)
+with `SMITHAY_TEST_REQUIRE_SYNCOBJ=1` on a machine with syncobj timeline
+support. The generic component check permits these cases to skip when the
+sandbox has no suitable render node; the explicit flag makes that a failure.
+
 Run the complete protocol suite against both renderers with
 
 ```sh

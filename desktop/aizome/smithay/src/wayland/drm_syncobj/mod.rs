@@ -95,27 +95,43 @@ pub struct DrmSyncobjCachedState {
     pub acquire_point: Option<DrmSyncPoint>,
     /// Timeline point to be signaled when server is done with buffer
     pub release_point: Option<DrmSyncPoint>,
-    buffer: Option<wayland_server::protocol::wl_buffer::WlBuffer>,
+    buffer: BufferReleaseOwnership,
+}
+
+#[derive(Debug, Default)]
+enum BufferReleaseOwnership {
+    #[default]
+    Pending,
+    // A precommit hook has identified the buffer, but no commit owns it yet.
+    Prepared(wayland_server::protocol::wl_buffer::WlBuffer),
+    Committed(wayland_server::protocol::wl_buffer::WlBuffer),
+}
+
+// This state and its one destruction hook belong to the wl_surface. Destroying
+// or recreating its protocol add-on must not orphan committed cached points.
+#[derive(Debug, Default)]
+struct SyncobjSurfaceState {
+    object: RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>,
 }
 
 impl DrmSyncobjCachedState {
     pub(crate) fn take_points(&mut self) -> (Option<DrmSyncPoint>, Option<DrmSyncPoint>) {
         // Identity is only needed while this state owns its release point.
         // The renderer's attachment takes over that ownership now.
-        self.buffer = None;
+        self.buffer = BufferReleaseOwnership::Pending;
         (self.acquire_point.take(), self.release_point.take())
     }
 }
 
 impl Drop for DrmSyncobjCachedState {
     fn drop(&mut self) {
-        if let Some(release_point) = self.release_point.take() {
-            if let Some(buffer) = &self.buffer {
+        if let BufferReleaseOwnership::Committed(buffer) = &self.buffer {
+            if let Some(release_point) = self.release_point.take() {
                 compositor::defer_buffer_release(buffer, release_point);
-            } else if let Err(err) = release_point.signal() {
-                tracing::error!("Failed to signal syncobj release point: {}", err);
             }
         }
+        // Points set since the last commit may be discarded. Signaling one
+        // could otherwise advance a timeline still used by an earlier commit.
     }
 }
 
@@ -124,7 +140,10 @@ impl Cacheable for DrmSyncobjCachedState {
         Self {
             acquire_point: self.acquire_point.take(),
             release_point: self.release_point.take(),
-            buffer: self.buffer.take(),
+            buffer: match std::mem::take(&mut self.buffer) {
+                BufferReleaseOwnership::Prepared(buffer) => BufferReleaseOwnership::Committed(buffer),
+                other => other,
+            },
         }
     }
 
@@ -233,17 +252,14 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
             BufferAssignment::NewBuffer(buffer) => Some(buffer),
             _ => None,
         });
-        if let Some(data) = states
-            .data_map
-            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
-        {
-            if let Some(syncobj_surface) = data.borrow().as_ref() {
+        if let Some(data) = states.data_map.get::<SyncobjSurfaceState>() {
+            if let Some(syncobj_surface) = data.object.borrow().as_ref() {
                 let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
                 let pending = cached.pending();
-                pending.buffer = pending
-                    .release_point
-                    .as_ref()
-                    .and_then(|_| new_buffer.map(|buffer| (**buffer).clone()));
+                pending.buffer = match (pending.release_point.as_ref(), new_buffer) {
+                    (Some(_), Some(buffer)) => BufferReleaseOwnership::Prepared((**buffer).clone()),
+                    _ => BufferReleaseOwnership::Pending,
+                };
                 if pending.acquire_point.is_some() && new_buffer.is_none() {
                     syncobj_surface.post_error(
                         wp_linux_drm_syncobj_surface_v1::Error::NoBuffer as u32,
@@ -287,6 +303,9 @@ fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface
 
 fn destruction_hook<D: DrmSyncobjHandler>(_data: &mut D, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
+        if let Some(data) = states.data_map.get::<SyncobjSurfaceState>() {
+            data.object.borrow_mut().take();
+        }
         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
         *cached.pending() = DrmSyncobjCachedState::default();
         *cached.current() = DrmSyncobjCachedState::default();
@@ -311,12 +330,11 @@ where
     ) {
         match request {
             wp_linux_drm_syncobj_manager_v1::Request::GetSurface { id, surface } => {
-                let already_exists = with_states(&surface, |states| {
-                    states
-                        .data_map
-                        .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
-                        .map(|v| v.borrow().is_some())
-                        .unwrap_or(false)
+                let (already_exists, install_cleanup) = with_states(&surface, |states| {
+                    match states.data_map.get::<SyncobjSurfaceState>() {
+                        Some(data) => (data.object.borrow().is_some(), false),
+                        None => (false, true),
+                    }
                 });
                 if already_exists {
                     resource.post_error(
@@ -326,20 +344,22 @@ where
                     return;
                 }
                 let commit_hook_id = compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
-                let destruction_hook_id =
+                if install_cleanup {
                     compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
+                }
                 let syncobj_surface = data_init.init::<_, _>(
                     id,
                     DrmSyncobjSurfaceData {
                         surface: surface.downgrade(),
                         commit_hook_id,
-                        destruction_hook_id,
                     },
                 );
                 with_states(&surface, |states| {
-                    states
+                    *states
                         .data_map
-                        .insert_if_missing(|| RefCell::new(Some(syncobj_surface)))
+                        .get_or_insert(SyncobjSurfaceState::default)
+                        .object
+                        .borrow_mut() = Some(syncobj_surface);
                 });
             }
             wp_linux_drm_syncobj_manager_v1::Request::ImportTimeline { id, fd } => {
@@ -374,7 +394,6 @@ where
 pub struct DrmSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
     commit_hook_id: HookId,
-    destruction_hook_id: HookId,
 }
 
 impl<D> Dispatch<WpLinuxDrmSyncobjSurfaceV1, DrmSyncobjSurfaceData, D> for DrmSyncobjState
@@ -394,22 +413,18 @@ where
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
                 if let Ok(surface) = data.surface.upgrade() {
                     compositor::remove_pre_commit_hook(&surface, data.commit_hook_id.clone());
-                    compositor::remove_destruction_hook(&surface, data.destruction_hook_id.clone());
                     with_states(&surface, |states| {
                         *states
                             .data_map
-                            .get::<RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>>()
+                            .get::<SyncobjSurfaceState>()
                             .unwrap()
+                            .object
                             .borrow_mut() = None;
-                        // Committed sync points should still be used, but pending points can
-                        // be cleared.
+                        // The protocol permits discarding uncommitted points.
+                        // Never signal them: a later point can implicitly
+                        // signal an earlier commit that is still being read.
                         let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-                        cached.pending().acquire_point = None;
-                        if let Some(release_point) = cached.pending().release_point.take() {
-                            if let Err(err) = release_point.signal() {
-                                tracing::error!("Failed to signal syncobj release point: {}", err);
-                            }
-                        }
+                        *cached.pending() = DrmSyncobjCachedState::default();
                     });
                 }
             }
@@ -573,6 +588,15 @@ mod release_tests {
     // they never import pixels or modeset. A render node with timeline support
     // is optional, while the generic tracker tests run on every build host.
     fn timeline() -> Option<(DrmDeviceFd, DrmTimeline)> {
+        let timeline = find_timeline();
+        assert!(
+            timeline.is_some() || std::env::var("SMITHAY_TEST_REQUIRE_SYNCOBJ").as_deref() != Ok("1"),
+            "SMITHAY_TEST_REQUIRE_SYNCOBJ=1 requires a render node with syncobj timeline support"
+        );
+        timeline
+    }
+
+    fn find_timeline() -> Option<(DrmDeviceFd, DrmTimeline)> {
         for entry in std::fs::read_dir("/dev/dri").ok()?.flatten() {
             if !entry.file_name().to_string_lossy().starts_with("renderD") {
                 continue;
@@ -633,7 +657,7 @@ mod release_tests {
         let cached = DrmSyncobjCachedState {
             acquire_point: Some(point(&timeline, 3)),
             release_point: Some(point(&timeline, 4)),
-            buffer: Some(buffer),
+            buffer: BufferReleaseOwnership::Committed(buffer),
         };
         drop((unread, cached));
         assert_eq!(timeline.query_signalled_point().unwrap(), 0);
@@ -664,11 +688,12 @@ mod release_tests {
         };
         let (_display, _client, buffer) = resource();
         let unread = AttachedBuffer::pending(buffer.clone()).commit();
-        let cached = DrmSyncobjCachedState {
+        let mut pending = DrmSyncobjCachedState {
             acquire_point: Some(point(&timeline, 3)),
             release_point: Some(point(&timeline, 4)),
-            buffer: Some(buffer),
+            buffer: BufferReleaseOwnership::Prepared(buffer),
         };
+        let cached = pending.commit(&_display.handle());
         drop(cached);
         assert_eq!(timeline.query_signalled_point().unwrap(), 0);
         drop(unread);
@@ -686,7 +711,7 @@ mod release_tests {
         let mut cached = DrmSyncobjCachedState {
             acquire_point: Some(point(&timeline, 1)),
             release_point: Some(point(&timeline, 2)),
-            buffer: Some(buffer.clone()),
+            buffer: BufferReleaseOwnership::Committed(buffer.clone()),
         };
         let points = cached.take_points();
         display
@@ -705,5 +730,345 @@ mod release_tests {
         drop(cached);
         assert_eq!(timeline.query_signalled_point().unwrap(), 0);
         drop(points);
+    }
+
+    fn assert_uncommitted_release_point_is_discarded(prepared: bool) {
+        let Some((_device, timeline)) = timeline() else {
+            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
+            return;
+        };
+        let (_display, _client, buffer) = resource();
+        let rendered = Buffer::with_explicit(buffer.clone(), point(&timeline, 1), point(&timeline, 2));
+        let pending = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 3)),
+            release_point: Some(point(&timeline, 4)),
+            buffer: if prepared {
+                BufferReleaseOwnership::Prepared(buffer)
+            } else {
+                BufferReleaseOwnership::Pending
+            },
+        };
+        drop(pending);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(rendered);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+    }
+
+    #[test]
+    fn pending_release_point_never_advances_a_retained_reader() {
+        assert_uncommitted_release_point_is_discarded(false);
+    }
+
+    #[test]
+    fn prepared_pending_release_point_is_discarded_without_signaling() {
+        assert_uncommitted_release_point_is_discarded(true);
+    }
+
+    mod lifecycle {
+        use super::*;
+        use wayland_client::{
+            protocol::{wl_callback, wl_compositor, wl_registry, wl_subcompositor, wl_surface},
+            Connection, Dispatch as ClientDispatch, EventQueue, Proxy, QueueHandle,
+        };
+        use wayland_protocols::wp::linux_drm_syncobj::v1::client::{
+            wp_linux_drm_syncobj_manager_v1 as client_manager, wp_linux_drm_syncobj_surface_v1 as client_sync,
+        };
+
+        #[derive(Default)]
+        struct LifecycleClient(compositor::CompositorClientState);
+        impl ClientData for LifecycleClient {}
+
+        struct LifecycleState {
+            compositor: compositor::CompositorState,
+            surfaces: Vec<WlSurface>,
+        }
+
+        impl compositor::CompositorHandler for LifecycleState {
+            fn compositor_state(&mut self) -> &mut compositor::CompositorState {
+                &mut self.compositor
+            }
+
+            fn client_compositor_state<'a>(
+                &self,
+                client: &'a Client,
+            ) -> &'a compositor::CompositorClientState {
+                &client.get_data::<LifecycleClient>().unwrap().0
+            }
+
+            fn new_surface(&mut self, surface: &WlSurface) {
+                self.surfaces.push(surface.clone());
+            }
+
+            fn commit(&mut self, _surface: &WlSurface) {}
+        }
+
+        impl DrmSyncobjHandler for LifecycleState {
+            fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+                None
+            }
+        }
+
+        impl crate::wayland::buffer::BufferHandler for LifecycleState {
+            fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
+        }
+
+        crate::delegate_compositor!(LifecycleState);
+        crate::delegate_drm_syncobj!(LifecycleState);
+        wayland_server::delegate_dispatch!(LifecycleState: [WlBuffer: Dmabuf] => crate::wayland::dmabuf::DmabufState);
+
+        #[derive(Default)]
+        struct Events {
+            globals: Vec<(u32, String)>,
+            synced: bool,
+        }
+
+        impl ClientDispatch<wl_registry::WlRegistry, ()> for Events {
+            fn event(
+                state: &mut Self,
+                _registry: &wl_registry::WlRegistry,
+                event: wl_registry::Event,
+                _data: &(),
+                _connection: &Connection,
+                _qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global { name, interface, .. } = event {
+                    state.globals.push((name, interface));
+                }
+            }
+        }
+
+        impl ClientDispatch<wl_callback::WlCallback, ()> for Events {
+            fn event(
+                state: &mut Self,
+                _callback: &wl_callback::WlCallback,
+                _event: wl_callback::Event,
+                _data: &(),
+                _connection: &Connection,
+                _qh: &QueueHandle<Self>,
+            ) {
+                state.synced = true;
+            }
+        }
+
+        wayland_client::delegate_noop!(Events: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(Events: ignore wl_subcompositor::WlSubcompositor);
+        wayland_client::delegate_noop!(Events: ignore wl_surface::WlSurface);
+        wayland_client::delegate_noop!(Events: ignore wayland_client::protocol::wl_subsurface::WlSubsurface);
+        wayland_client::delegate_noop!(Events: ignore client_manager::WpLinuxDrmSyncobjManagerV1);
+        wayland_client::delegate_noop!(Events: ignore client_sync::WpLinuxDrmSyncobjSurfaceV1);
+
+        struct ClientSession {
+            connection: Connection,
+            queue: EventQueue<Events>,
+            events: Events,
+        }
+
+        impl ClientSession {
+            fn roundtrip(
+                &mut self,
+                display: &mut Display<LifecycleState>,
+                state: &mut LifecycleState,
+            ) -> Result<(), wayland_client::DispatchError> {
+                self.events.synced = false;
+                self.connection.display().sync(&self.queue.handle(), ());
+                self.connection.flush().unwrap();
+                display.dispatch_clients(state).unwrap();
+                display.flush_clients().unwrap();
+                while !self.events.synced {
+                    self.queue.blocking_dispatch(&mut self.events)?;
+                }
+                Ok(())
+            }
+
+            fn global(&self, interface: &str) -> u32 {
+                self.events
+                    .globals
+                    .iter()
+                    .find(|(_, name)| name == interface)
+                    .unwrap()
+                    .0
+            }
+        }
+
+        struct Fixture {
+            display: Display<LifecycleState>,
+            state: LifecycleState,
+            client: ClientSession,
+            parent: wl_surface::WlSurface,
+            child: wl_surface::WlSurface,
+            manager: client_manager::WpLinuxDrmSyncobjManagerV1,
+            role: client_sync::WpLinuxDrmSyncobjSurfaceV1,
+            server_child: WlSurface,
+            server_buffer: WlBuffer,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                let mut display = Display::new().unwrap();
+                let mut dh = display.handle();
+                let mut state = LifecycleState {
+                    compositor: compositor::CompositorState::new_v6::<LifecycleState>(&dh),
+                    surfaces: Vec::new(),
+                };
+                dh.create_global::<LifecycleState, WpLinuxDrmSyncobjManagerV1, _>(
+                    1,
+                    DrmSyncobjGlobalData {
+                        filter: Box::new(|_| true),
+                    },
+                );
+                let (server, socket) = UnixStream::pair().unwrap();
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let server_client = dh
+                    .insert_client(server, Arc::new(LifecycleClient::default()))
+                    .unwrap();
+                let connection = Connection::from_socket(socket).unwrap();
+                let queue = connection.new_event_queue();
+                let registry = connection.display().get_registry(&queue.handle(), ());
+                let mut client = ClientSession {
+                    connection,
+                    queue,
+                    events: Events::default(),
+                };
+                client.roundtrip(&mut display, &mut state).unwrap();
+                let qh = client.queue.handle();
+                let compositor: wl_compositor::WlCompositor =
+                    registry.bind(client.global("wl_compositor"), 6, &qh, ());
+                let subcompositor: wl_subcompositor::WlSubcompositor =
+                    registry.bind(client.global("wl_subcompositor"), 1, &qh, ());
+                let manager: client_manager::WpLinuxDrmSyncobjManagerV1 =
+                    registry.bind(client.global("wp_linux_drm_syncobj_manager_v1"), 1, &qh, ());
+                let parent = compositor.create_surface(&qh, ());
+                let child = compositor.create_surface(&qh, ());
+                subcompositor.get_subsurface(&child, &parent, &qh, ());
+                let role = manager.get_surface(&child, &qh, ());
+                client.roundtrip(&mut display, &mut state).unwrap();
+                let server_child = state.surfaces[1].clone();
+                // Pixel import is outside this lifecycle fixture. Inject the same
+                // pending attachment and points that the protocol handlers store,
+                // then drive commit, validation and teardown through the client.
+                let mut builder =
+                    Dmabuf::builder((1, 1), Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
+                builder.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4);
+                let server_buffer = server_client
+                    .create_resource::<WlBuffer, _, LifecycleState>(&dh, 1, builder.build().unwrap())
+                    .unwrap();
+                Self {
+                    display,
+                    state,
+                    client,
+                    parent,
+                    child,
+                    manager,
+                    role,
+                    server_child,
+                    server_buffer,
+                }
+            }
+
+            fn roundtrip(&mut self) -> Result<(), wayland_client::DispatchError> {
+                self.client.roundtrip(&mut self.display, &mut self.state)
+            }
+
+            fn recreate_role(&mut self) {
+                self.role.destroy();
+                self.role = self
+                    .manager
+                    .get_surface(&self.child, &self.client.queue.handle(), ());
+                self.roundtrip().unwrap();
+            }
+
+            fn set_pending_points(&self, timeline: &DrmTimeline, acquire: bool) {
+                with_states(&self.server_child, |states| {
+                    let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                    cached.pending().acquire_point = acquire.then(|| point(timeline, 3));
+                    cached.pending().release_point = Some(point(timeline, 4));
+                });
+            }
+
+            fn commit_child(
+                &mut self,
+                timeline: &DrmTimeline,
+                acquire: bool,
+            ) -> Result<(), wayland_client::DispatchError> {
+                with_states(&self.server_child, |states| {
+                    states.cached_state.get::<SurfaceAttributes>().pending().buffer = Some(
+                        BufferAssignment::NewBuffer(AttachedBuffer::pending(self.server_buffer.clone())),
+                    );
+                });
+                self.set_pending_points(timeline, acquire);
+                self.child.commit();
+                self.roundtrip()
+            }
+        }
+
+        #[test]
+        fn recreated_sync_object_validates_commits() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.recreate_role();
+            assert!(fixture.commit_child(&timeline, false).is_err());
+            let error = fixture.client.connection.protocol_error().unwrap();
+            assert_eq!(error.object_id, fixture.role.id().protocol_id());
+            assert_eq!(
+                error.code,
+                wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint as u32
+            );
+        }
+
+        #[test]
+        fn recreated_sync_object_captures_committed_identity() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.recreate_role();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.parent.commit();
+            fixture.roundtrip().unwrap();
+            with_states(&fixture.server_child, |states| {
+                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+                assert!(matches!(&cached.current().buffer,
+                    BufferReleaseOwnership::Committed(buffer) if buffer == &fixture.server_buffer));
+            });
+        }
+
+        #[test]
+        fn cached_release_survives_sync_object_destruction() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            fixture.child.destroy();
+            fixture.roundtrip().unwrap();
+            assert!(!fixture.server_child.is_alive()); // retain dead handle through assertion
+            assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+        }
+
+        #[test]
+        fn sync_object_destruction_discards_pending_points() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            let rendered = Buffer::with_explicit(
+                fixture.server_buffer.clone(),
+                point(&timeline, 1),
+                point(&timeline, 2),
+            );
+            fixture.set_pending_points(&timeline, true);
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            drop(rendered);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+        }
     }
 }

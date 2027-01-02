@@ -26,6 +26,7 @@ use zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1 as Frame;
 struct Heard {
     shm: Option<(wl_shm::Format, u32, u32, u32)>,
     dmabuf: Option<(u32, u32, u32)>,
+    modifiers: Vec<(u32, u64)>,
     buffer_done: bool,
     damage: Vec<(u32, u32, u32, u32)>,
     ready: bool,
@@ -72,7 +73,9 @@ impl Copier {
         let shm = globals.bind(&qh, 1..=1, ()).unwrap();
         let output = globals.bind(&qh, 1..=4, ()).unwrap();
         let manager = globals.bind(&qh, 3..=3, ()).expect("wlr-screencopy 3");
-        let dmabuf = globals.bind(&qh, 3..=4, ()).ok();
+        // Version 3 reports modifiers directly. This fixture does not use
+        // the version 4 feedback object.
+        let dmabuf = globals.bind(&qh, 3..=3, ()).ok();
         let mut heard = Heard::default();
         queue.roundtrip(&mut heard).unwrap();
         Copier { conn, queue, qh, heard, shm, output, manager, dmabuf, target: None }
@@ -256,12 +259,19 @@ fn dmabuf_copies_under_gles() {
     let frame = copier.frame(None);
     let (fourcc, w, h) = copier.heard.dmabuf.expect("a dmabuf offer under GLES");
     assert_eq!((w, h), (1280, 800));
+    if !copier.heard.modifiers.contains(&(fourcc, 0)) {
+        eprintln!("no linear DMA-BUF modifier for {fourcc:#x}: skipping CPU-mapped capture");
+        return;
+    }
     let file = std::fs::OpenOptions::new().read(true).write(true).open(&node).unwrap();
     let device = gbm::Device::new(file).unwrap();
     let format = gbm::Format::try_from(fourcc).unwrap();
-    let bo = device
-        .create_buffer_object::<()>(w, h, format, gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR)
-        .unwrap();
+    let usage = gbm::BufferObjectFlags::RENDERING | gbm::BufferObjectFlags::LINEAR;
+    if !device.is_format_supported(format, usage) {
+        eprintln!("linear {format:?} rendering buffers are unavailable: skipping CPU-mapped DMA-BUF capture");
+        return;
+    }
+    let bo = device.create_buffer_object::<()>(w, h, format, usage).unwrap();
     let params = copier.dmabuf.as_ref().expect("linux-dmabuf").create_params(&copier.qh, ());
     let modifier: u64 = bo.modifier().into();
     params.add(
@@ -329,6 +339,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Heard {
     }
 }
 
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, ()> for Heard {
+    fn event(
+        heard: &mut Self,
+        _: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        event: zwp_linux_dmabuf_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_linux_dmabuf_v1::Event::Modifier { format, modifier_hi, modifier_lo } = event {
+            heard.modifiers.push((format, (u64::from(modifier_hi) << 32) | u64::from(modifier_lo)));
+        }
+    }
+}
+
 macro_rules! ignore {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for Heard {
@@ -342,6 +367,5 @@ ignore!(
     wl_buffer::WlBuffer,
     wl_output::WlOutput,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
-    zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
     zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1
 );

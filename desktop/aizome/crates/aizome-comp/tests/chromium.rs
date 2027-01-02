@@ -267,8 +267,7 @@ fn valid_activation_marks_urgent_instead_of_stealing_prompt_focus() {
     // Token was valid ("activation granted"), yet because gcr-prompter holds
     // focus, Chromium is marked urgent instead of stealing keyboard focus.
     c.wait_windows("chromium marked urgent while prompt keeps focus", |ws| {
-        ws.iter().any(|w| w.id == cw.id && w.urgent && !w.focused)
-            && ws.iter().any(|w| w.id == pw.id && w.focused)
+        ws.iter().any(|w| w.id == cw.id && w.urgent && !w.focused) && ws.iter().any(|w| w.id == pw.id && w.focused)
     });
     assert!(c.log_text().contains("activation granted"), "expected valid token path:\n{}", c.log_text());
     assert!(prompt.seen().keyboard_focus, "gcr-prompter kept Wayland keyboard focus");
