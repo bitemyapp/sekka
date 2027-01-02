@@ -27,7 +27,7 @@ Rust 1.90 for `aizome-typestate`.
 
 The first import commit contains the published crate. Start a review
 after the subsequent whitespace-only normalization and typestate import.
-The local behavior changes are concentrated in three places.
+The local behavior changes are concentrated in these areas.
 
 - [SHM usage](src/wayland/shm/usage.rs) keeps one machine on each
   Wayland resource. Only the reading state carries a count, which is

@@ -1,5 +1,168 @@
 # SHM buffer release costs in Aizome
 
+## Final review-fix comparison
+
+After the leaf-traversal fast path, production source `af4dd3b8` was
+compared with the same bin-only main (`ede121c1`) and PR #600 (`a8c13206`)
+builds. The [72 observations](data/shm/review-final.tsv) ran on 2 January
+2027 UTC in all six build orders, with the same immutable main animation
+client, separate protocol-driver target and four physical cores. All three
+measured images were freshly copied with reflink disabled. Coordinated
+builds and tests were paused; their
+[SMT siblings](data/shm/review-final-cpu.tsv) averaged 0.04% busy.
+
+The [identities](data/shm/review-final-identities.tsv) and
+[run record](data/shm/review-final-run.txt) distinguish measured production
+from the later evidence/documentation commit. All measured/client/driver
+hashes and source content stayed unchanged. The initial comparison and
+mapping investigation remain below. Each figure is a median of six trials;
+parentheses give ranges. CPU includes all threads. Memory is PSS in MiB;
+SHM is the two processes' combined shared-memory PSS.
+
+### Final fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 59.2 | 852 (848–855) | 493 | 252.0 (252.0–252.0) | 17.8 | 19.8 |
+| GLES | #600 | 59.2 | 850 (845–866) | 495 | 251.7 (251.5–251.7) | 17.8 | 19.8 |
+| GLES | final fixes | 59.2 | 854 (839–868) | 496 | 251.9 (251.5–252.2) | 17.8 | 19.8 |
+| Pixman | main | 57.0 | 925 (923–929) | 1800 | 82.1 (81.9–82.2) | 27.8 | 39.6 |
+| Pixman | #600 | 57.0 | 925 (914–934) | 1798 | 81.8 (81.6–81.9) | 27.8 | 39.6 |
+| Pixman | final fixes | 57.0 | 927 (921–937) | 1800 | 81.9 (81.9–82.1) | 27.6 | 39.6 |
+
+Fullscreen compositor CPU medians were within 0.5% of both baselines
+on each renderer, with overlapping observed ranges. GLES was 0.3% above
+main and 0.5% above #600; Pixman was 0.2% and 0.3% above respectively.
+All frame-rate medians rounded to 59.2 frames/s on GLES and 57.0 on
+Pixman. SHM stayed at one 19.8 MiB image on GLES and two on Pixman.
+The initial small Pixman CPU regression did not repeat with disjoint
+ranges in this comparison.
+
+### Final shared buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 262,144 | 9.27 (9.19–9.35) | 0.83 | 218.1 (217.9–219.1) | 16.1 | 234.3 |
+| GLES | #600 | 262,144 | 9.60 (9.53–9.77) | 0.83 | 217.7 (217.3–218.7) | 16.2 | 233.8 |
+| GLES | final fixes | 2,048 | 8.91 (8.87–8.95) | 0.58 | 219.0 (218.3–222.3) | 16.1 | 235.1 |
+| Pixman | main | 0 | 2.36 (2.35–2.37) | 0.45 | 58.9 (58.7–59.0) | 16.1 | 75.0 |
+| Pixman | #600 | 0 | 2.51 (2.34–2.93) | 0.48 | 58.5 (58.5–58.6) | 16.1 | 74.6 |
+| Pixman | final fixes | 0 | 2.09 (2.07–2.10) | 0.45 | 58.9 (58.8–58.9) | 16.2 | 75.0 |
+
+Median compositor CPU per child fell 3.9% from main and 7.1% from #600
+on GLES, and 11.6% and 16.9% respectively on Pixman. The highest final
+value was below both baselines' lowest on each renderer. The #600 Pixman
+range was wider, at 2.34–2.93 µs/child. GLES emitted one release per batch
+of 128 uses, against 128 on both baselines; Pixman still needed the buffer
+at timing's end and emitted none.
+
+Each trial measured 262,144 child commits. Median rendered frames were
+137 for all three on GLES; on Pixman they were 41 for main, 43.5 for #600
+and 37 for the final fixes. CPU includes redraws, parent commits and
+dispatch, so this does not isolate release accounting alone.
+
+The largest median combined-PSS increase was GLES shared: 0.85 MiB over
+main and 1.27 MiB over #600, with total PSS ranging from 234.36 to
+238.41 MiB. Other configurations' combined medians differed from either
+baseline by at most 0.40 MiB. We summed each trial's two processes before
+taking medians. These resident snapshots include library and device
+mappings. The initial follow-up below locates variation in that separate
+capture set; it does not assign a cause to this run's uncaptured mappings.
+Peak memory, VRAM, position-request costs and explicit-sync GPU-buffer
+bookkeeping need separate measurements.
+
+## Initial review-fix comparison
+
+Before the leaf-traversal fast path, the review fixes at `ffce3aab` were
+compared with main (`ede121c1`) and PR #600 (`a8c13206`) on 2 January
+2027 UTC. All three were rebuilt with the same optimized, bin-only
+production command. The protocol driver and immutable main animation
+client used separate targets. Fresh byte-for-byte copies of each
+compositor and its two libraries controlled library page residency.
+
+The [72 observations](data/shm/review-initial.tsv) cover all six build
+orders on the same four physical cores. Their
+[SMT siblings](data/shm/review-initial-cpu.tsv) averaged 0.03% busy.
+The [identities](data/shm/review-initial-identities.tsv) and
+[run record](data/shm/review-initial-run.txt) identify the source,
+clients and measured files. All measured/driver hashes and source content
+were unchanged after timing. Each figure is a median of six trials;
+parentheses give the range. CPU includes all threads and memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Initial fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 59.2 | 852 (837–863) | 495 | 252.2 (251.8–252.3) | 17.9 | 19.8 |
+| GLES | #600 | 59.2 | 859 (848–862) | 499 | 251.7 (251.5–251.7) | 17.8 | 19.8 |
+| GLES | initial fixes | 59.2 | 855 (844–863) | 498 | 251.7 (251.5–251.9) | 17.6 | 19.8 |
+| Pixman | main | 57.0 | 921 (918–925) | 1802 | 82.2 (82.1–82.3) | 27.7 | 39.6 |
+| Pixman | #600 | 56.7 | 929 (912–935) | 1810 | 81.7 (81.6–81.8) | 27.6 | 39.6 |
+| Pixman | initial fixes | 56.7 | 934 (926–940) | 1817 | 81.7 (81.5–81.9) | 27.7 | 39.6 |
+
+GLES compositor CPU was 0.4% above main and 0.4% below #600, with
+overlapping ranges. Pixman was 1.4% above main and 0.5% above #600.
+Its lowest observed CPU time was above main's highest, while its range
+overlapped #600's. This was a small fullscreen CPU regression against main.
+Main rendered a median of 228 Pixman frames in four seconds, against 227
+for both #600 and the initial fixes: 57.0 versus 56.7 frames/s.
+
+### Initial shared buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | main | 262,144 | 9.25 (9.17–9.64) | 0.83 | 217.9 (217.8–219.0) | 16.1 | 234.0 |
+| GLES | #600 | 262,144 | 9.57 (9.53–9.62) | 0.83 | 217.8 (217.5–218.0) | 16.2 | 233.9 |
+| GLES | initial fixes | 2,048 | 8.92 (8.88–9.66) | 0.59 | 220.2 (218.3–221.7) | 16.1 | 236.3 |
+| Pixman | main | 0 | 2.37 (2.35–2.37) | 0.45 | 58.9 (58.9–59.0) | 16.1 | 75.0 |
+| Pixman | #600 | 0 | 2.34 (2.33–2.36) | 0.45 | 58.4 (58.3–58.5) | 16.2 | 74.6 |
+| Pixman | initial fixes | 0 | 2.10 (2.10–2.11) | 0.45 | 58.7 (58.6–58.8) | 16.2 | 74.9 |
+
+Median compositor CPU per child commit fell 3.6% from main and 6.8%
+from #600 on GLES, with overlapping ranges. On Pixman it fell 11.3%
+and 10.2% respectively; the highest initial-fix value was below both
+baselines' lowest values. GLES emitted one release per batch of 128 uses,
+against 128 on the baselines. Pixman still needed the buffer at timing's end.
+
+Each trial measured 262,144 child commits. GLES rendered a median of
+137 frames on all three builds; Pixman rendered 41 on both baselines
+and 37 with the initial fixes. CPU includes redraws, parent commits and
+dispatch, so this cannot isolate release accounting alone.
+
+The largest memory increase was GLES shared: median combined PSS rose
+2.27 MiB over main and 2.37 MiB over #600, with total PSS ranging from
+234.44 to 237.77 MiB. In the other three configurations, median combined
+PSS differed from either baseline by between 0.61 MiB less and 0.25 MiB
+more. We summed the two processes before taking each median. These
+resident snapshots include library pages; peak memory, VRAM, position
+request costs and explicit-sync GPU-buffer bookkeeping need separate measurements.
+
+### Matched mapping captures for the initial memory increase
+
+We repeated the initial GLES workload in all six build orders with
+[18 matched mapping captures](data/shm/review-initial-mappings.md).
+The ordinary post-timing PSS exactly matched the frozen rollup in all
+36 process snapshots. The initial build's median combined PSS was then
+0.240 MiB above main and 0.627 MiB above #600, so the original median
+increase did not repeat at the same size. Anonymous and heap medians
+were slightly below both baselines; unnamed anonymous PSS was identical
+across all 18 compositors.
+
+The variable region was the `/dev/nvidiactl` device mapping. Its PSS was
+24,592 KiB in every baseline capture, 25,104 KiB in four initial captures,
+and 28,688 KiB in initial rounds 4 and 6. Those two high captures had
+exactly 3,584 KiB more RSS, PSS and private dirty pages than the other
+initial captures. NVIDIA ELF library pages were essentially constant.
+This locates the repeated device-mapping variation, without identifying
+the compositor operation that caused it. The original six initial
+snapshots had three lower and three higher values, with high rounds
+2, 3 and 4; they lacked smaps, so this follow-up cannot prove their
+allocation cause retrospectively. The linked record retains per-trial
+categories, sample-to-freeze deltas, raw-capture hashes and instrumentation.
+
+## Earlier production comparison
+
 We compared main (`ede121c1`), PR #600 (`a8c13206`) and the in-tree
 Smithay fork after the blocker cleanup and FIFO fix (`7316f580`).
 For these [72 observations](data/shm/final.tsv), we used byte-for-byte
@@ -13,7 +176,9 @@ Each figure is a median of six trials. Parentheses give the range.
 CPU time includes all threads. Memory is proportional set size (PSS)
 in MiB. SHM is the shared-memory portion of the two processes combined.
 
-## Fullscreen animation on the final build
+<a id="fullscreen-animation-on-the-final-build"></a>
+
+### Fullscreen animation on the earlier `7316f580` build
 
 | Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -30,7 +195,7 @@ The ranges overlap. On each renderer the three median frame rates
 agree to one decimal place. The SHM footprint stayed at one image on
 GLES and two on Pixman.
 
-## One SHM buffer on 128 synchronized children
+### One SHM buffer on 128 synchronized children
 
 | Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -163,15 +328,18 @@ original 4–5 MiB difference to release bookkeeping.
 
 ## Method
 
-Measured on 1 January 2027 on an AMD Threadripper PRO 9985WX, Linux
+The earlier comparisons were measured on 1 January 2027, and the review
+repeats on 2 January 2027 UTC, on an AMD Threadripper PRO 9985WX, Linux
 7.3.1, Rust 1.100.1 and Pixman 0.46.4. GLES used the NVIDIA RTX PRO
 6000 Blackwell Max-Q on `/dev/dri/renderD128` with driver 615.78.08.
 All runs used Linux CPUs 24, 27, 29 and 31, four physical cores on one
-L3 cache with amd-pstate-epp set to balance_performance. Unrelated Nix
-builds and VMs shared the host. For `b7d6ee67` the four SMT siblings
+L3 cache with amd-pstate-epp set to balance_performance. In the earlier
+comparisons, unrelated Nix builds and VMs shared the host. For `b7d6ee67` the four SMT siblings
 averaged 10.3% busy in the [original run](data/shm/cpu.tsv) and 13.8%
 in the [repeat](data/shm/copies-cpu.tsv). The [final run](data/shm/final-cpu.tsv)
-was quieter at 0.6%. These files give changes in the first eight CPU
+was quieter at 0.6%. The review [initial](data/shm/review-initial-cpu.tsv)
+and [final](data/shm/review-final-cpu.tsv) runs averaged 0.03% and 0.04%,
+with coordinated builds and tests paused. These files give changes in the first eight CPU
 counters from `/proc/stat` across each run. Busy excludes idle and I/O
 wait.
 
@@ -209,6 +377,11 @@ memory. Peak allocations, VRAM, scanout and multi-GPU rendering are
 outside this measurement.
 
 ## Reproducing
+
+The review [initial](data/shm/review-initial-run.txt) and
+[final](data/shm/review-final-run.txt) records give matching bin-only build
+commands, separate driver/client targets and artifact identities. The block
+below reproduces the earlier comparisons.
 
 Use Bash in the root `nix develop .#aizome` shell with all four commits
 fetched. The block builds main (`ede121c1`) and PR #600 (`a8c13206`)

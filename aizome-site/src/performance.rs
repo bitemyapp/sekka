@@ -1,8 +1,9 @@
 //! /performance/: why Aizome is fast, and how it compares, with the
 //! measurements behind it. Every number here comes from docs/performance/
 //! (its README, design.md, desktops.md, terminals.md, media.md, pdf.md, the
-//! why-*.md analyses, pdf-verdicts.md and their data/), measured on one
-//! desktop on 2 November 2026, with idle-update follow-ups on 6–7 November.
+//! why-*.md analyses, pdf-verdicts.md, shm.md and their data/). Most were
+//! measured on one desktop in November 2026; the SHM comparison was
+//! repeated on a second workstation on 2 January 2027 UTC.
 //! When those records change, change this with them.
 
 use crate::chart::{Bar, Chart, label_width, other, ours};
@@ -243,6 +244,39 @@ fn compositor() -> String {
     )
 }
 
+fn shm_buffers() -> String {
+    let gles = [
+        other("main", 9.27, "ede121c1; range 9.19–9.35 µs/child; 262,144 releases"),
+        other("Earlier fix", 9.60, "a8c13206; range 9.53–9.77 µs/child; 262,144 releases"),
+        ours("Review fixes", 8.91, "af4dd3b8; range 8.87–8.95 µs/child; 2,048 releases"),
+    ];
+    let pixman = [
+        other("main", 2.36, "range 2.35–2.37 µs/child; buffer still in use at timing's end"),
+        other("Earlier fix", 2.51, "range 2.34–2.93 µs/child; buffer still in use at timing's end"),
+        ours("Review fixes", 2.09, "range 2.07–2.10 µs/child; buffer still in use at timing's end"),
+    ];
+    format!(
+        r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
+<p>On 2 January 2027 UTC we compared main, an earlier release-accounting change and the reviewed implementation at <code>af4dd3b8</code>. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with the review fixes, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
+<div class="charts">{gles}{pixman}</div>
+<p>Median compositor CPU per child fell 3.9% against main and 7.1% against the earlier fix on GLES, and 11.6% and 16.9% on Pixman. The highest reviewed-build observation was below either baseline's lowest on both renderers. This includes parent commits, dispatch and redraws: Pixman drew a median of 37 frames during the reviewed build's interval, against 41 and 43.5 on the baselines, so the measurement cannot isolate release accounting alone.</p>
+<p>In the fullscreen SHM animation, compositor CPU medians were within 0.5% of both baselines, with overlapping ranges. All frame-rate medians rounded to 59.2 frames/s on GLES and 57.0 on Pixman. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
+<tr><th scope="row">main</th><td>269.8</td><td>109.8</td><td>234.3</td><td>75.0</td></tr>
+<tr><th scope="row">Earlier fix</th><td>269.4</td><td>109.5</td><td>233.8</td><td>74.6</td></tr>
+<tr class="ours"><th scope="row">Review fixes</th><td>269.7</td><td>109.5</td><td>235.1</td><td>75.0</td></tr>
+</tbody></table></div>
+<p>The largest median memory increase was GLES shared: 0.85 MiB over main and 1.27 MiB over the earlier fix. An initial run had a larger gap; a separate matched follow-up found variable resident pages in <code>/dev/nvidiactl</code>, without proving which compositor operation caused them. Peak memory, VRAM and explicit-sync GPU-buffer costs need separate measurements. {doc} {earlier}</p>
+<p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with common clients and matching optimized bin-only builds. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop.</p>"#,
+        gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 2, &gles,
+            "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."),
+        pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 2, &pixman,
+            "The earlier fix varied from 2.34 to 2.93 µs/child. Rendered frame counts also differed."),
+        doc = doc("shm.md#final-review-fix-comparison", "Full results, identities and reproduction commands."),
+        earlier = doc("shm.md#initial-review-fix-comparison", "Initial results and matched mapping captures."),
+    )
+}
+
 fn budget() -> String {
     let rows = [
         ("Toggle a switch", "0.050", "0.050", "0.23", "6 Nov"),
@@ -479,7 +513,7 @@ pub fn page(_site: &Site) -> Result<Page> {
     let mut b = head(
         "Performance",
         &format!(
-            r#"<p class="eyebrow">Performance</p><h1>Fast because it does less.</h1><p class="lead">Aizome only redraws what has changed, and its apps draw on the CPU into memory they share with the compositor, without starting OpenGL or Vulkan. An idle desktop draws only a few frames a minute, and every part of the desktop has a budget of 4 ms to turn an event into a frame. This page has the measurements behind all that, taken on one desktop on 2 November 2026, with idle and update measurements refreshed on 6–7 November, comparing Aizome with GNOME, KDE Plasma and other programs people often use alongside it, including where Aizome loses. Each section links to its full write-up, with the raw data and how to repeat the test.</p>{tiles}"#,
+            r#"<p class="eyebrow">Performance</p><h1>Fast because it does less.</h1><p class="lead">Aizome only redraws what has changed, and its apps draw on the CPU into memory they share with the compositor, without starting OpenGL or Vulkan. An idle desktop draws only a few frames a minute, and every part of the desktop has a budget of 4 ms to turn an event into a frame. This page has the measurements behind all that, mostly taken on one desktop in November 2026, with the SHM comparison repeated on a second workstation on 2 January 2027 UTC, comparing Aizome with GNOME, KDE Plasma and other programs people often use alongside it, including where Aizome loses. Each section links to its full write-up, with the raw data and how to repeat the test.</p>{tiles}"#,
             tiles = stats(&[
                 ("19 ms", r##"for an Aizome app's window to appear, with its content following, where GNOME's and KDE's apps took 66–201 ms as Sekka sets them up (<a href="#apps">apps</a>)"##),
                 ("+221 MiB", r##"of RAM for the whole desktop in a small VM, against +567 for GNOME and +875 for Plasma as Sekka sets them up (<a href="#desktops">desktops</a>)"##),
@@ -494,6 +528,7 @@ pub fn page(_site: &Site) -> Result<Page> {
     b += &win("apps", "Apps", "", &apps());
     b += &win("idle", "An idle desktop", "", &idle());
     b += &win("compositor", "The compositor's frames", "", &compositor());
+    b += &win("shm", "Shared-memory buffers", "", &shm_buffers());
     b += &win("budget", "The 4 ms budget", "", &budget());
     b += &win("updates", "Less work per update", "", &updates());
     b += &win("terminals", "Terminals", "", &terminals());
@@ -506,12 +541,13 @@ pub fn page(_site: &Site) -> Result<Page> {
         "How it was measured",
         "",
         &format!(
-            r#"<div class="cols"><p>Everything was measured on one machine, an AMD Ryzen 7 9800X3D (8 cores, 16 threads) with 62 GiB of RAM, its built-in Radeon graphics, and an NVIDIA RTX 5090 driving a 3840 × 2160 display, running Sekka on Linux 7.3. Every program we compared came from Sekka's own Nixpkgs, at the same versions a Sekka install would get, except Ghostty's main branch, which we built. Each ran with Sekka's default settings unless a section says otherwise.</p><p>Measurements ran one at a time under a benchmark lock; the 6 November latency rerun had unrelated background jobs, which were stopped for the 7 November energy measurements. Programs took turns, with warm-up or settling before measurement, and the figures shown are medians. A desktop has no battery to measure, so power came from the CPU socket's own sensor (PPT, which covers the cores, the Radeon graphics and the I/O die), cross-checked against its RAPL energy counter. The 7 November idle runs read RAPL only at the interval boundaries, without adding a polling loop.</p></div>
-<p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen, and they all come from a single machine. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
+            r#"<div class="cols"><p>The November comparisons were measured on one machine, an AMD Ryzen 7 9800X3D (8 cores, 16 threads) with 62 GiB of RAM, its built-in Radeon graphics, and an NVIDIA RTX 5090 driving a 3840 × 2160 display, running Sekka on Linux 7.3. Every program we compared came from Sekka's own Nixpkgs, at the same versions a Sekka install would get, except Ghostty's main branch, which we built. Each ran with Sekka's default settings unless a section says otherwise.</p><p>Measurements ran one at a time under a benchmark lock; the 6 November latency rerun had unrelated background jobs, which were stopped for the 7 November energy measurements. Programs took turns, with warm-up or settling before measurement, and the figures shown are medians. A desktop has no battery to measure, so power came from the CPU socket's own sensor (PPT, which covers the cores, the Radeon graphics and the I/O die), cross-checked against its RAPL energy counter. The 7 November idle runs read RAPL only at the interval boundaries, without adding a polling loop.</p></div>
+<p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen. The SHM comparison used the second workstation described above. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
 <details class="chart-table"><summary>Versions of everything measured</summary><div class="table-wrap"><table class="numbers versions"><thead><tr><th scope="col">Software</th><th scope="col">Version</th></tr></thead><tbody>
 <tr><th scope="row">Aizome (compositor, shell and apps, including Hotaru, Utsushi and Shiori)</th><td>0.1.0, Sekka d7ecbac (2 Nov); idle/update reruns 2711942e → 553dc6af (6–7 Nov)</td></tr>
+<tr><th scope="row">SHM buffer comparison</th><td>af4dd3b8 (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
 <tr><th scope="row">Shiori's renderer, hayro (Aizome's fork), and upstream hayro</th><td>a2e9e62b, 04a801de</td></tr>
-<tr><th scope="row">Sekka's Nixpkgs, where everything else comes from</th><td>26.11 (1c89083)</td></tr>
+<tr><th scope="row">Sekka's Nixpkgs, November comparisons</th><td>26.11 (1c89083)</td></tr>
 <tr><th scope="row">Linux, systemd</th><td>7.3.0 (2 Nov), 7.3.1 (6–7 Nov); systemd 262</td></tr>
 <tr><th scope="row">Mesa (Radeon), NVIDIA driver</th><td>26.2.6, 615.78.08</td></tr>
 <tr><th scope="row">GNOME Shell, Mutter, GDM</th><td>50.4, 50.5, 50.2</td></tr>

@@ -1,0 +1,97 @@
+Final review-fix comparison, 2 January 2027 UTC
+Production source: af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0
+Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+The later evidence/documentation commit is distinct from measured production.
+
+All builds/tests/measurements ran through ssh wx-workstation in the root
+flake's Aizome shell, reusing /tmp/sekka-shm.9NoR3ccU/env from its dev sibling.
+RUSTFLAGS='-C link-arg=-fuse-ld=mold'. Workspace release profile: opt-level 3,
+no LTO, four codegen units, line-tables-only debug information.
+
+Sources were extracted with git archive REV | tar -xf - -C SOURCE.
+All three production images used the SAME bin-only command in SEPARATE targets:
+  cargo build --locked --release -j 24 \
+    --manifest-path SOURCE/desktop/aizome/Cargo.toml \
+    --target-dir PRODUCTION_TARGET -p aizome-comp --bin aizome
+Targets under /tmp/sekka-604-perf.UHAMincb:
+  main-production-target, pr600-production-target, production-target.
+Baseline targets were independent copies seeded with the completed production
+cache; Cargo rebuilt their own path crates and upstream Smithay from their
+locked source trees. Every measured file was then copied independently.
+
+Common driver from af4dd3b8, kept separate from production:
+  cargo test --locked --release -j 24 \
+    --manifest-path desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/driver-target \
+    -p aizome-comp --test protocols --no-run
+Common main animation client, in another separate target:
+  cargo build --locked --release -j 24 \
+    --manifest-path /tmp/sekka-shm.9NoR3ccU/bench/main/desktop/aizome/Cargo.toml \
+    --target-dir /tmp/sekka-604-perf.UHAMincb/main-client-target \
+    -p aizome-comp --example sidestep_client
+Its existing source tree matched all 5,552 regular files/symlinks in the full
+ede121c1 archive with zero mismatches. The same immutable client served every build.
+
+All three measured images were freshly copied together, each from its own
+production release directory, with:
+  cp --remove-destination --reflink=never \
+    RELEASE/{aizome,libaizome_comp_core.so,libaizome_comp_logic.so} COMPARE/
+The client was copied likewise to compare-main/examples/sidestep_client.
+The test helper prefixes the selected image directory to LD_LIBRARY_PATH
+before inherited Cargo paths, selecting that image's own core/logic.
+
+review-final-identities.tsv records 17 identities: measured binaries/libraries,
+common client, common driver and its libraries, source archives, and the
+Aizome regular-file content manifest. Recreate that manifest in an extracted
+production source tree with:
+  find desktop/aizome -type f -print0 | sort -z | xargs -0 sha256sum
+All 13 measured/client/driver ELF hashes were unchanged after timing, and the
+source content manifest still matched byte for byte. The initial raw 72 rows remain in review-initial.tsv; final observations
+are review-final.tsv. Baseline production artifacts and the immutable main
+client were reused unchanged; the final successor and separate driver were
+rebuilt from af4dd3b8 before all three images were freshly copied.
+
+Actual measurement command, from source-final in the dev shell:
+  tests/performance/lock-measure /tmp/sekka-604-perf.UHAMincb/measure.sh
+The invoked script follows. The lock covered both CPU snapshots and all six
+balanced orders. Other coordinated workstation builds/tests were paused.
+#!/usr/bin/env bash
+set -euo pipefail
+perf=/tmp/sekka-604-perf.UHAMincb
+cd "$perf/source-final"
+export SHM_BENCH_TARGET="$perf/driver-target"
+export CARGO_BUILD_JOBS=24
+date -u +%FT%TZ > "$perf/started-utc.txt"
+cat /proc/stat > "$perf/cpu-before.txt"
+taskset --cpu-list '24,27,29,31' tests/performance/shm/run.sh "$perf/compare-main" "$perf/compare-pr600" "$perf/compare-successor" > "$perf/review-fixes.tsv" 2> "$perf/measure.log"
+cat /proc/stat > "$perf/cpu-after.txt"
+date -u +%FT%TZ > "$perf/finished-utc.txt"
+
+UTC interval:
+2027-01-02T03:50:08Z
+2027-01-02T03:54:31Z
+
+Environment and topology:
+production_revision=af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0
+main_revision=ede121c1
+pr600_revision=a8c13206
+source_root=/tmp/sekka-604-perf.UHAMincb/source-final
+production_target=/tmp/sekka-604-perf.UHAMincb/production-target
+driver_target=/tmp/sekka-604-perf.UHAMincb/driver-target
+client_target=/tmp/sekka-604-perf.UHAMincb/main-client-target
+cpu_affinity=24,27,29,31
+Linux 7.3.1
+rustc 1.100.1 (20ddd0171 2026-11-25) (built from a source tarball)
+cargo 1.100.0 (3acc79c0c 2026-11-05)
+0.46.4
+Model name:                              AMD Ryzen Threadripper PRO 9985WX 64-Cores
+NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition, 615.78.08
+cpu24 siblings=24,88
+cpu27 siblings=27,91
+cpu29 siblings=29,93
+cpu31 siblings=31,95
+cpu24 energy_performance_preference=balance_performance
+cpu27 energy_performance_preference=balance_performance
+cpu29 energy_performance_preference=balance_performance
+cpu31 energy_performance_preference=balance_performance
