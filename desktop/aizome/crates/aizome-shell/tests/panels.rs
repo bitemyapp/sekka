@@ -64,7 +64,23 @@ fn fixture() -> aizome_shell::systray::glue::Fixture {
     f.insert(
         TrayWidget::Display,
         Panel::Display(DisplayPanel {
-            backlights: vec![("intel_backlight".into(), 0.7)],
+            monitors: vec![
+                BrightnessMonitor {
+                    id: "DP-1".into(),
+                    name: "Q27G2SG4".into(),
+                    detail: "DP-1 · Main".into(),
+                    level: 0.5,
+                    builtin: false,
+                },
+                BrightnessMonitor {
+                    id: "DP-3".into(),
+                    name: "2250W".into(),
+                    detail: "DP-3".into(),
+                    level: 0.0,
+                    builtin: false,
+                },
+            ],
+            linked: false,
             theme: 0,
             size: 1,
             night_light: Some(false),
@@ -332,6 +348,60 @@ fn the_clock_lists_whats_next_and_the_world_clocks() {
     // An event opens Koyomi at its day (the panel makes way).
     h.click_text(p, "Sun 09:30 Dentist");
     assert!(h.program().panel.is_none());
+}
+
+/// Every string a panel shows: its elements' texts, and the names of
+/// controls' parts (a segmented control's options are parts, not elements).
+fn displayed(h: &aizome_kit::testing::Harness<aizome_shell::shell::Shell>, w: WindowKey) -> Vec<String> {
+    let mut out = h.texts(w);
+    for element in h.inspected(w) {
+        if let Some(parts) = element.get("parts").and_then(|p| p.as_array()) {
+            for part in parts {
+                if let Some(name) = part.get("name").and_then(|n| n.as_str()) {
+                    out.push(name.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_display_panel_shows_monitors_presets_and_link_toggle() {
+    let mut h = scene(false);
+    h.program_mut().panels_fixture = Some(fixture());
+    let p = open(&mut h, TrayWidget::Display);
+    let shown = displayed(&h, p);
+    for want in ["Q27G2SG4 50%", "2250W 0%", "0%", "25%", "50%", "100%", "Link displays", "Displays Settings…"] {
+        assert!(shown.iter().any(|t| t == want), "{want} in {shown:?}");
+    }
+    // The panel is as tall as its rows.
+    let data = h.program().panel_data(TrayWidget::Display);
+    assert_eq!(h.size(p).height, aizome_shell::systray::panels::size(&data).height);
+    // Linking keeps the panel open and flips the toggle.
+    assert!(h.click_text(p, "Link displays"));
+    assert!(h.program().brightness_linked);
+    assert_eq!(showing(&h), Some(TrayWidget::Display));
+    assert!(h.texts(p).iter().any(|t| t == "Unlink displays"), "{:?}", h.texts(p));
+
+    // Every monitor count agrees between the rows and the popup's height.
+    let monitor = |id: &str| BrightnessMonitor {
+        id: id.into(),
+        name: id.into(),
+        detail: String::new(),
+        level: 0.5,
+        builtin: false,
+    };
+    for monitors in [vec![], vec![monitor("DP-1")], vec![monitor("DP-1"), monitor("DP-3")]] {
+        h.send(Msg::Panel(PanelMsg::Close));
+        let panel =
+            Panel::Display(DisplayPanel { monitors, linked: false, theme: 0, size: 1, night_light: Some(false) });
+        h.program_mut().panels_fixture.as_mut().unwrap().insert(TrayWidget::Display, panel);
+        let p = open(&mut h, TrayWidget::Display);
+        let data = h.program().panel_data(TrayWidget::Display);
+        assert_eq!(h.size(p).height, aizome_shell::systray::panels::size(&data).height);
+        assert!(h.find(p, "Displays Settings…").is_some(), "the last row fits");
+    }
 }
 
 #[test]

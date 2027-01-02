@@ -392,6 +392,10 @@ pub struct Shell {
     pub(crate) item_icons: crate::systray::items::IconCache,
     /// What's left of the wheel over each status item, short of a step.
     pub(crate) item_wheel: HashMap<u64, aizome_kit::layout::Vec2>,
+    /// The Display panel's link toggle: adjusting one display moves them all.
+    pub brightness_linked: bool,
+    /// What's left of the wheel over each systray widget, short of a step.
+    pub(crate) tray_wheel: HashMap<TrayWidget, aizome_kit::layout::Vec2>,
     /// The processes playing sound, as last told to the compositor.
     pub(crate) audible_sent: Vec<u32>,
     pub(crate) icon_lookup: Option<aizome_sys::apps::IconLookup>,
@@ -555,6 +559,8 @@ impl Shell {
             icon_rev: 0,
             item_icons: HashMap::new(),
             item_wheel: HashMap::new(),
+            brightness_linked: false,
+            tray_wheel: HashMap::new(),
             audible_sent: Vec::new(),
             icon_lookup: None,
             desk_strip: Vec::new(),
@@ -821,6 +827,7 @@ impl Shell {
             }
             BarMsg::Item(slot, click, rect) => self.item_click(win, slot, click, rect, cx),
             BarMsg::ItemScroll(slot, delta) => self.item_scroll(slot, delta),
+            BarMsg::TrayScroll(widget, delta) => self.tray_scroll(widget, delta, cx),
             BarMsg::Hover(slot) => self.hover_title(win, slot, cx),
             BarMsg::RenameText(t) => {
                 if let Some((_, s)) = &mut self.renaming {
@@ -854,6 +861,19 @@ impl Shell {
                 cx.show_menu(win, Rect::from_origin_size(at, (1.0, 1.0)), kit, MenuStyle::at_point());
             }
             BarMsg::DeskRename(index) => self.rename_desk(index, Some(win), true, cx),
+        }
+    }
+
+    /// The wheel over a tray widget: on the Display widget, scroll up
+    /// brightens and scroll down dims.
+    pub fn tray_scroll(&mut self, widget: TrayWidget, delta: aizome_kit::layout::Vec2, cx: &mut Cx<Msg>) {
+        if widget != TrayWidget::Display {
+            return;
+        }
+        let (_, down) = crate::systray::items::wheel_steps(self.tray_wheel.entry(widget).or_default(), delta);
+        let steps = -down;
+        if steps != 0 {
+            self.step_all_brightness(steps as f32 * 0.05, cx);
         }
     }
 
@@ -2096,6 +2116,11 @@ impl Program for Shell {
     fn outputs_changed(&mut self, cx: &mut Cx<Msg>) {
         let outputs = cx.outputs();
         self.sync_screens(outputs, cx);
+        if self.opts.live
+            && let Some(ddc) = &self.sys.ddc
+        {
+            ddc.redetect();
+        }
     }
 
     fn pointer_presence(&mut self, window: WindowKey, inside: bool, cx: &mut Cx<Msg>) {

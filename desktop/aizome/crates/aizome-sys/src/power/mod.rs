@@ -16,11 +16,13 @@
 //!   logind's `Session.SetBrightness` without root.
 
 mod backlight;
+mod ddc;
 mod logind;
 mod profiles;
 mod upower;
 
 pub use backlight::{Backlight, BacklightDevice, BacklightState, MIN_STEP_FRACTION, stepped as stepped_brightness};
+pub use ddc::{DdcDevice, DdcMonitors, DdcState, stepped as stepped_ddc};
 pub(crate) use logind::session_id;
 pub use logind::{Can, Inhibition, Inhibitor, Logind, LogindState, SessionEvent};
 pub use profiles::{PowerProfiles, Profile, ProfileHold, ProfilesState};

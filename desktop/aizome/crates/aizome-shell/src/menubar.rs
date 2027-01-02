@@ -26,6 +26,8 @@ pub enum BarMsg {
     Item(u64, ItemClick, Rect),
     /// The wheel over an app's status item: which, and how far in points.
     ItemScroll(u64, Vec2),
+    /// The wheel over a systray widget: which, and how far in points.
+    TrayScroll(TrayWidget, Vec2),
     /// The pointer came over a title while a menu is open.
     Hover(Slot),
     DeskbarHover(bool),
@@ -152,7 +154,7 @@ pub struct Tray {
     pub sound: Option<(f32, bool)>,
     /// Powered, and a device connected.
     pub bluetooth: Option<(bool, bool)>,
-    /// The built-in panel's brightness 0â1.
+    /// The built-in panel's brightness 0-1, else the mean of the external monitors'.
     pub display: Option<f32>,
     /// Charge 0â100 and whether it's charging.
     pub battery: Option<(f32, bool)>,
@@ -225,6 +227,11 @@ impl NetGlyph {
 /// its panel under it when it's asked for without a press.
 pub fn tray_id(widget: TrayWidget) -> String {
     format!("tray-{}", widget.name())
+}
+
+/// The display widget's glyph: dim below half brightness, bright from half.
+pub fn display_icon(level: f32) -> Icon {
+    if level < 0.5 { Icon::SunDim } else { Icon::Sun }
 }
 
 pub fn sound_icon(volume: f32, muted: bool) -> Icon {
@@ -606,7 +613,7 @@ fn memory_meter(m: &Reading) -> Element<BarMsg> {
 /// A systray widget: its glyph (and the battery's percentage).
 fn tray_icon(widget: TrayWidget, icon: Icon, text: Option<String>, open: bool, label: String) -> Element<BarMsg> {
     let measure = text.clone();
-    drawn(0.0, HEIGHT, (icon, text.clone(), open), move |cx| {
+    let d = drawn(0.0, HEIGHT, (icon, text.clone(), open), move |cx| {
         let t = cx.theme();
         let b = cx.bounds();
         let face = Rect::new(0.0, 2.0, b.x1, HEIGHT - 3.0);
@@ -634,13 +641,10 @@ fn tray_icon(widget: TrayWidget, icon: Icon, text: Option<String>, open: bool, l
             None => 15.0,
         }
     })
-    .on_press(move |p: Press| BarMsg::Press(Slot::Tray(widget), p.rect))
+    .on_press(move |p: Press| BarMsg::Press(Slot::Tray(widget), p.rect));
+    let d = if widget == TrayWidget::Display { d.on_scroll(move |delta| BarMsg::TrayScroll(widget, delta)) } else { d };
     // Its highlight reaches 3pt past each side: repaint that too.
-    .overflow(3.0)
-    .text(label, SemanticRole::Button)
-    .key(("tray", widget))
-    .id(tray_id(widget))
-    .into()
+    d.overflow(3.0).text(label, SemanticRole::Button).key(("tray", widget)).id(tray_id(widget)).into()
 }
 
 /// The cup. For Keep Awake, while it's on: in kohaku while logind holds
@@ -988,7 +992,7 @@ fn header(model: &BarModel) -> Element<BarMsg> {
         if let Some(b) = tray.display {
             items.push(tray_icon(
                 TrayWidget::Display,
-                Icon::SunDim,
+                display_icon(b),
                 None,
                 open(TrayWidget::Display),
                 format!("Brightness {:.0}%", b * 100.0),
@@ -1220,6 +1224,10 @@ mod tests {
         assert_eq!(battery_icon(5.0, false), Icon::BatteryWarning);
         assert_eq!(battery_icon(5.0, true), Icon::BatteryCharging);
         assert_eq!(NetGlyph::Wifi(4).icon(), Icon::Wifi);
+        assert_eq!(display_icon(0.0), Icon::SunDim);
+        assert_eq!(display_icon(0.49), Icon::SunDim);
+        assert_eq!(display_icon(0.5), Icon::Sun);
+        assert_eq!(display_icon(1.0), Icon::Sun);
         assert_eq!(TrayWidget::named("battery"), Some(TrayWidget::Battery));
     }
 

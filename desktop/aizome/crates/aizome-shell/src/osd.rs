@@ -131,9 +131,52 @@ impl Shell {
         }
     }
 
+    /// The brightness keys and the Display widget's wheel: step the
+    /// built-in panel (when shown) and any DDC/CI monitors together, with
+    /// the OSD at the new level. Returns false when there's nothing to step.
+    pub fn step_all_brightness(&mut self, delta: f32, cx: &mut Cx<Msg>) -> bool {
+        if self.shows_builtin_panel() {
+            let mut value =
+                self.sys.backlight.as_ref().and_then(|b| b.snapshot().primary().map(|d| d.fraction())).unwrap_or(0.5);
+            if let Some(b) = &self.sys.backlight {
+                if b.snapshot().primary().is_some() {
+                    let _ = b.step(delta);
+                    value = b
+                        .snapshot()
+                        .primary()
+                        .map(|d| d.fraction())
+                        .unwrap_or(value)
+                        .clamp(aizome_sys::power::MIN_STEP_FRACTION, 1.0);
+                } else {
+                    value = (value + delta).clamp(0.0, 1.0);
+                }
+            }
+            if let Some(ddc) = &self.sys.ddc
+                && ddc.available()
+            {
+                let _ = ddc.step_all(delta);
+            }
+            self.show_osd(Osd { kind: OsdKind::Brightness, value, muted: false }, cx);
+            return true;
+        }
+        if let Some(ddc) = &self.sys.ddc
+            && ddc.available()
+            && let Some(value) = ddc.step_all(delta)
+        {
+            self.show_osd(Osd { kind: OsdKind::Brightness, value, muted: false }, cx);
+            return true;
+        }
+        false
+    }
+
     /// A media key from the compositor: change the value now, and show it.
     pub fn media_key(&mut self, action: &str, cx: &mut Cx<Msg>) -> bool {
         const STEP: f32 = 1.0 / SEGMENTS as f32;
+        if matches!(action, "brightness-up" | "brightness-down") {
+            let delta = if action == "brightness-up" { 0.05 } else { -0.05 };
+            self.step_all_brightness(delta, cx);
+            return true;
+        }
         let osd = match action {
             "volume-up" | "volume-down" | "mute" => {
                 let (mut v, mut m) = self
@@ -172,24 +215,6 @@ impl Shell {
                     let _ = a.toggle_microphone_mute();
                 }
                 Osd { kind: OsdKind::Microphone, value: 1.0, muted: !m }
-            }
-            "brightness-up" | "brightness-down" => {
-                // No built-in panel shows: the backlight isn't this session's.
-                if !self.shows_builtin_panel() {
-                    return true;
-                }
-                let up = action == "brightness-up";
-                let mut v = self
-                    .sys
-                    .backlight
-                    .as_ref()
-                    .and_then(|b| b.snapshot().primary().map(|d| d.fraction()))
-                    .unwrap_or(0.5);
-                if let Some(b) = &self.sys.backlight {
-                    let _ = b.step(if up { 0.05 } else { -0.05 });
-                    v = (v + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
-                }
-                Osd { kind: OsdKind::Brightness, value: v, muted: false }
             }
             "kbd-brightness-up" | "kbd-brightness-down" | "kbd-brightness" => {
                 if let Some(u) = &self.sys.upower {

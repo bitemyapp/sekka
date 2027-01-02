@@ -9,6 +9,7 @@ use aizome_sys::bluetooth::Bluetooth;
 use aizome_sys::mpris::Mpris;
 use aizome_sys::network::Network;
 use aizome_sys::power::Backlight;
+use aizome_sys::power::DdcMonitors;
 use aizome_sys::power::Logind;
 use aizome_sys::power::PowerProfiles;
 use aizome_sys::power::Upower;
@@ -26,6 +27,8 @@ pub struct Sys {
     pub bluetooth: Option<Bluetooth>,
     pub upower: Option<Upower>,
     pub backlight: Option<Backlight>,
+    /// External monitors' brightness over DDC/CI, when `ddcutil` finds any.
+    pub ddc: Option<DdcMonitors>,
     pub profiles: Option<PowerProfiles>,
     pub logind: Option<Logind>,
     pub disks: Option<aizome_sys::disks::Disks>,
@@ -50,6 +53,7 @@ impl Sys {
             bluetooth: Some(Bluetooth::new(w())),
             upower: Some(Upower::new(w())),
             backlight: Some(Backlight::new(w())),
+            ddc: Some(DdcMonitors::new(w())),
             profiles: Some(PowerProfiles::new(w())),
             logind: Some(Logind::new(w())),
             disks: Some(aizome_sys::disks::Disks::new(w())),
@@ -131,13 +135,19 @@ impl Sys {
                 t.bluetooth = Some((s.powered(), s.connected()));
             }
         }
-        if cfg.shows("display")
-            && let Some(b) = &self.backlight
-            && b.available()
-        {
-            let s = b.snapshot();
-            if let Some(d) = s.primary() {
-                t.display = Some(d.fraction());
+        if cfg.shows("display") {
+            if let Some(fraction) = self
+                .backlight
+                .as_ref()
+                .filter(|b| b.available())
+                .and_then(|b| b.snapshot().primary().map(|d| d.fraction()))
+            {
+                t.display = Some(fraction);
+            } else if let Some(m) = &self.ddc {
+                let s = m.snapshot();
+                if !s.devices.is_empty() {
+                    t.display = Some(s.devices.iter().map(|d| d.fraction()).sum::<f32>() / s.devices.len() as f32);
+                }
             }
         }
         if cfg.shows("battery")

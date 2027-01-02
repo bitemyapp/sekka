@@ -20,6 +20,12 @@ const PAD: f64 = 12.0;
 const ROW: f64 = 30.0;
 const HEAD: f64 = 36.0;
 const SEP: f64 = 9.0;
+const BRIGHTNESS_HEAD: f64 = 24.0;
+const PRESET_ROW: f64 = 34.0;
+const MONITOR_HEAD: f64 = 20.0;
+const BRIGHTNESS_SLIDER: f64 = 26.0;
+const MONITOR_GAP: f64 = 6.0;
+const BRIGHTNESS_TAIL: f64 = 4.0;
 
 /// What a panel's controls say.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +48,18 @@ pub enum PanelMsg {
     Bluetooth(bool),
     /// Connect (true) or disconnect a device, by its path.
     Device(String, bool),
-    Brightness(String, f32),
+    Brightness {
+        id: String,
+        builtin: bool,
+        level: f32,
+    },
+    BrightnessStep {
+        id: String,
+        builtin: bool,
+        delta: f32,
+    },
+    BrightnessPreset(f32),
+    BrightnessLink(bool),
     Theme(usize),
     Size(usize),
     PowerMode(String),
@@ -124,10 +141,27 @@ pub struct BtPanel {
     pub devices: Vec<BtDevice>,
 }
 
+/// One controllable display in the Display panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BrightnessMonitor {
+    /// Backlight sysfs name (`intel_backlight`) or DRM connector (`DP-1`).
+    pub id: String,
+    /// Display title (`Q27G2SG4`, `Built-in Display`).
+    pub name: String,
+    /// Subtle secondary tag beside the name (`DP-1 · Main`, `DP-1`, or empty).
+    pub detail: String,
+    /// Brightness fraction, 0.0–1.0.
+    pub level: f32,
+    /// Built-in panel backlight (floors at 1%) vs external DDC/CI monitor (0–100%).
+    pub builtin: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayPanel {
-    /// Backlights: name and level.
-    pub backlights: Vec<(String, f32)>,
+    /// Controllable displays, primary first.
+    pub monitors: Vec<BrightnessMonitor>,
+    /// When true, adjusting one display applies the same level to all displays.
+    pub linked: bool,
     /// Night, Day, Auto.
     pub theme: usize,
     /// Small, Medium, Large.
@@ -554,23 +588,207 @@ fn bluetooth(p: &BtPanel) -> Vec<Element<PanelMsg>> {
     v
 }
 
+/// The "Link" toggle beside the Brightness caption: synced or apart.
+fn link_toggle(linked: bool) -> Element<PanelMsg> {
+    drawn(0.0, 20.0, linked, move |cx| {
+        let t = cx.theme();
+        let b = cx.bounds();
+        let fg = if linked {
+            cx.canvas.fill_rect(b, t.selection());
+            aizome_kit::draw::border(cx.canvas, b, t.bevel_lo(), 1.0);
+            aizome_kit::draw::top(cx.canvas, b.inset(-1.0), aizome_kit::Color::WHITE.with_alpha(0.16), 1.0);
+            t.on_selection()
+        } else if cx.is_hovered() {
+            cx.canvas.fill_rect(b, t.hover(t.raised()));
+            aizome_kit::draw::border(cx.canvas, b, t.line2(), 1.0);
+            t.text()
+        } else {
+            aizome_kit::draw::border(cx.canvas, b, t.line2(), 1.0);
+            t.text3()
+        };
+        Icon::Link.draw(cx.canvas, Point::new(6.0, 4.0), 12.0, fg);
+        let weight = if linked { typeface::WEIGHT_SEMIBOLD } else { typeface::WEIGHT_MEDIUM };
+        let s = ui(t, 11.0, weight, fg);
+        cx.draw_text_in("Link", &s, Rect::new(22.0, 0.0, b.x1 - 6.0, 20.0), Align::Start);
+    })
+    .fit(move |cx| {
+        let t = cx.theme();
+        let weight = if linked { typeface::WEIGHT_SEMIBOLD } else { typeface::WEIGHT_MEDIUM };
+        let s = ui(t, 11.0, weight, t.text());
+        6.0 + 12.0 + 4.0 + cx.measure("Link", &s).width.ceil() + 6.0
+    })
+    .on_click(PanelMsg::BrightnessLink(!linked))
+    .text(if linked { "Unlink displays".to_owned() } else { "Link displays".to_owned() }, SemanticRole::Button)
+    .tooltip(if linked { "Unlink displays" } else { "Sync all displays" })
+    .key("brightness-link")
+    .into()
+}
+
+/// A step button beside a brightness slider; dimmed and inert at its limit.
+fn brightness_step_btn(
+    icon: Icon,
+    enabled: bool,
+    msg: PanelMsg,
+    label: String,
+    tooltip: &'static str,
+) -> Element<PanelMsg> {
+    let d = drawn(24.0, 24.0, (icon, enabled), move |cx| {
+        let t = cx.theme();
+        if enabled && cx.is_hovered() {
+            cx.canvas.fill_rect(cx.bounds(), t.hover(t.raised()));
+        }
+        icon.draw(cx.canvas, Point::new(4.0, 4.0), 16.0, if enabled { t.text2() } else { t.faint() });
+    })
+    .text(label, SemanticRole::Button)
+    .tooltip(tooltip);
+    if enabled { d.on_click(msg).into() } else { d.into() }
+}
+
 fn display(p: &DisplayPanel) -> Vec<Element<PanelMsg>> {
     let mut v = vec![head("Display", None)];
-    for (name, level) in &p.backlights {
-        let n = name.clone();
-        v.push(slider_row(Icon::SunDim, *level, move |x| PanelMsg::Brightness(n.clone(), x as f32), None));
+    if !p.monitors.is_empty() {
+        let caption = drawn(0.0, BRIGHTNESS_HEAD, "brightness-head", |cx| {
+            let t = cx.theme();
+            cx.draw_text_in("BRIGHTNESS", &look::caption(t), cx.bounds(), Align::Start);
+        })
+        .text("BRIGHTNESS", SemanticRole::Label);
+        let mut items = vec![Element::from(caption).width(aizome_kit::Length::Fill)];
+        if p.monitors.len() > 1 {
+            items.push(link_toggle(p.linked));
+        }
+        v.push(
+            aizome_kit::row(items)
+                .align(Align::Center)
+                .height(BRIGHTNESS_HEAD)
+                .padding([0.0, PAD])
+                .key("brightness-head")
+                .into(),
+        );
+
+        let stops: &[(f32, &str)] = if p.monitors.iter().all(|m| m.builtin) {
+            &[(0.01, "1%"), (0.25, "25%"), (0.50, "50%"), (1.0, "100%")]
+        } else {
+            &[(0.0, "0%"), (0.25, "25%"), (0.50, "50%"), (1.0, "100%")]
+        };
+        let selected = stops.iter().position(|(v, _)| {
+            p.monitors.iter().all(|m| {
+                let target = if m.builtin { (*v).max(aizome_sys::power::MIN_STEP_FRACTION) } else { *v };
+                (m.level - target).abs() < 0.006
+            })
+        });
+        let labels = stops.iter().map(|(_, label)| *label);
+        let values: Vec<f32> = stops.iter().map(|(v, _)| *v).collect();
+        v.push(
+            aizome_kit::container(
+                segmented(labels, selected)
+                    .on_select(move |i| PanelMsg::BrightnessPreset(values[i]))
+                    .width(aizome_kit::Length::Fill),
+            )
+            .padding([4.0, PAD, 6.0, PAD])
+            .into(),
+        );
+
+        for (idx, m) in p.monitors.iter().enumerate() {
+            if idx > 0 {
+                v.push(aizome_kit::space(MONITOR_GAP));
+            }
+            let (name, detail) = (m.name.clone(), m.detail.clone());
+            let pct = (m.level.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let header_key = m.id.clone();
+            let header = drawn(WIDTH, MONITOR_HEAD, (name.clone(), detail.clone(), pct), move |cx| {
+                let t = cx.theme();
+                let max_left = WIDTH - PAD - 46.0;
+                let name_spec = ui(t, typeface::BODY, typeface::WEIGHT_REGULAR, t.text());
+                let name_w =
+                    cx.draw_text_in(&name, &name_spec, Rect::new(PAD, 0.0, max_left, MONITOR_HEAD), Align::Start);
+                if !detail.is_empty() && PAD + name_w + 6.0 < max_left - 16.0 {
+                    let detail_spec = ui(t, typeface::SMALL, typeface::WEIGHT_REGULAR, t.text3());
+                    cx.draw_text_in(
+                        &detail,
+                        &detail_spec,
+                        Rect::new(PAD + name_w + 6.0, 0.5, max_left, MONITOR_HEAD),
+                        Align::Start,
+                    );
+                }
+                let pct_text = format!("{pct}%");
+                let pct_color = if pct == 0 { t.text3() } else { t.text2() };
+                let pct_spec = look::digits(12.0 * t.metrics.factor, typeface::WEIGHT_SEMIBOLD, pct_color);
+                cx.draw_text_in(
+                    &pct_text,
+                    &pct_spec,
+                    Rect::new(WIDTH - PAD - 44.0, 0.0, WIDTH - PAD, MONITOR_HEAD),
+                    Align::End,
+                );
+            })
+            .text(format!("{} {}%", m.name, pct), SemanticRole::Label)
+            .key(("mon-head", header_key));
+            v.push(header.into());
+
+            let range = if m.builtin {
+                aizome_kit::widgets::ValueRange::new(0.01, 1.0).unwrap()
+            } else {
+                aizome_kit::widgets::ValueRange::UNIT
+            };
+            let (slider_id, slider_builtin) = (m.id.clone(), m.builtin);
+            let control: Element<PanelMsg> = slider(m.level as f64, range)
+                .step(aizome_kit::widgets::PositiveStep::new(0.01).unwrap())
+                .on_change(move |x| PanelMsg::Brightness {
+                    id: slider_id.clone(),
+                    builtin: slider_builtin,
+                    level: x as f32,
+                })
+                .width(aizome_kit::Length::Fill)
+                .key(("mon-slider", m.id.clone()))
+                .into();
+            let floor = |d: &BrightnessMonitor| if d.builtin { aizome_sys::power::MIN_STEP_FRACTION } else { 0.0 };
+            let can_dim = if p.linked {
+                p.monitors.iter().any(|d| d.level > floor(d) + 0.005)
+            } else {
+                m.level > floor(m) + 0.005
+            };
+            let can_brighten = if p.linked { p.monitors.iter().any(|d| d.level < 0.995) } else { m.level < 0.995 };
+            let row = aizome_kit::row(vec![
+                brightness_step_btn(
+                    Icon::SunDim,
+                    can_dim,
+                    PanelMsg::BrightnessStep { id: m.id.clone(), builtin: m.builtin, delta: -0.10 },
+                    format!("Dim {}", m.name),
+                    "Decrease brightness",
+                ),
+                control,
+                brightness_step_btn(
+                    Icon::Sun,
+                    can_brighten,
+                    PanelMsg::BrightnessStep { id: m.id.clone(), builtin: m.builtin, delta: 0.10 },
+                    format!("Brighten {}", m.name),
+                    "Increase brightness",
+                ),
+            ])
+            .spacing(4.0)
+            .align(Align::Center)
+            .height(BRIGHTNESS_SLIDER)
+            .padding([0.0, PAD - 4.0])
+            .key(("mon-row", m.id.clone()));
+            v.push(row.into());
+        }
+        v.push(aizome_kit::space(BRIGHTNESS_TAIL));
+        v.push(sep());
     }
     v.push(labelled("Appearance", typeface::WEIGHT_REGULAR, None, 24.0));
     v.push(
-        aizome_kit::container(segmented(["Night", "Day", "Auto"], p.theme).on_select(PanelMsg::Theme))
-            .padding([0.0, PAD, 6.0, PAD])
-            .into(),
+        aizome_kit::container(
+            segmented(["Night", "Day", "Auto"], p.theme).on_select(PanelMsg::Theme).width(aizome_kit::Length::Fill),
+        )
+        .padding([0.0, PAD, 6.0, PAD])
+        .into(),
     );
     v.push(labelled("Size", typeface::WEIGHT_REGULAR, None, 24.0));
     v.push(
-        aizome_kit::container(segmented(["Small", "Medium", "Large"], p.size).on_select(PanelMsg::Size))
-            .padding([0.0, PAD, 6.0, PAD])
-            .into(),
+        aizome_kit::container(
+            segmented(["Small", "Medium", "Large"], p.size).on_select(PanelMsg::Size).width(aizome_kit::Length::Fill),
+        )
+        .padding([0.0, PAD, 6.0, PAD])
+        .into(),
     );
     if let Some(on) = p.night_light {
         v.push(labelled(
@@ -965,11 +1183,17 @@ pub fn height(p: &Panel) -> f64 {
         }
         Panel::Bluetooth(b) => HEAD + if b.powered { b.devices.len() as f64 * ROW } else { 0.0 } + sep + ROW,
         Panel::Display(d) => {
-            HEAD + d.backlights.len() as f64 * (ROW + 4.0)
-                + 2.0 * (24.0 + 30.0)
-                + if d.night_light.is_some() { ROW } else { 0.0 }
-                + sep
-                + ROW
+            let brightness = if d.monitors.is_empty() {
+                0.0
+            } else {
+                BRIGHTNESS_HEAD
+                    + PRESET_ROW
+                    + d.monitors.len() as f64 * (MONITOR_HEAD + BRIGHTNESS_SLIDER)
+                    + d.monitors.len().saturating_sub(1) as f64 * MONITOR_GAP
+                    + BRIGHTNESS_TAIL
+                    + sep
+            };
+            HEAD + brightness + 2.0 * (24.0 + 30.0) + if d.night_light.is_some() { ROW } else { 0.0 } + sep + ROW
         }
         Panel::Awake(a) => {
             let holders = match a.holders.len() {

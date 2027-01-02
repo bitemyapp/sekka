@@ -7,8 +7,8 @@ use aizome_kit::prelude::*;
 use aizome_kit::{MenuPlacement, WindowKind};
 
 use super::panels::{
-    self, AwakePanel, BatteryPanel, BtDevice, BtPanel, ClockPanel, DisplayPanel, NetPanel, NetRow, Panel, PanelMsg,
-    SoundPanel,
+    self, AwakePanel, BatteryPanel, BrightnessMonitor, BtDevice, BtPanel, ClockPanel, DisplayPanel, NetPanel, NetRow,
+    Panel, PanelMsg, SoundPanel,
 };
 use crate::menubar::{Slot, TrayWidget};
 use crate::shell::{Msg, Shell, Surface};
@@ -43,6 +43,9 @@ impl Shell {
             }
             if let Panel::Battery(b) = &mut p {
                 b.keep_awake = self.awake;
+            }
+            if let Panel::Display(d) = &mut p {
+                d.linked = self.brightness_linked;
             }
             return p;
         }
@@ -131,8 +134,42 @@ impl Shell {
                 if let Some(b) = &self.sys.backlight
                     && self.shows_builtin_panel()
                 {
-                    p.backlights = b.snapshot().devices.iter().map(|d| (d.name.clone(), d.fraction())).collect();
+                    let s = b.snapshot();
+                    let multi = s.devices.len() > 1;
+                    for d in &s.devices {
+                        p.monitors.push(BrightnessMonitor {
+                            id: d.name.clone(),
+                            name: "Built-in Display".to_owned(),
+                            detail: if multi { d.name.clone() } else { String::new() },
+                            level: d.fraction(),
+                            builtin: true,
+                        });
+                    }
                 }
+                let primary = self.primary().map(|s| s.name());
+                if let Some(m) = &self.sys.ddc {
+                    let mut devices = m.snapshot().devices.clone();
+                    devices.sort_by_key(|d| (primary.as_deref() != Some(d.id.as_str()), d.id.clone()));
+                    for d in devices {
+                        let name = if d.model.is_empty() { d.id.clone() } else { d.model.clone() };
+                        let is_primary = primary.as_deref() == Some(d.id.as_str());
+                        let detail = if name == d.id {
+                            if is_primary { "Main".into() } else { String::new() }
+                        } else if is_primary {
+                            format!("{} · Main", d.id)
+                        } else {
+                            d.id.clone()
+                        };
+                        p.monitors.push(BrightnessMonitor {
+                            id: d.id.clone(),
+                            name,
+                            detail,
+                            level: d.fraction(),
+                            builtin: false,
+                        });
+                    }
+                }
+                p.linked = self.brightness_linked;
                 Panel::Display(p)
             }
             TrayWidget::Awake => Panel::Awake(AwakePanel {
@@ -201,6 +238,11 @@ impl Shell {
         self.panel_ui = PanelUi::default();
         if w == TrayWidget::Clock {
             self.refresh_agenda(cx);
+        }
+        if w == TrayWidget::Display
+            && let Some(ddc) = &self.sys.ddc
+        {
+            ddc.refresh();
         }
         let data = self.panel_data(w);
         let size = panels::size(&data);
@@ -370,9 +412,79 @@ impl Shell {
                     let _ = if connect { b.connect(&path) } else { b.disconnect(&path) };
                 }
             }
-            PanelMsg::Brightness(name, v) => {
-                if let Some(b) = &sys.backlight {
-                    let _ = b.set_fraction(&name, v);
+            PanelMsg::BrightnessLink(on) => self.brightness_linked = on,
+            PanelMsg::BrightnessPreset(level) => {
+                if self.shows_builtin_panel()
+                    && let Some(b) = &sys.backlight
+                {
+                    let floor = level.max(aizome_sys::power::MIN_STEP_FRACTION);
+                    let s = b.snapshot();
+                    for d in &s.devices {
+                        let _ = b.set_fraction(&d.name, floor);
+                    }
+                }
+                if let Some(d) = &sys.ddc {
+                    d.set_all(level);
+                }
+            }
+            PanelMsg::Brightness { id, builtin, level } => {
+                if self.brightness_linked {
+                    if self.shows_builtin_panel()
+                        && let Some(b) = &sys.backlight
+                    {
+                        let floor = level.max(aizome_sys::power::MIN_STEP_FRACTION);
+                        let s = b.snapshot();
+                        for d in &s.devices {
+                            let _ = b.set_fraction(&d.name, floor);
+                        }
+                    }
+                    if let Some(d) = &sys.ddc {
+                        d.set_all(level);
+                    }
+                } else if builtin {
+                    if let Some(b) = &sys.backlight {
+                        let _ = b.set_fraction(&id, level.max(aizome_sys::power::MIN_STEP_FRACTION));
+                    }
+                } else if let Some(d) = &sys.ddc {
+                    let _ = d.set_fraction(&id, level);
+                }
+            }
+            PanelMsg::BrightnessStep { id, builtin, delta } => {
+                let target = if builtin {
+                    sys.backlight.as_ref().and_then(|b| {
+                        let s = b.snapshot();
+                        let d = s.devices.iter().find(|d| d.name == id)?;
+                        let raw = aizome_sys::power::stepped_brightness(d, delta);
+                        (d.max_brightness > 0).then(|| raw as f32 / d.max_brightness as f32)
+                    })
+                } else {
+                    sys.ddc.as_ref().and_then(|m| {
+                        let s = m.snapshot();
+                        let d = s.devices.iter().find(|d| d.id == id)?;
+                        let raw = aizome_sys::power::stepped_ddc(d, delta);
+                        (d.max_brightness > 0).then(|| raw as f32 / d.max_brightness as f32)
+                    })
+                };
+                let Some(target) = target else { return };
+                if self.brightness_linked {
+                    if self.shows_builtin_panel()
+                        && let Some(b) = &sys.backlight
+                    {
+                        let floor = target.max(aizome_sys::power::MIN_STEP_FRACTION);
+                        let s = b.snapshot();
+                        for d in &s.devices {
+                            let _ = b.set_fraction(&d.name, floor);
+                        }
+                    }
+                    if let Some(d) = &sys.ddc {
+                        d.set_all(target);
+                    }
+                } else if builtin {
+                    if let Some(b) = &sys.backlight {
+                        let _ = b.set_fraction(&id, target);
+                    }
+                } else if let Some(d) = &sys.ddc {
+                    let _ = d.set_fraction(&id, target);
                 }
             }
             PanelMsg::Theme(i) => {
