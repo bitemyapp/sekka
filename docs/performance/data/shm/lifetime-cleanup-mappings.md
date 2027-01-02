@@ -117,4 +117,7 @@ Links: [process categories](lifetime-cleanup-mappings.tsv), [selected paths](lif
 Durable raw archive SHA256:
 `c9d6e0df5e841e5ac02b57b2d21d913719e629dad954ba4332bc6a639f0d4e60  pr604-lifetime-cleanup-shm-mappings.tar.gz`
 
-Durable raw/control/source receipts and held ELF archive: /home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/final-performance/lifetime-cleanup/mapping-diagnostic
+On the capture workstation, raw/control/source receipts and the held ELF archive
+are retained at `/home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/final-performance/lifetime-cleanup/mapping-diagnostic`.
+That path records provenance; reproduction uses the linked capture and
+summarizer scripts with locally selected images.

@@ -1299,3 +1299,34 @@ fn subsurface_lookup_reports_unexpected_backend_data_without_poisoning_lock() {
     backend.set_object_data::<State>(entry.id.clone(), old).unwrap();
     assert_eq!(entry.upgrade_data().unwrap().udata.surface(), &server_child);
 }
+
+// Diagnostic control: dropping the last backend owner is allowed without
+// reentering the surface APIs whose locks traversal holds.
+#[test]
+fn traversal_observes_backend_owner_drop_between_children() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (left, _) = f.surface();
+    let (right, _) = f.surface();
+    let _left_role = f.role(&left, &parent);
+    let _right_role = f.role(&right, &parent);
+    parent.commit();
+    f.roundtrip();
+    let mut owner = Some(f);
+    let mut seen = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| {
+            seen.push(surface.clone());
+            drop(owner.take());
+        },
+        |_, _, _| true,
+    );
+    assert_eq!(
+        seen.len(),
+        2,
+        "after owner drop only the entered child and parent should be processed"
+    );
+}

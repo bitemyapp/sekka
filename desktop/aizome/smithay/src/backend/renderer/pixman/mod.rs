@@ -109,10 +109,12 @@ struct PixmanDmabufMapping {
 
 #[derive(Debug)]
 struct PixmanImageInner {
+    // Fields drop in declaration order. Destroy the raw image before releasing
+    // its SHM read or unmapping its DMA-BUF storage.
+    image: Mutex<Image<'static, 'static>>,
     #[cfg(feature = "wayland_frontend")]
     buffer: Option<crate::wayland::compositor::AttachedBuffer>,
     dmabuf: Option<PixmanDmabufMapping>,
-    image: Mutex<Image<'static, 'static>>,
     _flipped: bool, /* TODO: What about flipped textures? */
 }
 
@@ -1279,3 +1281,6 @@ impl Bind<Image<'static, 'static>> for PixmanRenderer {
         Some(RENDER_BUFFER_FORMATS.clone())
     }
 }
+
+#[cfg(test)]
+mod destruction_tests;

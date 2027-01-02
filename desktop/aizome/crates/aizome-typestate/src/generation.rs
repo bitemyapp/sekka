@@ -25,6 +25,7 @@ fn request_number(next: &AtomicU64) -> NonZeroU64 {
 /// The latest request of one kind. `K` is a marker type naming the kind, so
 /// a ticket for one kind of request can't be checked against another's
 /// generation.
+///
 /// Request numbers are process-unique, so another issuer of the same kind
 /// cannot make this issuer's ticket current. Issuers and tickets remain
 /// one 64-bit word with no allocation. Issuing uses a checked relaxed atomic
