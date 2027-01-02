@@ -1,10 +1,11 @@
 sekka.bash and prompt-init.bash in this directory adapt parts of three
-MIT-licensed projects, whose notices follow:
+MIT-licensed projects, and inputrc is copied from one of them unchanged.
+Their notices follow:
 
 - Omarchy's bash configuration, default/bash at
   https://github.com/omacom/omarchy commit
   bc3254405d59b7e902ef56164b37b4b1ba277b99: the Starship and zoxide changes,
-  the window title and the history settings.
+  the window title and the history settings, and inputrc itself.
 - omarchy-fish 1.5.0 (https://github.com/omacom-io/omarchy-fish): its
   environment, aliases and functions.
 - fzf.fish (https://github.com/PatrickF1/fzf.fish): its key choices and its

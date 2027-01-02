@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Terminals open in bash set up as Sekka's fish was (sekka.bash), where
 # calamares.terminalShell is "bash" (../terminal-shell.nix): the default with
-# Aizome. Flyline, a bash builtin, edits the command line in place of
-# readline. Only people's own terminal shells load it: not root, bash -c or
-# scripts, a dumb terminal, or a shell nested in another (nix develop, tmux),
-# which stay as NixOS sets bash up. Hotaru's own shells load it even when
-# Hotaru was started from a shell.
+# Aizome, with Omarchy's readline settings (inputrc). Only people's own
+# terminal shells load it: not root, bash -c or scripts, a dumb terminal, or
+# a shell nested in another (nix develop, tmux), which stay as NixOS sets
+# bash up. Hotaru's own shells load it even when Hotaru was started from a
+# shell.
 {
   config,
   lib,
@@ -46,7 +46,7 @@ let
         source ${./prompt-init.bash}
       '';
   init = pkgs.replaceVars ./sekka.bash {
-    flyline = "${applicationPkgs.flyline}/lib/libflyline.so";
+    inputrc = ./inputrc;
     mise = lib.getExe applicationPkgs.mise;
     fzfKeyBindings = "${applicationPkgs.fzf}/share/fzf/key-bindings.bash";
     inherit starshipConfig promptInit;

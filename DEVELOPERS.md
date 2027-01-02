@@ -2131,9 +2131,9 @@ the left-only swap Genkan writes. It presses QEMU's keys: Alt and A select all i
 Genkan's text fields, as ❖ does once the person's settings undo the swap (as
 in the live session); the keyboard step refuses the space bar, suggests the
 swap for Alt, takes it being declined, stops at Esc, and leaves Control as
-it is, saying so. Hotaru and foot run Sekka's bash with Flyline, which no
-application brought. Hotaru also respects an explicit fish override and
-follows changes to the system shell default in new tabs. The core
+it is, saying so. Hotaru and foot run Sekka's bash, which no application
+brought. Hotaru also respects an explicit fish override and follows changes
+to the system shell default in new tabs. The core
 keymap test checks that the recommended swap preserves German AltGr+Q (`@`).
 The fixture installs with the swap (`CALAMARES_TEST_SUPER_KEY=as-is` opts
 out) and checks it in the installed configuration and Aizome's session
@@ -3702,9 +3702,10 @@ imported with the application catalog) is the shell terminals open in:
 set up as Omarchy sets it up (`installer/genkan/rust/system/fish`); or
 `"plain"`, bash as NixOS sets it up. Bash stays the login shell and runs
 scripts whichever it is. With Aizome the default is `"bash"`. Other desktops
-keep `"plain"`, as Omarchy does (its fish is the opt-in `omarchy-fish`), and
-Tatami follows Omarchy; GNOME, Plasma, Xfce and Hyprland stay stock. The
-setting is system-wide, so with Aizome beside another desktop, that one's
+keep `"plain"`, Tatami included; GNOME, Plasma, Xfce and Hyprland stay stock.
+Omarchy itself sets up bash, with the prompt and readline settings Sekka's
+bash takes from it; its fish is the opt-in `omarchy-fish`. The setting is
+system-wide, so with Aizome beside another desktop, that one's
 terminals open Sekka's bash too. Yukimi offers it (Terminal shell).
 
 Aizome's terminals opened in fish before. `calamares.fish.enable` is still an
@@ -3733,16 +3734,18 @@ on its PTY commands). `nix develop`, `nix-shell`, tmux and shells started
 from another shell keep NixOS's bash, as they stayed out of fish. The
 person's `~/.bashrc` runs after it and can change any of it.
 
-- [Flyline](https://github.com/HalFrgrd/flyline) (GPL-3.0, from the
-  applications' Nixpkgs) edits the command line in place of readline: a bash
-  loadable builtin (`enable -f …/libflyline.so flyline`) with suggestions
-  from history as you type, highlighting, a completion menu on Tab, undo, and
-  OSC 133 marks. It is set towards fish: suggestions inline, without a menu
-  that opens as you type; the terminal draws the cursor; no animations or
-  easter eggs. Its Ctrl+R history search is its own. The Linux console
-  (`TERM=linux`) keeps readline. Flyline has no vi mode yet (its issues 788
-  and 974), so fish's vi keys are gone. Alt+Enter is its agent mode, which
-  runs nothing until a person sets a command (`flyline set-agent-mode`).
+- Readline edits the command line, with Omarchy's settings:
+  `bash/inputrc` is its `default/bash/inputrc`, unchanged, which `sekka.bash`
+  binds unless the person has their own (`~/.inputrc` or `INPUTRC`, which
+  readline has already read). ↑ and ↓ search history for what's typed so
+  far; Tab completes the common part, then cycles through the completions
+  (Shift+Tab goes back); completion ignores case and lists ambiguous matches
+  at once. Keys are emacs's by default, where fish's setup had vi keys;
+  `set -o vi` gives readline's vi mode, with the fzf keys below bound there
+  too. There are no suggestions or highlighting as you type: the editors
+  that draw them replace readline. Flyline, a bash builtin, cost about
+  19 MiB per shell and woke 24 times a second for 25 s after each key;
+  brush, a bash in Rust, doesn't yet run Hotaru's hook unchanged.
 - omarchy-fish 1.5.0's environment, aliases and functions, less its
   AI-agent shortcuts, Git worktree helpers, and image, video and disk
   helpers. `cd` falls back to zoxide (`zd`).
@@ -3763,7 +3766,8 @@ person's `~/.bashrc` runs after it and can change any of it.
 `installer/genkan/rust/system/starship/starship.toml` is Omarchy's prompt,
 unchanged, for both shells; `STARSHIP_CONFIG` points at it unless the person
 has a `~/.config/starship.toml`. `bash/LICENSE` carries the MIT notices of
-the Omarchy, omarchy-fish and fzf.fish parts `sekka.bash` adapts.
+the Omarchy, omarchy-fish and fzf.fish parts `sekka.bash` adapts, and of
+Omarchy's `inputrc`.
 
 ### Omarchy's fish
 
@@ -3802,20 +3806,23 @@ the former application was chosen, with or without Aizome, or where
 earlier setting. It checks the Hotaru default, the Yukimi choice, the
 manifest, and that `/etc/bashrc` sources Sekka's bash after NixOS's `ls`
 alias. `bash` logs in on a disposable VM's console and checks Omarchy's
-settings and commands, readline's fzf keys, zoxide, mise, eza, the prompt, the
-timer and continuation prompt changes, and that `cd` falls back to zoxide. In
-a pseudo-terminal, Flyline loads with Sekka's settings, also for a shell
-started as Hotaru starts one, at a deeper `SHLVL`; root's interactive bash,
-`bash -ic` and a nested bash stay as NixOS sets bash up. `fish` logs in on a
-system that chose the former application and checks that bash handed over to
-fish, with Omarchy's settings, functions, fzf.fish bindings, zoxide, mise,
-eza and prompt; `bash -c`, root's interactive bash, and bash started from
-fish stay in bash. `genkan-keyboard` checks that Hotaru and foot run Sekka's
-bash with Flyline in an Aizome session, that Hotaru's per-app override picks
-fish, and that an open Hotaru follows the system file.
+settings, commands and readline settings, the fzf keys (in vi mode too),
+zoxide, mise, eza, the prompt, the timer and continuation prompt changes, and
+that `cd` falls back to zoxide. In a pseudo-terminal it checks the titles,
+including a running command's with more than nine entries in history; that a
+person's own `~/.inputrc` takes the place of Omarchy's settings; and that a
+shell started as Hotaru starts one, at a deeper `SHLVL`, loads it. Root's
+interactive bash, `bash -ic` and a nested bash stay as NixOS sets bash up.
+`fish` logs in on a system that chose the former application and checks that
+bash handed over to fish, with Omarchy's settings, functions, fzf.fish
+bindings, zoxide, mise, eza and prompt; `bash -c`, root's interactive bash,
+and bash started from fish stay in bash. `genkan-keyboard` checks that
+Hotaru and foot run Sekka's bash in an Aizome session, with Starship's prompt
+after Hotaru's hook in Hotaru; that Hotaru's per-app override picks fish; and
+that an open Hotaru follows the system file.
 
-To follow Omarchy, compare `sekka.bash` and `prompt-init.bash` with
-omarchy-fish and Omarchy's `default/bash`, the fish package with the
+To follow Omarchy, compare `sekka.bash`, `prompt-init.bash` and `inputrc`
+with omarchy-fish and Omarchy's `default/bash`, the fish package with the
 PKGBUILD, and `starship.toml` with Omarchy's `config/starship.toml`. Update
 the tags and hashes (`nix flake prefetch github:omacom-io/omarchy-fish/v<version>`),
 then run the checks.

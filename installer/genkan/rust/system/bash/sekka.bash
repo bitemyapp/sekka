@@ -2,21 +2,16 @@
 # Sekka's bash, for a person's own terminals: calamares.terminalShell = "bash"
 # (default.nix sources this from /etc/bashrc). What Sekka's fish set up, in
 # bash: omarchy-fish 1.5.0's settings and commands, Omarchy's Starship prompt,
-# fzf searches on fzf.fish's keys, zoxide and mise, with Flyline in place of
-# readline. Parts are adapted from Omarchy, omarchy-fish and fzf.fish (MIT,
-# see LICENSE). ~/.bashrc runs after this and can change any of it;
-# `enable -d flyline` there goes back to readline.
+# fzf searches on fzf.fish's keys, zoxide and mise, and Omarchy's readline
+# settings. Parts are adapted from Omarchy, omarchy-fish and fzf.fish (MIT,
+# see LICENSE). ~/.bashrc runs after this and can change any of it.
 
-# Flyline: suggestions from your history as you type, highlighting and a
-# completion menu. Not on the Linux console, which can't show it. Set towards
-# fish: suggestions as ghost text, without a menu that opens as you type (Tab
-# opens it); the terminal draws the cursor; no animations.
-_sekka_flyline=
-if [[ $TERM != linux ]] && enable -f @flyline@ flyline; then
-  _sekka_flyline=1
-  flyline --show-animations false --enable-easter-eggs false
-  flyline set-cursor --backend terminal
-  flyline suggestions --auto-suggest false --auto-suggest-inline true
+# Readline as Omarchy sets it up (inputrc, Omarchy's unchanged): ↑ and ↓
+# search history for what's typed so far, and Tab cycles through the
+# completions, ignoring case. Not if you have your own inputrc, which
+# readline has already read.
+if [[ -z ${INPUTRC-} && ! -e ~/.inputrc ]]; then
+  bind -f @inputrc@
 fi
 
 # History, as Omarchy keeps it.
@@ -76,9 +71,9 @@ if [[ $TERM != linux ]]; then
 fi
 
 # fzf searches on fzf.fish's keys: Ctrl+Alt+F files, Ctrl+Alt+L Git log,
-# Ctrl+Alt+S Git status. Ctrl+R searches history: Flyline's own search, or
-# fzf's on the console. fzf's key-binding functions only: its completion.bash
-# would add ~25 ms before the first prompt.
+# Ctrl+Alt+S Git status. fzf's own keys stay: Ctrl+R history, Ctrl+T files,
+# Alt+C cd. fzf's key-binding functions only: its completion.bash would add
+# ~25 ms before the first prompt.
 source @fzfKeyBindings@
 
 _sekka_insert() {
@@ -116,15 +111,13 @@ _sekka_fzf_git_status() {
   return 0
 }
 
-if [[ -n $_sekka_flyline ]]; then
-  flyline key bind Ctrl+Alt+f 'always=runBashCommand(fzf-file-widget)'
-  flyline key bind Ctrl+Alt+l 'always=runBashCommand(_sekka_fzf_git_log)'
-  flyline key bind Ctrl+Alt+s 'always=runBashCommand(_sekka_fzf_git_status)'
-else
-  bind -m emacs-standard -x '"\e\C-f": fzf-file-widget'
-  bind -m emacs-standard -x '"\e\C-l": _sekka_fzf_git_log'
-  bind -m emacs-standard -x '"\e\C-s": _sekka_fzf_git_status'
-fi
+# In vi mode too (set -o vi), as fzf binds its own keys.
+for _sekka_keymap in emacs-standard vi-insert vi-command; do
+  bind -m "$_sekka_keymap" -x '"\e\C-f": fzf-file-widget'
+  bind -m "$_sekka_keymap" -x '"\e\C-l": _sekka_fzf_git_log'
+  bind -m "$_sekka_keymap" -x '"\e\C-s": _sekka_fzf_git_status'
+done
+unset _sekka_keymap
 
 # omarchy-fish's commands. Its AI-agent shortcuts, Git worktree helpers and
 # image, video and disk helpers are left out.

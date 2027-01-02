@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The shell terminals open in. With Aizome it is bash set up as Sekka's fish
-# was (./bash): Flyline's line editing, Omarchy's Starship prompt, fzf
+# was (./bash): Omarchy's Starship prompt and readline settings, fzf
 # searches, zoxide and eza. Omarchy's fish (./fish) stays a choice, and
-# systems that chose it keep it. Other desktops keep plain bash, as Omarchy
-# does. Bash stays the login shell and runs scripts whichever it is.
+# systems that chose it keep it. Other desktops keep plain bash, as NixOS
+# sets it up. Bash stays the login shell and runs scripts whichever it is.
 # Imported by applications.nix, whose packages the tools are.
 {
   config,
@@ -41,9 +41,9 @@ in
       else "plain"
     '';
     description = ''
-      The shell terminals open in. `bash`: bash with Flyline's line editing
-      (suggestions from your history as you type, highlighting, a completion
-      menu), Omarchy's Starship prompt, fzf searches, zoxide and eza. `fish`:
+      The shell terminals open in. `bash`: bash with Omarchy's Starship
+      prompt and readline settings (history search on ↑ and ↓, Tab cycling
+      through completions), fzf searches, zoxide and eza. `fish`:
       fish set up as Omarchy sets it up. `plain`: bash as NixOS sets it up.
       Bash stays the login shell and runs scripts either way. `bash` by
       default with Aizome; `fish` where calamares.fish.enable is set, or
@@ -72,7 +72,7 @@ in
             {
               id = "bash";
               title = "bash";
-              detail = "Suggestions from your history as you type, the Starship prompt, fzf search, zoxide and eza.";
+              detail = "The Starship prompt, history search on the arrow keys, fzf search, zoxide and eza.";
             }
             {
               id = "fish";

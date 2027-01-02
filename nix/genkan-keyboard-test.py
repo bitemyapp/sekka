@@ -74,7 +74,7 @@ def close(w):
 
 
 def descendants(pid):
-    """Processes under pid, as (pid, command name)."""
+    """Processes under pid, by command name."""
     out = aizome.succeed("ps -e -o pid=,ppid=,comm=")
     rows = [line.split(None, 2) for line in out.splitlines() if line.strip()]
     children = {}
@@ -83,21 +83,14 @@ def descendants(pid):
     found, todo = [], [pid]
     while todo:
         for p, comm in children.get(todo.pop(), []):
-            found.append((p, comm))
+            found.append(comm)
             todo.append(p)
     return found
 
 
 def shells(pid):
     """The shells under pid, as ps names them."""
-    return [c for _, c in descendants(pid) if c in ("fish", "bash")]
-
-
-def flyline_loaded(pid):
-    """Whether every bash under pid has loaded Flyline, Sekka's line editor."""
-    found = [p for p, c in descendants(pid) if c == "bash"]
-    maps = [aizome.succeed(f"cat /proc/{p}/maps") for p in found]
-    return bool(found) and all("libflyline.so" in m for m in maps)
+    return [c for c in descendants(pid) if c in ("fish", "bash")]
 
 
 def wait_shells(what, pid, *expected):
@@ -223,14 +216,15 @@ with subtest("Hotaru and foot open Sekka's bash, which came with Aizome"):
     for argv, app_id in [("aizome-hotaru", "org.aizome.Hotaru"), ("env HOTARU_SHELL_PARENT=1 foot", "foot")]:
         w = launch(argv, app_id)
         print(app_id, "runs", wait_shells(f"{app_id} to run bash alone", w["pid"], "bash"))
-        until(f"{app_id}'s bash to load Flyline", lambda pid=w["pid"]: flyline_loaded(pid))
+        # Starship's prompt, which Sekka's bash sets up; in Hotaru, with
+        # Hotaru's own integration ahead of it.
+        saved = f"/tmp/{app_id}-prompt"
+        aizome.send_chars(f"echo $PROMPT_COMMAND > {saved}\n")
+        aizome.wait_for_file(saved)
+        prompt = aizome.succeed(f"cat {saved}")
+        assert "starship_precmd_post" in prompt, (app_id, prompt)
         if app_id == "org.aizome.Hotaru":
-            # Typed through Flyline, which closes quotes as they are typed:
-            # Starship's prompt, with Hotaru's own integration ahead of it.
-            aizome.send_chars("echo $PROMPT_COMMAND > /tmp/hotaru-prompt\n")
-            aizome.wait_for_file("/tmp/hotaru-prompt")
-            prompt = aizome.succeed("cat /tmp/hotaru-prompt")
-            assert prompt.startswith("_hotaru_prompt;") and "starship_precmd_post" in prompt, prompt
+            assert prompt.startswith("_hotaru_prompt;"), prompt
         close(w)
 
 with subtest("Hotaru's explicit shell overrides the system's default"):
