@@ -1898,6 +1898,86 @@ both pinned Nixpkgs inputs carry `NixOS/nixpkgs#596428`, while keeping
 `checks.x86_64-linux.discord-startup` so a future Discord or Nixpkgs update
 cannot break startup again.
 
+Sekka repairs GRUB 2.14's XFS reader with
+`nix/overlays/grub.nix` and
+`nix/patches/grub-xfs-btree-bounds.patch`.
+`modules/grub-fixes.nix` applies the repair to BIOS installations whose
+boot files live on their XFS root. The reader checks each inode fork and
+external B-tree block against its own buffer. This fixes #520, where GRUB
+rejects a valid initrd with `invalid number of XFS root keys`.
+NixOS reinstalls GRUB when the package path changes. For Genkan's UUID-pinned
+XFS root and a single raw BIOS target (via `boot.loader.grub.device`,
+`boot.loader.grub.devices`, or `boot.loader.grub.mirroredBoots`), activation
+verifies that the target still contains that root before writing GRUB, and
+refuses a reassigned device name. GRUB skips `nodev` when installing but keeps
+it in the recorded device list. A list with `nodev` and one disk therefore
+needs the same check as that disk alone. After a refusal, replace the stale
+path where it appears in the existing GRUB configuration with the whole
+disk's `/dev/disk/by-id` path and rebuild. NixOS merges the device settings.
+Adding a second target leaves the old disk in the list and GRUB can write
+to both. With `device = "nodev"` and the disk in `devices`, edit `devices`.
+
+The module identifies `/` and `/boot` by each filesystem's effective
+`mountPoint`, which NixOS writes to fstab. For example,
+`fileSystems.bootfs.mountPoint = "/boot"` selects a separate boot filesystem.
+Both guards compare absolute path components for mounts, the boot directory
+and the raw disk target. Repeated separators and `.` components, such as
+`/boot/` and `/dev//sda`, keep the same protection. Parent components (`..`)
+and symlinks are not resolved. The original device and mount strings are
+preserved for comparison with the installer's recorded state.
+
+For menu-only updates, the guard compares `/boot/grub/state` with what
+NixOS's `install-grub.pl` would record (using `config.system.build.grub`).
+Both guards compare devices and install arguments as sets, so order and
+duplicates do not force a disk check. Missing `grubEfi` and
+`extraGrubInstallArgs` fields use their historical empty defaults. Explicit
+JSON `null` values in these fields or a NUL byte in the state file make both
+guards verify the target before proceeding.
+`yukimi-helper` runs the same BIOS target
+check (scoped to Genkan's UUID-pinned XFS root without a separate `/boot`)
+before switching profiles on `rollback`, `change`, `clean`, and `delete`,
+protecting against rolling back to a pre-fix generation whose own installer is
+unguarded; invoking an older generation's `switch-to-configuration` directly
+from a root shell (`nixos-rebuild --rollback`) still runs that generation's
+immutable installer.
+
+Rolling back to a generation from before this fix, in Yukimi or with
+`nixos-rebuild --rollback`, also reinstalls that generation's unpatched GRUB, so
+#520 can return even when the disk name is right. Choosing the generation from
+the boot menu leaves the installed GRUB alone. If the generation is missing,
+verify the GRUB disk target in the current configuration and raise
+`boot.loader.grub.configurationLimit` if needed. GRUB lists generations
+newest first, including the new build. Rebuild the current configuration
+with `nixos-rebuild boot` and check for the entry in `/boot/grub/grub.cfg`
+before restarting. Rebuilding leaves the old generation's installer unchanged.
+
+The live media preload the patched BIOS package. The `installed-systems`
+cache root includes it because the reference systems use systemd-boot.
+The existing cache jobs publish and verify its runtime closure.
+`checks.x86_64-linux.grub-xfs-btree` covers default and compatibility XFS
+features, height-two B-trees, corrupt geometry and fork bounds, corrupt record
+counts, and bootloader guard selection (including single-device `devices` and
+`zfsSupport` variants).
+`checks.x86_64-linux.grub-xfs-btree-vm` checks a reassigned disk name with
+both `device` and `devices`, then upgrades a running BIOS/XFS system and boots
+the new initrd from its disk. With the name stale again, a menu update and a
+same-GRUB rollback must succeed even if the device order changes. The VM
+also checks the advice for a generation missing from the menu and verifies
+that refusing deletion with damaged GRUB state preserves the generation link
+and its menu entry.
+A single `mirroredBoots` entry with `path = "/boot/"` must refuse both direct
+activation and Yukimi rollback when the disk name is stale. Its menu-only
+update must succeed when the original mount spelling matches the GRUB state.
+A forced reinstall, a change to the ZFS
+variant and a Yukimi rollback to that variant or a pre-fix generation must
+leave the profile, update receipt, boot menu, GRUB state and other disk
+unchanged. These are component fixtures using minimal NixOS systems.
+ISO installation and physical BIOS hardware need their own validation.
+Remove the patch and overlay when pinned Nixpkgs carries the corrected reader;
+keep the filesystem and upgrade regression checks using the upstream package,
+and account for the resulting `grub2` store-path change before removing the
+stale-disk guard in `modules/grub-fixes.nix`.
+
 `https://cache.sekka.computer` serves Sekka's own packages and its patched
 Hyprland stack, so installations and updates download them instead of
 compiling them. It is the Cloudflare R2 bucket `sekka-cache` behind a custom
