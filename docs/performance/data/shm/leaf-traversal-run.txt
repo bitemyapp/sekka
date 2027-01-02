@@ -1,5 +1,8 @@
-Final review-fix comparison, 2 January 2027 UTC
+Leaf-traversal stage, prior measurement, 2 January 2027 UTC
 Production source: af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0
+Implementation label: Leaf traversal (prior measurement)
+Historical PR revision: https://github.com/bitemyapp/sekka/pull/604/commits/af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0
+Portable source-content records: sources.md and sources/leaf-traversal-aizome.sha256
 Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
 PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
 The later evidence/documentation commit is distinct from measured production.
@@ -41,15 +44,16 @@ The client was copied likewise to compare-main/examples/sidestep_client.
 The test helper prefixes the selected image directory to LD_LIBRARY_PATH
 before inherited Cargo paths, selecting that image's own core/logic.
 
-review-final-identities.tsv records 17 identities: measured binaries/libraries,
+leaf-traversal-identities.tsv records 17 identities: measured binaries/libraries,
 common client, common driver and its libraries, source archives, and the
 Aizome regular-file content manifest. Recreate that manifest in an extracted
 production source tree with:
   find desktop/aizome -type f -print0 | sort -z | xargs -0 sha256sum
 All 13 measured/client/driver ELF hashes were unchanged after timing, and the
-source content manifest still matched byte for byte. The initial raw 72 rows remain in review-initial.tsv; final observations
-are review-final.tsv. Baseline production artifacts and the immutable main
-client were reused unchanged; the final successor and separate driver were
+source content manifest still matched byte for byte. Parent snapshots
+observations remain in review-initial.tsv; Leaf traversal observations
+are leaf-traversal.tsv. Baseline production artifacts and the immutable main
+client were reused unchanged; the leaf-stage compositor and separate driver were
 rebuilt from af4dd3b8 before all three images were freshly copied.
 
 Actual measurement command, from source-final in the dev shell:

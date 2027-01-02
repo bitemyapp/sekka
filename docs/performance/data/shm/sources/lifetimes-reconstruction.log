@@ -1,0 +1,8 @@
+Source reconstruction only; no compiler, test binary, benchmark or commit invoked.
+Frozen source: c9cb7030073ef578fe8ebe5372202ba27ab19406
+Frozen content, modes, symlinks and Aizome manifest: MATCH
+Frozen-to-Leaf traversal bridge: MATCH
+Frozen-to-main complete reconstruction: MATCH
+Frozen-to-pr600 complete reconstruction: MATCH
+Frozen-to-parent-snapshots complete reconstruction: MATCH
+All reconstruction paths passed without historical commit objects in this disposable repository.

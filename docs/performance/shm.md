@@ -1,34 +1,125 @@
 # SHM buffer release costs in Aizome
 
-## Final review-fix comparison
+## Attachment lifetimes
 
-After the leaf-traversal fast path, production source `af4dd3b8` was
-compared with the same bin-only main (`ede121c1`) and PR #600 (`a8c13206`)
-builds. The [72 observations](data/shm/review-final.tsv) ran on 2 January
+This measured stage includes backend-aware weak identity, borrowed registry
+lookup, the lazy explicit-sync cache and dev-crate split. Its frozen source is
+[`c9cb7030073ef578fe8ebe5372202ba27ab19406`](https://github.com/bitemyapp/sekka/pull/604/commits/c9cb7030073ef578fe8ebe5372202ba27ab19406).
+The [content records and verified reconstruction chain](data/shm/sources.md)
+identify the payload independently of topic ancestry after a squash merge.
+
+The [72 observations](data/shm/attachment-lifetimes.tsv) ran on 2 January
+2027 UTC in all six balanced orders against the unchanged bin-only baselines.
+They reused the immutable main animation client and a common protocol driver
+rebuilt from this source in a separate target. The timed workload and order
+scripts were unchanged from Leaf traversal. All three compositor/core/logic
+sets were freshly copied with reflink disabled. Coordinated builds/tests were
+paused; [SMT siblings](data/shm/attachment-lifetimes-cpu.tsv) averaged 0.03% busy.
+All measured/client/driver hashes and source content stayed unchanged;
+[identities](data/shm/attachment-lifetimes-identities.tsv) and the
+[run record](data/shm/attachment-lifetimes-run.txt) retain the details.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 849 (840–863) | 492 | 252.1 (251.9–252.2) | 17.9 | 19.8 |
+| GLES | PR #600 | 59.2 | 852 (847–862) | 496 | 251.6 (251.4–251.8) | 17.8 | 19.8 |
+| GLES | Attachment lifetimes | 59.2 | 844 (841–851) | 493 | 251.8 (251.6–252.0) | 17.8 | 19.8 |
+| Pixman | Main snapshot | 57.0 | 925 (924–934) | 1799 | 82.2 (82.1–82.3) | 27.6 | 39.6 |
+| Pixman | PR #600 | 57.0 | 924 (916–933) | 1798 | 81.7 (81.6–81.7) | 27.7 | 39.6 |
+| Pixman | Attachment lifetimes | 57.0 | 926 (922–947) | 1808 | 81.9 (81.8–82.0) | 27.7 | 39.6 |
+
+GLES compositor CPU medians were 0.6% below Main snapshot and 0.9% below
+PR #600. Pixman was 0.1% and 0.2% above respectively. Observed ranges
+overlapped both baselines on each renderer. Frame-rate medians rounded to
+59.2 frames/s on GLES and 57.0 on Pixman for all builds. SHM stayed at one
+19.8 MiB image on GLES and two on Pixman.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.27 (9.22–10.13) | 0.82 | 218.1 (217.9–219.4) | 16.1 | 234.2 |
+| GLES | PR #600 | 262,144 | 9.51 (9.45–9.56) | 0.83 | 217.8 (217.5–218.8) | 16.1 | 233.9 |
+| GLES | Attachment lifetimes | 2,048 | 8.90 (8.86–9.03) | 0.59 | 221.6 (218.1–221.7) | 16.1 | 237.6 |
+| Pixman | Main snapshot | 0 | 2.36 (2.36–2.38) | 0.45 | 58.9 (58.7–59.0) | 16.1 | 75.0 |
+| Pixman | PR #600 | 0 | 2.32 (2.31–2.36) | 0.46 | 58.4 (58.4–58.5) | 16.2 | 74.6 |
+| Pixman | Attachment lifetimes | 0 | 2.20 (2.18–2.22) | 0.45 | 58.4 (58.2–58.6) | 16.1 | 74.5 |
+
+Median compositor CPU per child fell 4.0% against Main snapshot and 6.4%
+against PR #600 on GLES, and 6.9% and 5.3% respectively on Pixman. The
+highest observed current value was below both baselines' lowest on each
+renderer. GLES emitted one release per batch of 128 uses, against 128 on
+the baselines; Pixman still needed the buffer and emitted none. Each trial
+measured 262,144 child commits. Median rendered frames were 137 on GLES
+for all builds, and 41 / 40.5 / 38 on Pixman for Main snapshot / PR #600 /
+Attachment lifetimes. Costs include redraws, parent commits and dispatch,
+so they cannot isolate release accounting alone.
+
+The largest timed median combined-PSS increase was GLES shared: 3.40 MiB
+over Main snapshot and 3.73 MiB over PR #600, with total PSS ranging from
+234.10 to 237.72 MiB. Other configurations' combined medians differed by
+at most 0.50 MiB. Processes are summed per trial before taking medians.
+These snapshots include resident library and device mappings; peak memory,
+VRAM, position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
+### Current-source matched mapping follow-up
+
+The [18 current-source captures](data/shm/attachment-lifetimes-mappings.md)
+retained identical normal and frozen PSS in all 36 process snapshots.
+The timed median gap did not repeat: diagnostic combined PSS was 0.124 MiB
+below Main snapshot and 0.157 MiB above PR #600. Anonymous and heap medians
+were below both baselines. The `/dev/nvidiactl` mapping had 25,104 KiB PSS
+in five current captures and 28,688 KiB in round 2, against 24,592 KiB in
+every baseline capture. The high snapshot added exactly 3,584 KiB to Size,
+RSS, PSS and private dirty pages. This locates variation in that capture
+set, without proving its originating operation or retrospectively assigning
+the timing run's uncaptured mappings. Both datasets are retained.
+
+The 2 January ownership stages below are retained prior measurements. Their
+[source-content records](data/shm/sources.md) identify the measured
+payloads independently of topic-branch ancestry and preserve their
+historical revision IDs after a squash merge.
+
+<a id="final-review-fix-comparison"></a>
+
+## Leaf-traversal stage (prior measurement)
+
+The **Leaf traversal** stage added the empty-child traversal fast path to
+the parent-snapshot implementation. Its historical PR #604 revision was
+[`af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0`](https://github.com/bitemyapp/sekka/pull/604/commits/af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0).
+It was compared with the same bin-only Main snapshot and PR #600 builds,
+identified in the source record. The [72 observations](data/shm/leaf-traversal.tsv) ran on 2 January
 2027 UTC in all six build orders, with the same immutable main animation
 client, separate protocol-driver target and four physical cores. All three
 measured images were freshly copied with reflink disabled. Coordinated
 builds and tests were paused; their
-[SMT siblings](data/shm/review-final-cpu.tsv) averaged 0.04% busy.
+[SMT siblings](data/shm/leaf-traversal-cpu.tsv) averaged 0.04% busy.
 
-The [identities](data/shm/review-final-identities.tsv) and
-[run record](data/shm/review-final-run.txt) distinguish measured production
+The [identities](data/shm/leaf-traversal-identities.tsv) and
+[run record](data/shm/leaf-traversal-run.txt) distinguish measured production
 from the later evidence/documentation commit. All measured/client/driver
 hashes and source content stayed unchanged. The initial comparison and
 mapping investigation remain below. Each figure is a median of six trials;
 parentheses give ranges. CPU includes all threads. Memory is PSS in MiB;
 SHM is the two processes' combined shared-memory PSS.
 
-### Final fullscreen animation
+### Leaf-traversal fullscreen animation
 
 | Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
 |---|---|---:|---:|---:|---:|---:|---:|
 | GLES | main | 59.2 | 852 (848–855) | 493 | 252.0 (252.0–252.0) | 17.8 | 19.8 |
 | GLES | #600 | 59.2 | 850 (845–866) | 495 | 251.7 (251.5–251.7) | 17.8 | 19.8 |
-| GLES | final fixes | 59.2 | 854 (839–868) | 496 | 251.9 (251.5–252.2) | 17.8 | 19.8 |
+| GLES | Leaf traversal | 59.2 | 854 (839–868) | 496 | 251.9 (251.5–252.2) | 17.8 | 19.8 |
 | Pixman | main | 57.0 | 925 (923–929) | 1800 | 82.1 (81.9–82.2) | 27.8 | 39.6 |
 | Pixman | #600 | 57.0 | 925 (914–934) | 1798 | 81.8 (81.6–81.9) | 27.8 | 39.6 |
-| Pixman | final fixes | 57.0 | 927 (921–937) | 1800 | 81.9 (81.9–82.1) | 27.6 | 39.6 |
+| Pixman | Leaf traversal | 57.0 | 927 (921–937) | 1800 | 81.9 (81.9–82.1) | 27.6 | 39.6 |
 
 Fullscreen compositor CPU medians were within 0.5% of both baselines
 on each renderer, with overlapping observed ranges. GLES was 0.3% above
@@ -38,19 +129,19 @@ Pixman. SHM stayed at one 19.8 MiB image on GLES and two on Pixman.
 The initial small Pixman CPU regression did not repeat with disjoint
 ranges in this comparison.
 
-### Final shared buffer on 128 synchronized children
+### Leaf-traversal shared buffer on 128 synchronized children
 
 | Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
 |---|---|---:|---:|---:|---:|---:|---:|
 | GLES | main | 262,144 | 9.27 (9.19–9.35) | 0.83 | 218.1 (217.9–219.1) | 16.1 | 234.3 |
 | GLES | #600 | 262,144 | 9.60 (9.53–9.77) | 0.83 | 217.7 (217.3–218.7) | 16.2 | 233.8 |
-| GLES | final fixes | 2,048 | 8.91 (8.87–8.95) | 0.58 | 219.0 (218.3–222.3) | 16.1 | 235.1 |
+| GLES | Leaf traversal | 2,048 | 8.91 (8.87–8.95) | 0.58 | 219.0 (218.3–222.3) | 16.1 | 235.1 |
 | Pixman | main | 0 | 2.36 (2.35–2.37) | 0.45 | 58.9 (58.7–59.0) | 16.1 | 75.0 |
 | Pixman | #600 | 0 | 2.51 (2.34–2.93) | 0.48 | 58.5 (58.5–58.6) | 16.1 | 74.6 |
-| Pixman | final fixes | 0 | 2.09 (2.07–2.10) | 0.45 | 58.9 (58.8–58.9) | 16.2 | 75.0 |
+| Pixman | Leaf traversal | 0 | 2.09 (2.07–2.10) | 0.45 | 58.9 (58.8–58.9) | 16.2 | 75.0 |
 
 Median compositor CPU per child fell 3.9% from main and 7.1% from #600
-on GLES, and 11.6% and 16.9% respectively on Pixman. The highest final
+on GLES, and 11.6% and 16.9% respectively on Pixman. The highest leaf-stage
 value was below both baselines' lowest on each renderer. The #600 Pixman
 range was wider, at 2.34–2.93 µs/child. GLES emitted one release per batch
 of 128 uses, against 128 on both baselines; Pixman still needed the buffer
@@ -58,7 +149,7 @@ at timing's end and emitted none.
 
 Each trial measured 262,144 child commits. Median rendered frames were
 137 for all three on GLES; on Pixman they were 41 for main, 43.5 for #600
-and 37 for the final fixes. CPU includes redraws, parent commits and
+and 37 for the Leaf traversal. CPU includes redraws, parent commits and
 dispatch, so this does not isolate release accounting alone.
 
 The largest median combined-PSS increase was GLES shared: 0.85 MiB over
@@ -71,11 +162,15 @@ capture set; it does not assign a cause to this run's uncaptured mappings.
 Peak memory, VRAM, position-request costs and explicit-sync GPU-buffer
 bookkeeping need separate measurements.
 
-## Initial review-fix comparison
+<a id="initial-review-fix-comparison"></a>
 
-Before the leaf-traversal fast path, the review fixes at `ffce3aab` were
-compared with main (`ede121c1`) and PR #600 (`a8c13206`) on 2 January
-2027 UTC. All three were rebuilt with the same optimized, bin-only
+## Parent-snapshot stage (prior measurement)
+
+The **Parent snapshots** stage applied child membership through parent
+commits and retained discarded reads. Its historical PR #604 revision was
+[`ffce3aab6cd99201e7821f6818707335644a25df`](https://github.com/bitemyapp/sekka/pull/604/commits/ffce3aab6cd99201e7821f6818707335644a25df).
+It was compared with the Main snapshot and PR #600 on 2 January 2027 UTC.
+All three were rebuilt with the same optimized, bin-only
 production command. The protocol driver and immutable main animation
 client used separate targets. Fresh byte-for-byte copies of each
 compositor and its two libraries controlled library page residency.
@@ -96,17 +191,17 @@ in MiB. SHM is the two processes' combined shared-memory PSS.
 |---|---|---:|---:|---:|---:|---:|---:|
 | GLES | main | 59.2 | 852 (837–863) | 495 | 252.2 (251.8–252.3) | 17.9 | 19.8 |
 | GLES | #600 | 59.2 | 859 (848–862) | 499 | 251.7 (251.5–251.7) | 17.8 | 19.8 |
-| GLES | initial fixes | 59.2 | 855 (844–863) | 498 | 251.7 (251.5–251.9) | 17.6 | 19.8 |
+| GLES | Parent snapshots | 59.2 | 855 (844–863) | 498 | 251.7 (251.5–251.9) | 17.6 | 19.8 |
 | Pixman | main | 57.0 | 921 (918–925) | 1802 | 82.2 (82.1–82.3) | 27.7 | 39.6 |
 | Pixman | #600 | 56.7 | 929 (912–935) | 1810 | 81.7 (81.6–81.8) | 27.6 | 39.6 |
-| Pixman | initial fixes | 56.7 | 934 (926–940) | 1817 | 81.7 (81.5–81.9) | 27.7 | 39.6 |
+| Pixman | Parent snapshots | 56.7 | 934 (926–940) | 1817 | 81.7 (81.5–81.9) | 27.7 | 39.6 |
 
 GLES compositor CPU was 0.4% above main and 0.4% below #600, with
 overlapping ranges. Pixman was 1.4% above main and 0.5% above #600.
 Its lowest observed CPU time was above main's highest, while its range
 overlapped #600's. This was a small fullscreen CPU regression against main.
 Main rendered a median of 228 Pixman frames in four seconds, against 227
-for both #600 and the initial fixes: 57.0 versus 56.7 frames/s.
+for both #600 and the Parent snapshots: 57.0 versus 56.7 frames/s.
 
 ### Initial shared buffer on 128 synchronized children
 
@@ -114,10 +209,10 @@ for both #600 and the initial fixes: 57.0 versus 56.7 frames/s.
 |---|---|---:|---:|---:|---:|---:|---:|
 | GLES | main | 262,144 | 9.25 (9.17–9.64) | 0.83 | 217.9 (217.8–219.0) | 16.1 | 234.0 |
 | GLES | #600 | 262,144 | 9.57 (9.53–9.62) | 0.83 | 217.8 (217.5–218.0) | 16.2 | 233.9 |
-| GLES | initial fixes | 2,048 | 8.92 (8.88–9.66) | 0.59 | 220.2 (218.3–221.7) | 16.1 | 236.3 |
+| GLES | Parent snapshots | 2,048 | 8.92 (8.88–9.66) | 0.59 | 220.2 (218.3–221.7) | 16.1 | 236.3 |
 | Pixman | main | 0 | 2.37 (2.35–2.37) | 0.45 | 58.9 (58.9–59.0) | 16.1 | 75.0 |
 | Pixman | #600 | 0 | 2.34 (2.33–2.36) | 0.45 | 58.4 (58.3–58.5) | 16.2 | 74.6 |
-| Pixman | initial fixes | 0 | 2.10 (2.10–2.11) | 0.45 | 58.7 (58.6–58.8) | 16.2 | 74.9 |
+| Pixman | Parent snapshots | 0 | 2.10 (2.10–2.11) | 0.45 | 58.7 (58.6–58.8) | 16.2 | 74.9 |
 
 Median compositor CPU per child commit fell 3.6% from main and 6.8%
 from #600 on GLES, with overlapping ranges. On Pixman it fell 11.3%
@@ -127,7 +222,7 @@ against 128 on the baselines. Pixman still needed the buffer at timing's end.
 
 Each trial measured 262,144 child commits. GLES rendered a median of
 137 frames on all three builds; Pixman rendered 41 on both baselines
-and 37 with the initial fixes. CPU includes redraws, parent commits and
+and 37 with the Parent snapshots. CPU includes redraws, parent commits and
 dispatch, so this cannot isolate release accounting alone.
 
 The largest memory increase was GLES shared: median combined PSS rose
@@ -328,7 +423,7 @@ original 4–5 MiB difference to release bookkeeping.
 
 ## Method
 
-The earlier comparisons were measured on 1 January 2027, and the review
+The earlier comparisons were measured on 1 January 2027, and the ownership-stage
 repeats on 2 January 2027 UTC, on an AMD Threadripper PRO 9985WX, Linux
 7.3.1, Rust 1.100.1 and Pixman 0.46.4. GLES used the NVIDIA RTX PRO
 6000 Blackwell Max-Q on `/dev/dri/renderD128` with driver 615.78.08.
@@ -337,8 +432,8 @@ L3 cache with amd-pstate-epp set to balance_performance. In the earlier
 comparisons, unrelated Nix builds and VMs shared the host. For `b7d6ee67` the four SMT siblings
 averaged 10.3% busy in the [original run](data/shm/cpu.tsv) and 13.8%
 in the [repeat](data/shm/copies-cpu.tsv). The [final run](data/shm/final-cpu.tsv)
-was quieter at 0.6%. The review [initial](data/shm/review-initial-cpu.tsv)
-and [final](data/shm/review-final-cpu.tsv) runs averaged 0.03% and 0.04%,
+was quieter at 0.6%. The [Parent snapshots](data/shm/review-initial-cpu.tsv)
+and [Leaf traversal](data/shm/leaf-traversal-cpu.tsv) runs averaged 0.03% and 0.04%,
 with coordinated builds and tests paused. These files give changes in the first eight CPU
 counters from `/proc/stat` across each run. Busy excludes idle and I/O
 wait.
@@ -378,8 +473,8 @@ outside this measurement.
 
 ## Reproducing
 
-The review [initial](data/shm/review-initial-run.txt) and
-[final](data/shm/review-final-run.txt) records give matching bin-only build
+The [Parent snapshots](data/shm/review-initial-run.txt) and
+[Leaf traversal](data/shm/leaf-traversal-run.txt) records give matching bin-only build
 commands, separate driver/client targets and artifact identities. The block
 below reproduces the earlier comparisons.
 

@@ -1,10 +1,13 @@
-# Matched memory snapshots for the initial review-fix build
+# Matched memory snapshots for the Parent snapshots stage
 
-The initial `ffce3aab` comparison had 2.27 MiB more median combined PSS
+The Parent snapshots comparison had 2.27 MiB more median combined PSS
 than main and 2.37 MiB more than #600 in the GLES shared-buffer workload.
 The [initial 72 observations](review-initial.tsv) are unchanged. They did
 not include full mapping captures, so their additional pages cannot be
 identified retrospectively.
+The [source record](sources.md) identifies this measured implementation
+with its full PR-linked revision, exported content manifests and inventory.
+The raw capture label `initial` continues to denote that prior stage.
 Its six compositor snapshots split into three lower values,
 223,529–224,272 KiB, and three higher values, 226,602–227,022 KiB.
 The higher values were rounds 2, 3 and 4.
@@ -145,12 +148,14 @@ each capture and its metadata. Manifest names are relative to that remote
 directory; the capture and parser scripts are copied here under the
 longer evidence filenames linked above.
 
-A durable local copy preserves exactly the 234 files covered by that
-manifest, including full smaps/rollups and mapping Size, at
-`/home/callen/.codex/visualizations/2027/01/01/01a2d35a-5bd9-7360-8c0a-412c2f0c4d62/pr604-fixed/pr604-initial-shm-mappings.tar.gz`.
+A durable artifact copy preserves exactly the 234 files covered by that
+manifest, including full smaps/rollups and mapping Size, in
+`pr604-initial-shm-mappings.tar.gz`.
 The archive is 481,945 bytes with SHA-256
 `cb62d00095bd6e27cd124af575dbadb828a320e082fe1ae74a43877565009c86`.
 Its member list and every extracted file's byte length and SHA-256 were
 verified against the manifest after transfer. A copy of the manifest
-and an archive checksum sidecar are stored beside it. This copy survives
-workstation scratch-directory cleanup.
+and an archive checksum sidecar are stored beside it. The archive is retained
+with the PR #604 measured artifacts, outside workstation scratch storage;
+request it by archive name and content hash from the repository maintainer.
+No personal machine path is needed to identify or verify the archive.

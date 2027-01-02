@@ -1,5 +1,8 @@
-Initial review-fix comparison, 2 January 2027 UTC
+Parent-snapshot stage, prior measurement, 2 January 2027 UTC
 Production source: ffce3aab6cd99201e7821f6818707335644a25df
+Implementation label: Parent snapshots (prior measurement)
+Historical PR revision: https://github.com/bitemyapp/sekka/pull/604/commits/ffce3aab6cd99201e7821f6818707335644a25df
+Portable source-content records: sources.md and sources/parent-snapshots-aizome.sha256
 Main: ede121c1cacdee1efe1e1bd3c3125ccce3535f60
 PR #600: a8c13206c55c293cf244c5cdee22a4c1e914e0e3
 The later evidence/documentation commit is distinct from measured production.

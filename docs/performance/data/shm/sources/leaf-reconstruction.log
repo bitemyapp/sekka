@@ -1,0 +1,8 @@
+Source reconstruction only: no compiler, test binary, benchmark or commit invoked.
+Reconstruction root: /tmp/sekka-source-proof.NMIVGb5l
+Leaf traversal starting content/modes/symlinks: MATCH
+main reconstructed content/modes/symlinks: MATCH
+pr600 reconstructed content/modes/symlinks: MATCH
+parent-snapshots reconstructed content/modes/symlinks: MATCH
+Parent snapshots recorded regular-file manifest: MATCH
+All source reconstruction comparisons passed.
