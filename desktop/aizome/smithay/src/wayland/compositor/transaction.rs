@@ -15,7 +15,10 @@ use crate::utils::{IsAlive, Serial};
 
 use super::{tree::PrivateSurfaceData, CompositorHandler};
 
-/// Types potentially blocking state changes
+/// A readiness constraint on a committed update.
+///
+/// Blockers can delay application. They cannot cancel a snapshot since a
+/// different transaction may also depend on that snapshot or its predecessors.
 pub trait Blocker {
     /// Retrieve the current state of the blocker
     fn state(&self) -> BlockerState;
@@ -28,8 +31,6 @@ pub enum BlockerState {
     Pending,
     /// The block got released and changes can be applied
     Released,
-    /// The block got cancelled and changes should be discarded
-    Cancelled,
 }
 
 /// A simple [`Blocker`] barrier
@@ -238,28 +239,15 @@ impl TransactionQueue {
         }
     }
 
-    fn state(&self, surface: &Weak<WlSurface>, root: &Update) -> BlockerState {
-        use BlockerState::*;
-        if !surface.is_alive() && !self.children.iter().any(|(s, _)| s.is_alive()) {
-            return Cancelled;
-        }
-        let updates = std::iter::once((surface, root)).chain(self.children.iter().map(|(s, u)| (s, u)));
-        let mut state = Released;
-        for (s, update) in updates {
+    fn is_blocked(&self, surface: &Weak<WlSurface>, root: &Update) -> bool {
+        let mut updates = std::iter::once((surface, root)).chain(self.children.iter().map(|(s, u)| (s, u)));
+        updates.any(|(s, update)| {
             // Timers and fences on a destroyed surface may never fire.
             // Its surviving dependencies still have their own constraints.
-            if !update.blockers.is_empty() && live(s).is_none() {
-                continue;
-            }
-            for blocker in &update.blockers {
-                match blocker.state() {
-                    Cancelled => return Cancelled,
-                    Pending => state = Pending,
-                    Released => (),
-                }
-            }
-        }
-        state
+            !update.blockers.is_empty()
+                && live(s).is_some()
+                && update.blockers.iter().any(|b| b.state() == BlockerState::Pending)
+        })
     }
 
     // An independent update can only start a transaction at the
@@ -272,24 +260,14 @@ impl TransactionQueue {
     fn consider(&mut self, key: Key, root: Update, candidate: bool, ready: &mut Vec<Transaction>) -> bool {
         let before = self.pending.len();
         self.collect_children(&root, candidate);
-        let state = if candidate {
-            self.state(&key.0, &root)
-        } else {
-            BlockerState::Pending
-        };
-        match state {
-            BlockerState::Cancelled => self.children.clear(),
-            BlockerState::Released => {
-                ready.push(Transaction::ready((key.0, root.id), &mut self.children));
-            }
-            BlockerState::Pending => {
-                self.pending
-                    .extend(self.children.drain(..).map(|(s, u)| ((s, u.id.0), u)));
-                self.roots.push_back(key.clone());
-                self.pending.insert(key, root);
-                return false;
-            }
+        if !candidate || self.is_blocked(&key.0, &root) {
+            self.pending
+                .extend(self.children.drain(..).map(|(s, u)| ((s, u.id.0), u)));
+            self.roots.push_back(key.clone());
+            self.pending.insert(key, root);
+            return false;
         }
+        ready.push(Transaction::ready((key.0, root.id), &mut self.children));
         // Taking a shared prefix can make a different root eligible.
         self.pending.len() < before
     }

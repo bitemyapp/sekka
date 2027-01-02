@@ -165,7 +165,12 @@ impl PrivateSurfaceData {
         // Don't hold the mutex while the hooks are invoked.
         drop(guard);
         let hooks = std::mem::take(&mut my_data.destruction_hooks);
+        // A compositor may hold a dead surface handle long after teardown.
+        // Release any unsubmitted fences and timers outside its lock.
+        let synchronized = std::mem::take(&mut my_data.synchronized);
+        let blockers = std::mem::take(&mut my_data.blockers);
         drop(my_data);
+        drop((synchronized, blockers));
         for hook in hooks {
             (hook.cb)(state, surface)
         }

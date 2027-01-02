@@ -48,10 +48,24 @@ The local behavior changes are concentrated in three places.
   client storage. A [Pixman image](src/backend/renderer/pixman/mod.rs)
   keeps a read alive across clones.
 
-Changes to the public interface include the non-cloneable attachment in
-`BufferAssignment::NewBuffer`, the distinction between `is_mapped()` and
-`buffer()`, and the synchronized commit callback. Keep these in mind when
-porting compositor code from upstream.
+## Porting from upstream
+
+- `BufferAssignment::NewBuffer` carries a non-cloneable attachment.
+  An attach that was never committed does not earn a release. Multiple
+  simultaneous reads of one SHM buffer earn a single release at the end.
+- `on_commit_buffer_handler_with_shm` offers a scoped `ShmUpload`.
+  The sealed `CopyShm` trait permits an independent GLES copy.
+  `GlesError::ShmUploadError` leaves the buffer retained for retry.
+  Use `is_mapped()` to test for content. After a copy, `buffer()` is empty.
+  If the only drawing context is lost, new content needs a new commit.
+- `commit_synchronized` identifies callbacks covered by the root.
+  Effective desynchronization submits previously synchronized commits.
+  A child position changes on the parent's commit. The hidden
+  `Cacheable::COMMIT_ON_PARENT` flag is reserved for that position state.
+- Blockers express readiness (`Pending` or `Released`). The fork drops
+  `BlockerState::Cancelled`. Discarding the dependencies of a cancelled
+  parent could strand an independent child or bypass a shared fence.
+  None of the built-in blockers or Aizome's timers requires cancellation.
 
 ## Integrating changes
 

@@ -56,7 +56,10 @@ use crate::utils::Serial;
 /// be to copy `self` into the current state, but more complex cases require
 /// additional logic.
 pub trait Cacheable: Default {
-    /// The parent snapshots and applies this state on its own commit.
+    /// Reserved for SubsurfaceCachedState. ChildPositions snapshots and
+    /// applies it on the parent commit. Other types must keep the default,
+    /// or their commits will be skipped without a parent-side writer.
+    #[doc(hidden)]
     const COMMIT_ON_PARENT: bool = false;
 
     /// Produce a new state to be cached from the pending state

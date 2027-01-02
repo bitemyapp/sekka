@@ -600,8 +600,7 @@ pub fn remove_destruction_hook(surface: &WlSurface, hook_id: HookId) {
 /// Adds a blocker for the currently queued up state changes of the given surface.
 ///
 /// Blockers will delay the pending state to be applied on the next commit until
-/// all of them return the state `Released`. Any blocker returning `Cancelled` will
-/// discard all changes.
+/// all of them return the state `Released`.
 ///
 /// The module will only evaluate blocker states on commit. If a blocker
 /// becomes ready later, a call to [`CompositorClientState::blocker_cleared`] is necessary
@@ -692,7 +691,7 @@ impl Default for CompositorClientState {
 
 impl CompositorClientState {
     /// To be called, when a previously added blocker (via [`add_blocker`])
-    /// got `Released` or `Cancelled` from being `Pending` previously for any
+    /// changed from `Pending` to `Released` for any
     /// surface belonging to this client.
     pub fn blocker_cleared<D: CompositorHandler + 'static>(&self, state: &mut D, dh: &DisplayHandle) {
         let transactions = if let Some(queue) = self.queue.lock().unwrap().as_mut() {
