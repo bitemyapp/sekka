@@ -878,7 +878,9 @@ fn detached_fifo_waiter(renderer: &str) {
     let first = a.buffer(60, 40, 0xaa2244);
     let next = a.buffer(60, 40, 0x22aa44);
 
-    delay_commit(&timer, Duration::from_millis(300));
+    // The first backstop tick at one second sees no installed barrier.
+    // It must rearm and let the next tick wake the detached child.
+    delay_commit(&timer, Duration::from_millis(1500));
     fifo.set_barrier();
     child.attach(Some(&first), 0, 0);
     child.commit();
