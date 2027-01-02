@@ -146,6 +146,10 @@
         installer.config
       ]
       ++ builtins.map (s: s.configuration) (builtins.attrValues installer.config.specialisation);
+      # What the menu's "Disable display-manager" entry passes, as the live
+      # session reads it (modules/live-text-console.nix).
+      textLoginParameter =
+        installer.config.systemd.services.sekka-live-text-login.unitConfig.ConditionKernelCommandLine;
       menuLabel =
         c:
         c.isoImage.prependToMenuLabel
@@ -225,6 +229,10 @@
           application-cache = import ./nix/iso-application-cache-test.nix {
             inherit pkgs applicationCatalog installer;
           };
+          boot-menu = import ./nix/iso-boot-menu-test.nix {
+            inherit pkgs textLoginParameter;
+            iso = self.packages.${system}.iso;
+          };
         };
       };
       apps.${system} = {
@@ -248,7 +256,11 @@
         default = self.packages.${system}.iso;
         iso = import ./nix/verified-iso.nix {
           inherit pkgs;
-          iso = installer.config.system.build.isoImage;
+          # Nixpkgs's image with two boot-menu corrections.
+          iso = import ./nix/iso-boot-menu.nix {
+            inherit pkgs textLoginParameter;
+            iso = installer.config.system.build.isoImage;
+          };
         };
         inherit tools calamares;
         sekka-discord = import ./nix/sekka-discord.nix { inherit pkgs; };
@@ -811,6 +823,7 @@
         boot-splash = import ./nix/boot-splash-test.nix { inherit pkgs; };
         boot-splash-choice = import ./nix/boot-splash-choice-test.nix { inherit pkgs inputs; };
         auto-login-choice = import ./nix/auto-login-choice-test.nix { inherit pkgs inputs; };
+        live-text-console = import ./nix/live-text-console-test.nix { inherit pkgs; };
         prebuilt-binaries = import ./nix/prebuilt-binaries-vm-test.nix { inherit pkgs; };
         fish = import ./nix/fish-vm-test.nix {
           inherit pkgs;
