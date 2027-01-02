@@ -1393,7 +1393,7 @@ mod release_tests {
 
         fn assert_rejected_points_are_discarded(kind: RejectedBuffer, destroy_surface: bool) {
             let Some((device, _)) = timeline() else {
-                eprintln!(
+                tracing::warn!(
                     "Skipped rejected explicit-sync protocol test: no render node with timeline support"
                 );
                 return;
@@ -1475,7 +1475,6 @@ mod release_tests {
             let after_reader = timeline.query_signalled_point().unwrap();
             drop(fixture);
             let after_teardown = timeline.query_signalled_point().unwrap();
-            eprintln!("{kind:?}, destroy_surface={destroy_surface}: after_rejection={after_rejection}, after_cleanup={after_cleanup}, after_reader={after_reader}, after_teardown={after_teardown}");
             assert_eq!(after_rejection, 0, "rejected commit completed an active reader");
             assert_eq!(
                 after_cleanup, 0,
@@ -1524,7 +1523,7 @@ mod release_tests {
         #[test]
         fn valid_protocol_points_survive_attachment_free_commit_and_null_replacement() {
             let Some((device, _)) = timeline() else {
-                eprintln!(
+                tracing::warn!(
                     "Skipped valid explicit-sync protocol control: no render node with timeline support"
                 );
                 return;
