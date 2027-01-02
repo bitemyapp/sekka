@@ -30,6 +30,10 @@ use super::{
 
 use tracing::trace;
 
+#[cfg(test)]
+#[path = "topology_tests.rs"]
+mod topology_tests;
+
 /*
  * wl_compositor
  */
@@ -527,6 +531,10 @@ impl SubsurfaceUserData {
     }
 }
 /// The cached state associated with a subsurface
+///
+/// Position belongs to the parent's applied commit. Committing this type's
+/// pending value through the child's ordinary cache does not change it;
+/// `wl_subsurface.set_position` records the update on the parent instead.
 #[derive(Debug)]
 pub struct SubsurfaceCachedState {
     /// Location of the top-left corner of this subsurface
@@ -630,10 +638,43 @@ impl Cacheable for ChildOrder {
         }
     }
 
-    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+    fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
         if self.changed {
+            // A blocked parent snapshot can outlive role destruction. Do
+            // not restore its historical weak entries when it finally applies.
+            self.children.retain(|entry| {
+                entry.as_ref().is_none_or(|role| {
+                    role.upgrade().is_ok_and(|role| {
+                        PrivateSurfaceData::get_parent(role.data::<SubsurfaceUserData>().unwrap().surface())
+                            .is_some()
+                    })
+                })
+            });
             *into = self;
         }
+    }
+}
+
+// Unlink both association and visible metadata through the same teardown
+// path, even when a client destroys the surface before its role object.
+pub(super) fn remove_child_metadata(child: &WlSurface, states: &super::SurfaceData) {
+    let keep = |role: &Weak<WlSubsurface>| {
+        role.upgrade()
+            .is_ok_and(|role| role.data::<SubsurfaceUserData>().unwrap().surface() != child)
+    };
+    let mut order = states.cached_state.get::<ChildOrder>();
+    let pending = order.pending();
+    let previous = pending.children.len();
+    pending.children.retain(|entry| entry.as_ref().is_none_or(&keep));
+    pending.changed |= pending.children.len() != previous;
+    order
+        .current()
+        .children
+        .retain(|entry| entry.as_ref().is_none_or(&keep));
+    if states.cached_state.has::<ChildPositions>() {
+        let mut positions = states.cached_state.get::<ChildPositions>();
+        positions.pending().0.retain(|role, _| keep(role));
+        positions.current().0.retain(|role, _| keep(role));
     }
 }
 
@@ -783,31 +824,9 @@ where
     fn destroyed(
         state: &mut D,
         _client_id: wayland_server::backend::ClientId,
-        object: &WlSubsurface,
+        _object: &WlSubsurface,
         data: &SubsurfaceUserData,
     ) {
-        if let Some(parent) = PrivateSurfaceData::get_parent(&data.surface) {
-            PrivateSurfaceData::with_states(&parent, |state| {
-                let mut order = state.cached_state.get::<ChildOrder>();
-                order
-                    .pending()
-                    .children
-                    .retain(|role| role.as_ref() != Some(&object.downgrade()));
-                order
-                    .current()
-                    .children
-                    .retain(|role| role.as_ref() != Some(&object.downgrade()));
-                order.pending().changed = true;
-                if state.cached_state.has::<ChildPositions>() {
-                    state
-                        .cached_state
-                        .get::<ChildPositions>()
-                        .pending()
-                        .0
-                        .remove(&object.downgrade());
-                }
-            });
-        }
         PrivateSurfaceData::unset_parent(&data.surface);
         PrivateSurfaceData::with_states(&data.surface, |state| {
             state

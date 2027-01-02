@@ -1,0 +1,13 @@
+[package]
+name = "aizome-dev"
+description = "Build an Aizome checkout as the running session was built and reload it live"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aizome-ipc.workspace = true
+serde_json.workspace = true
+toml.workspace = true

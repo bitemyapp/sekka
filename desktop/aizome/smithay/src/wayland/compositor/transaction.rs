@@ -95,7 +95,13 @@ pub(super) enum Schedule {
 pub(crate) struct Transaction {
     // The common one-surface transaction needs no collection allocation.
     root: (Weak<WlSurface>, Serial),
-    descendants: IndexMap<Weak<WlSurface>, Serial>,
+    descendants: IndexMap<Weak<WlSurface>, Descendant>,
+}
+
+#[derive(Debug)]
+struct Descendant {
+    id: Serial,
+    covered: bool,
 }
 
 impl fmt::Debug for Box<dyn Blocker + Send> {
@@ -116,38 +122,57 @@ impl Transaction {
         // in order. Notify the compositor just once per surface.
         let mut descendants = IndexMap::new();
         for (child, update) in children.drain(..) {
-            let latest = descendants.entry(child).or_insert(update.id);
-            if *latest < update.id {
-                *latest = update.id;
+            let descendant = descendants.entry(child).or_insert(Descendant {
+                id: update.id,
+                covered: false,
+            });
+            if descendant.id < update.id {
+                descendant.id = update.id;
             }
         }
         Self { root, descendants }
     }
 
-    pub(crate) fn apply<C: CompositorHandler + 'static>(self, dh: &DisplayHandle, state: &mut C) {
+    pub(crate) fn apply<C: CompositorHandler + 'static>(mut self, dh: &DisplayHandle, state: &mut C) {
         // The root was fixed at submission. A later set_sync/set_desync
         // cannot change which commit makes the whole tree visible.
-        let mut detached = Vec::new();
-        for (surface, id) in &self.descendants {
+        let mut has_detached = false;
+        // All cached values, parent positions and membership must be
+        // visible before any hook or compositor callback can observe them.
+        for index in 0..self.descendants.len() {
+            let (surface, descendant) = self.descendants.get_index(index).unwrap();
             let Some(child) = live(surface) else { continue };
             // A delayed commit can outlive the child's role or parent.
             // Only defer rendering if the submitted tree still covers it.
-            let covered = PrivateSurfaceData::apply_state(&child, *id, dh, |parent| {
+            let covered = PrivateSurfaceData::apply_state(&child, descendant.id, dh, |parent| {
                 self.root.0 == *parent || self.descendants.contains_key(&parent.downgrade())
             });
+            self.descendants.get_index_mut(index).unwrap().1.covered = covered;
+            has_detached |= !covered;
+        }
+        if let Some(root) = live(&self.root.0) {
+            PrivateSurfaceData::apply_state(&root, self.root.1, dh, |_| false);
+        }
+        for (surface, descendant) in &self.descendants {
+            let Some(child) = live(surface) else { continue };
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &child);
-            if covered {
+            if descendant.covered {
                 state.commit_synchronized(&child);
-            } else {
-                detached.push(child);
             }
         }
-        for child in detached {
-            state.commit(&child);
+        // Preserve detached callbacks after the descendant hooks without
+        // allocating another collection. The common covered tree skips this pass.
+        if has_detached {
+            for (surface, descendant) in &self.descendants {
+                if !descendant.covered {
+                    if let Some(child) = live(surface) {
+                        state.commit(&child);
+                    }
+                }
+            }
         }
-        let (surface, id) = self.root;
+        let (surface, _) = self.root;
         if let Some(root) = live(&surface) {
-            PrivateSurfaceData::apply_state(&root, id, dh, |_| false);
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &root);
             state.commit(&root);
         }

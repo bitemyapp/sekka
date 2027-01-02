@@ -27,6 +27,9 @@ mod texture;
 mod uniform;
 mod version;
 
+#[cfg(all(test, feature = "wayland_frontend"))]
+mod shm_import_tests;
+
 pub use error::*;
 use format::*;
 pub use shaders::*;
@@ -782,7 +785,8 @@ impl ImportMemWl for GlesRenderer {
                 .unwrap()
         });
 
-        with_buffer_contents(buffer, |ptr, len, data| {
+        let id = self.context_id();
+        let result = with_buffer_contents(buffer, |ptr, len, data| {
             let offset = data.offset;
             let width = data.width;
             let height = data.height;
@@ -829,7 +833,6 @@ impl ImportMemWl for GlesRenderer {
                 }
             }
 
-            let id = self.context_id();
             let texture = GlesTexture(
                 surface_lock
                     .as_ref()
@@ -846,7 +849,7 @@ impl ImportMemWl for GlesRenderer {
                         unsafe { self.gl.GenTextures(1, &mut tex) };
                         // new texture, upload in full
                         upload_full = true;
-                        let new = Arc::new(GlesTextureInternal {
+                        Arc::new(GlesTextureInternal {
                             texture: tex,
                             sync: RwLock::default(),
                             format: Some(internal_format),
@@ -856,11 +859,7 @@ impl ImportMemWl for GlesRenderer {
                             size: (width, height).into(),
                             egl_images: None,
                             destruction_callback_sender: self.destruction_callback_sender.clone(),
-                        });
-                        if let Some(cache) = surface_lock.as_mut() {
-                            cache.insert(id, new.clone());
-                        }
-                        new
+                        })
                     }),
             );
 
@@ -925,15 +924,32 @@ impl ImportMemWl for GlesRenderer {
             // authorize release or serve as the base of a partial update.
             let error = unsafe { self.gl.GetError() };
             if error != ffi::NO_ERROR {
-                if let Some(cache) = surface_lock.as_mut() {
-                    cache.remove(&self.context_id());
-                }
                 return Err(GlesError::ShmUploadError(error));
             }
 
-            Ok(texture)
+            Ok((texture, upload_full))
         })
-        .map_err(GlesError::BufferAccessError)?
+        .map_err(GlesError::BufferAccessError)
+        .and_then(|upload| upload);
+
+        match result {
+            Ok((texture, created)) => {
+                // Publish only after GL and guarded SHM access succeed,
+                // including the outer SIGBUS check.
+                if created {
+                    if let Some(cache) = surface_lock.as_mut() {
+                        cache.insert(id, texture.0.clone());
+                    }
+                }
+                Ok(texture)
+            }
+            Err(error) => {
+                if let Some(cache) = surface_lock.as_mut() {
+                    cache.remove(&id);
+                }
+                Err(error)
+            }
+        }
     }
 }
 

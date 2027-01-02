@@ -360,8 +360,8 @@ Every in-scope file was audited.
 | SVC-10 | Greeter power action and its error | Low |  | implicit | `desktop/aizome/crates/aizome-greeter/src/app.rs:135` |
 | SVC-11 | Greeter's private compositor and process teardown | Low |  | implicit | `desktop/aizome/crates/aizome-greeter/src/compositor.rs:15` |
 | [SVC-12](implicit-state-machines/kit-services.md#svc-12) | greetd login conversation | High |  | implicit | `desktop/aizome/crates/aizome-greeter/src/login.rs:48` |
-| SVC-13 | aizome-dev watch-and-reload loop | Low |  | implicit | `desktop/aizome/crates/aizome-ipc/src/bin/aizome-dev.rs:555` |
-| SVC-14 | aizome-dev app restart | Low |  | implicit | `desktop/aizome/crates/aizome-ipc/src/bin/aizome-dev.rs:686` |
+| SVC-13 | aizome-dev watch-and-reload loop | Low |  | implicit | `desktop/aizome/crates/aizome-dev/src/main.rs:555` |
+| SVC-14 | aizome-dev app restart | Low |  | implicit | `desktop/aizome/crates/aizome-dev/src/main.rs:686` |
 | SVC-15 | Share picker's pick-area wait | Low |  | implicit | `desktop/aizome/crates/aizome-ipc/src/bin/aizome-share-picker.rs:105` |
 | SVC-16 | `aizomectl reload --offer` flow | Low |  | implicit | `desktop/aizome/crates/aizome-ipc/src/bin/aizomectl.rs:789` |
 | SVC-17 | IPC client connection modes | Low |  | implicit | `desktop/aizome/crates/aizome-ipc/src/lib.rs:1046` |

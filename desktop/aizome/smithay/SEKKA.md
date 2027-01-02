@@ -64,10 +64,12 @@ The local behavior changes are concentrated in these areas.
   Only a commit arms a release point. Pending points can be discarded,
   and surface cleanup survives destruction and recreation of the
   explicit-sync protocol object.
-- Request generations in the shared typestate library use invariant
-  lifetime brands. Tickets from two issuers of the same request kind
-  cannot be exchanged. A synchronous or asynchronous owner establishes
-  the scope without allocating a runtime identity.
+- Request generations keep the API used by the pending state-machine
+  work in #290, including long-lived owners and detached workers. Each
+  issued request gets a nonzero, process-unique number. Issuers and tickets
+  remain one word; checking and retirement are local, while issuing uses
+  one relaxed atomic advance. This fixes cross-issuer confusion without
+  adding work to Smithay's buffer path, which uses `machine!`.
 
 ## Porting from upstream
 
@@ -129,13 +131,16 @@ any missing development dependencies. Subsequent runs in that copy can
 use `--locked`. On a machine with syncobj timeline support, require the
 kernel cases to execute with `SMITHAY_TEST_REQUIRE_SYNCOBJ=1`; an absent
 or unsuitable device then fails the suite instead of skipping them.
+Also set `SMITHAY_TEST_REQUIRE_GLES=1` to require the real GLES SHM fault
+and texture-reuse regressions. They otherwise report an explicit skip
+when no EGL device is available.
 
 ```sh
 scratch=$(mktemp -d)
-git archive HEAD desktop/aizome/smithay desktop/aizome/crates/aizome-typestate |
+git archive HEAD desktop/aizome/smithay desktop/aizome/wayland-backend desktop/aizome/crates/aizome-typestate |
   tar -x -C "$scratch"
 fork="$scratch/desktop/aizome/smithay"
 cp desktop/aizome/Cargo.lock "$fork/Cargo.lock"
-SMITHAY_TEST_REQUIRE_SYNCOBJ=1 cargo test --manifest-path "$fork/Cargo.toml" --lib --no-default-features \
+SMITHAY_TEST_REQUIRE_SYNCOBJ=1 SMITHAY_TEST_REQUIRE_GLES=1 cargo test --manifest-path "$fork/Cargo.toml" --lib --no-default-features \
   --features backend_drm,backend_gbm,backend_egl,backend_libinput,backend_udev,backend_session_libseat,backend_winit,desktop,renderer_gl,renderer_pixman,renderer_multi,wayland_frontend
 ```

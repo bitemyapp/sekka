@@ -330,6 +330,7 @@ rustPlatform.buildRustPackage (
       ln -s ../../dbus-1/interfaces/org.aizome.DisplayScales.xml $out/share/accountsservice/interfaces/org.aizome.DisplayScales.xml
       install -m755 $rel/aizome $out/bin/aizome
       install -Dm644 smithay/LICENSE.txt $out/share/licenses/aizome/Smithay-MIT.txt
+      install -Dm644 wayland-backend/LICENSE.txt $out/share/licenses/aizome/Wayland-backend-MIT.txt
       # The core, the logic it loads, and the std they share.
       install -m644 $rel/libaizome_comp_core.so $rel/libaizome_comp_logic.so $out/lib/aizome/
       install -m644 "$(rustc --print sysroot)"/lib/rustlib/${target}/lib/libstd-*.so $out/lib/aizome/

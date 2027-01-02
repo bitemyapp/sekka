@@ -57,13 +57,21 @@ use wayland_server::{
 };
 
 use super::{
-    compositor::{self, with_states, BufferAssignment, Cacheable, HookId, SurfaceAttributes},
+    compositor::{self, with_states, BufferAssignment, Cacheable, SurfaceAttributes},
     dmabuf::get_dmabuf,
 };
 use crate::backend::drm::DrmDeviceFd;
 
 mod sync_point;
 pub use sync_point::*;
+
+#[cfg(test)]
+pub(crate) fn test_point(timeline: &DrmTimeline, point: u64) -> DrmSyncPoint {
+    DrmSyncPoint {
+        timeline: timeline.clone(),
+        point,
+    }
+}
 
 /// Test if DRM device supports `syncobj_eventfd`.
 // Similar to test used in Mutter
@@ -111,21 +119,35 @@ impl compositor::MergeReleasePoint for DrmSyncPoint {
 #[derive(Debug, Default)]
 enum BufferReleaseOwnership {
     #[default]
+    // No attachment change. Newly set points still have no committed owner.
     Pending,
     // A precommit hook has identified the buffer, but no commit owns it yet.
     Prepared(wayland_server::protocol::wl_buffer::WlBuffer),
+    // An implicit attachment or NULL replaces any unconsumed explicit state.
+    Replaced,
     Committed(wayland_server::protocol::wl_buffer::WlBuffer),
 }
 
-// This state and its one destruction hook belong to the wl_surface. Destroying
-// or recreating its protocol add-on must not orphan committed cached points.
+// This state and its hooks belong to the wl_surface. Destroying or recreating
+// its protocol add-on must not orphan committed points or attachment tracking.
 #[derive(Debug, Default)]
 struct SyncobjSurfaceState {
     object: RefCell<Option<WpLinuxDrmSyncobjSurfaceV1>>,
 }
 
 impl DrmSyncobjCachedState {
-    pub(crate) fn take_points(&mut self) -> (Option<DrmSyncPoint>, Option<DrmSyncPoint>) {
+    pub(crate) fn take_points(
+        &mut self,
+        buffer: &wayland_server::protocol::wl_buffer::WlBuffer,
+    ) -> (Option<DrmSyncPoint>, Option<DrmSyncPoint>) {
+        if !matches!(&self.buffer, BufferReleaseOwnership::Committed(owned)
+            if owned.id() == buffer.id() && owned.handle().same_backend(buffer.handle()))
+        {
+            // A point belongs only to its committed attachment. Discarding a
+            // mismatched state releases its original buffer through Drop.
+            *self = Self::default();
+            return (None, None);
+        }
         // Identity is only needed while this state owns its release point.
         // The renderer's attachment takes over that ownership now.
         self.buffer = BufferReleaseOwnership::Pending;
@@ -158,7 +180,7 @@ impl Cacheable for DrmSyncobjCachedState {
     }
 
     fn merge_into(mut self, into: &mut Self, _dh: &DisplayHandle) {
-        if self.acquire_point.is_some() && self.release_point.is_some() {
+        if !matches!(self.buffer, BufferReleaseOwnership::Pending) {
             // The replaced state drops its unconsumed release point. Points
             // moved into a renderer buffer remain owned by that buffer.
             std::mem::swap(into, &mut self);
@@ -257,33 +279,45 @@ where
 fn commit_hook<D: DrmSyncobjHandler>(_data: &mut D, _dh: &DisplayHandle, surface: &WlSurface) {
     compositor::with_states(surface, |states| {
         let mut cached = states.cached_state.get::<SurfaceAttributes>();
-        let pending = cached.pending();
-        let new_buffer = pending.buffer.as_ref().and_then(|buffer| match buffer {
+        let attrs = cached.pending();
+        let new_buffer = attrs.buffer.as_ref().and_then(|buffer| match buffer {
             BufferAssignment::NewBuffer(buffer) => Some(buffer),
             _ => None,
         });
+        let mut syncobj_cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        let pending = syncobj_cached.pending();
+        // This surface hook survives destruction of the protocol add-on. A
+        // replacement without sync points must retire the old explicit state,
+        // while a commit without an attachment must preserve it.
+        pending.buffer = match (
+            pending.release_point.as_ref(),
+            pending.acquire_point.as_ref(),
+            new_buffer,
+        ) {
+            (Some(_), Some(_), Some(buffer)) => BufferReleaseOwnership::Prepared((**buffer).clone()),
+            _ if attrs.buffer.is_some() => BufferReleaseOwnership::Replaced,
+            _ => BufferReleaseOwnership::Pending,
+        };
         if let Some(data) = states.data_map.get::<SyncobjSurfaceState>() {
             if let Some(syncobj_surface) = data.object.borrow().as_ref() {
-                let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
-                let pending = cached.pending();
-                pending.buffer = match (pending.release_point.as_ref(), new_buffer) {
-                    (Some(_), Some(buffer)) => BufferReleaseOwnership::Prepared((**buffer).clone()),
-                    _ => BufferReleaseOwnership::Pending,
-                };
-                if pending.acquire_point.is_some() && new_buffer.is_none() {
+                if (pending.acquire_point.is_some() || pending.release_point.is_some())
+                    && new_buffer.is_none()
+                {
                     syncobj_surface.post_error(
                         wp_linux_drm_syncobj_surface_v1::Error::NoBuffer as u32,
-                        "acquire point without buffer".to_string(),
+                        "sync points without buffer".to_string(),
                     );
                 } else if pending.acquire_point.is_some() && pending.release_point.is_none() {
                     syncobj_surface.post_error(
                         wp_linux_drm_syncobj_surface_v1::Error::NoReleasePoint as u32,
                         "acquire point without release point".to_string(),
                     );
-                } else if pending.acquire_point.is_none() && pending.release_point.is_some() {
+                } else if pending.acquire_point.is_none()
+                    && (pending.release_point.is_some() || new_buffer.is_some())
+                {
                     syncobj_surface.post_error(
                         wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint as u32,
-                        "release point without acquire point".to_string(),
+                        "buffer or release point without acquire point".to_string(),
                     );
                 } else if let (Some(acquire), Some(release)) =
                     (pending.acquire_point.as_ref(), pending.release_point.as_ref())
@@ -353,15 +387,14 @@ where
                     );
                     return;
                 }
-                let commit_hook_id = compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
                 if install_cleanup {
+                    compositor::add_pre_commit_hook::<D, _>(&surface, commit_hook);
                     compositor::add_destruction_hook::<D, _>(&surface, destruction_hook);
                 }
                 let syncobj_surface = data_init.init::<_, _>(
                     id,
                     DrmSyncobjSurfaceData {
                         surface: surface.downgrade(),
-                        commit_hook_id,
                     },
                 );
                 with_states(&surface, |states| {
@@ -403,7 +436,6 @@ where
 #[derive(Debug)]
 pub struct DrmSyncobjSurfaceData {
     surface: WlWeak<WlSurface>,
-    commit_hook_id: HookId,
 }
 
 impl<D> Dispatch<WpLinuxDrmSyncobjSurfaceV1, DrmSyncobjSurfaceData, D> for DrmSyncobjState
@@ -422,7 +454,6 @@ where
         match request {
             wp_linux_drm_syncobj_surface_v1::Request::Destroy => {
                 if let Ok(surface) = data.surface.upgrade() {
-                    compositor::remove_pre_commit_hook(&surface, data.commit_hook_id.clone());
                     with_states(&surface, |states| {
                         *states
                             .data_map
@@ -756,7 +787,7 @@ mod release_tests {
             release_point: Some(point(&timeline, 2)),
             buffer: BufferReleaseOwnership::Committed(buffer.clone()),
         };
-        let points = cached.take_points();
+        let points = cached.take_points(&buffer);
         display
             .handle()
             .backend_handle()
@@ -807,6 +838,57 @@ mod release_tests {
         assert_uncommitted_release_point_is_discarded(true);
     }
 
+    #[test]
+    fn mismatched_buffer_cannot_take_explicit_points() {
+        let Some((_device, timeline)) = timeline() else {
+            return;
+        };
+        let (_display, _client, first) = resource();
+        let second = first
+            .client()
+            .unwrap()
+            .create_resource::<WlBuffer, _, TestState>(
+                &_display.handle(),
+                1,
+                first.data::<Dmabuf>().unwrap().clone(),
+            )
+            .unwrap();
+        let retained = Buffer::with_implicit(first.clone());
+        let mut cached = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 3)),
+            release_point: Some(point(&timeline, 4)),
+            buffer: BufferReleaseOwnership::Committed(first),
+        };
+        let (acquire, release) = cached.take_points(&second);
+        assert!(acquire.is_none() && release.is_none());
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(retained);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
+    #[test]
+    fn buffer_from_another_backend_cannot_take_explicit_points() {
+        let Some((_device, timeline)) = timeline() else {
+            return;
+        };
+        let (_first_display, _first_client, first) = resource();
+        let (_second_display, _second_client, second) = resource();
+        if !cfg!(feature = "use_system_lib") {
+            assert_eq!(first.id(), second.id(), "exercise colliding Rust backend IDs");
+        }
+        let retained = Buffer::with_implicit(first.clone());
+        let mut cached = DrmSyncobjCachedState {
+            acquire_point: Some(point(&timeline, 3)),
+            release_point: Some(point(&timeline, 4)),
+            buffer: BufferReleaseOwnership::Committed(first),
+        };
+        let (acquire, release) = cached.take_points(&second);
+        assert!(acquire.is_none() && release.is_none());
+        assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        drop(retained);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+    }
+
     mod lifecycle {
         use super::*;
         use wayland_client::{
@@ -824,6 +906,9 @@ mod release_tests {
         struct LifecycleState {
             compositor: compositor::CompositorState,
             surfaces: Vec<WlSurface>,
+            dmabuf: crate::wayland::dmabuf::DmabufState,
+            buffers: Vec<WlBuffer>,
+            shm: crate::wayland::shm::ShmState,
         }
 
         impl compositor::CompositorHandler for LifecycleState {
@@ -855,9 +940,33 @@ mod release_tests {
             fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
         }
 
+        impl crate::wayland::dmabuf::DmabufHandler for LifecycleState {
+            fn dmabuf_state(&mut self) -> &mut crate::wayland::dmabuf::DmabufState {
+                &mut self.dmabuf
+            }
+            fn dmabuf_imported(
+                &mut self,
+                _: &crate::wayland::dmabuf::DmabufGlobal,
+                _: Dmabuf,
+                notifier: crate::wayland::dmabuf::ImportNotifier,
+            ) {
+                // Accept metadata and real protocol identities without importing
+                // pixels. The fixture file is never read by a graphics renderer.
+                self.buffers.push(notifier.successful::<Self>().unwrap());
+            }
+        }
+
+        impl crate::wayland::shm::ShmHandler for LifecycleState {
+            fn shm_state(&self) -> &crate::wayland::shm::ShmState {
+                &self.shm
+            }
+        }
+
+        crate::delegate_shm!(LifecycleState);
+        crate::delegate_single_pixel_buffer!(LifecycleState);
         crate::delegate_compositor!(LifecycleState);
         crate::delegate_drm_syncobj!(LifecycleState);
-        wayland_server::delegate_dispatch!(LifecycleState: [WlBuffer: Dmabuf] => crate::wayland::dmabuf::DmabufState);
+        crate::delegate_dmabuf!(LifecycleState);
 
         #[derive(Default)]
         struct Events {
@@ -899,6 +1008,14 @@ mod release_tests {
         wayland_client::delegate_noop!(Events: ignore wayland_client::protocol::wl_subsurface::WlSubsurface);
         wayland_client::delegate_noop!(Events: ignore client_manager::WpLinuxDrmSyncobjManagerV1);
         wayland_client::delegate_noop!(Events: ignore client_sync::WpLinuxDrmSyncobjSurfaceV1);
+
+        wayland_client::delegate_noop!(Events: ignore wayland_client::protocol::wl_buffer::WlBuffer);
+        wayland_client::delegate_noop!(Events: ignore wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1);
+        wayland_client::delegate_noop!(Events: ignore wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::ZwpLinuxBufferParamsV1);
+
+        wayland_client::delegate_noop!(Events: ignore wayland_client::protocol::wl_shm::WlShm);
+        wayland_client::delegate_noop!(Events: ignore wayland_client::protocol::wl_shm_pool::WlShmPool);
+        wayland_client::delegate_noop!(Events: ignore wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1);
 
         struct ClientSession {
             connection: Connection,
@@ -943,6 +1060,9 @@ mod release_tests {
             role: client_sync::WpLinuxDrmSyncobjSurfaceV1,
             server_child: WlSurface,
             server_buffer: WlBuffer,
+            client_dmabuf:
+                wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+            registry: wl_registry::WlRegistry,
         }
 
         impl Fixture {
@@ -952,7 +1072,18 @@ mod release_tests {
                 let mut state = LifecycleState {
                     compositor: compositor::CompositorState::new_v6::<LifecycleState>(&dh),
                     surfaces: Vec::new(),
+                    dmabuf: crate::wayland::dmabuf::DmabufState::new(),
+                    buffers: Vec::new(),
+                    shm: crate::wayland::shm::ShmState::new::<LifecycleState>(&dh, []),
                 };
+                crate::wayland::single_pixel_buffer::SinglePixelBufferState::new::<LifecycleState>(&dh);
+                state.dmabuf.create_global::<LifecycleState>(
+                    &dh,
+                    [crate::backend::allocator::Format {
+                        code: Fourcc::Xrgb8888,
+                        modifier: Modifier::Linear,
+                    }],
+                );
                 dh.create_global::<LifecycleState, WpLinuxDrmSyncobjManagerV1, _>(
                     1,
                     DrmSyncobjGlobalData {
@@ -963,7 +1094,7 @@ mod release_tests {
                 socket
                     .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                     .unwrap();
-                let server_client = dh
+                let _server_client = dh
                     .insert_client(server, Arc::new(LifecycleClient::default()))
                     .unwrap();
                 let connection = Connection::from_socket(socket).unwrap();
@@ -988,15 +1119,15 @@ mod release_tests {
                 let role = manager.get_surface(&child, &qh, ());
                 client.roundtrip(&mut display, &mut state).unwrap();
                 let server_child = state.surfaces[1].clone();
-                // Pixel import is outside this lifecycle fixture. Inject the same
-                // pending attachment and points that the protocol handlers store,
-                // then drive commit, validation and teardown through the client.
-                let mut builder =
-                    Dmabuf::builder((1, 1), Fourcc::Xrgb8888, Modifier::Linear, DmabufFlags::empty());
-                builder.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4);
-                let server_buffer = server_client
-                    .create_resource::<WlBuffer, _, LifecycleState>(&dh, 1, builder.build().unwrap())
-                    .unwrap();
+                let client_dmabuf: wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1 = registry.bind(client.global("zwp_linux_dmabuf_v1"), 3, &qh, ());
+                let params = client_dmabuf.create_params(&qh, ());
+                let file = tempfile::tempfile().unwrap();
+                file.set_len(4).unwrap();
+                params.add(file.as_fd(), 0, 0, 4, 0, 0);
+                let _buffer = params.create_immed(1, 1, Fourcc::Xrgb8888 as u32,
+                    wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags::empty(), &qh, ());
+                client.roundtrip(&mut display, &mut state).unwrap();
+                let server_buffer = state.buffers[0].clone();
                 Self {
                     display,
                     state,
@@ -1007,6 +1138,8 @@ mod release_tests {
                     role,
                     server_child,
                     server_buffer,
+                    client_dmabuf,
+                    registry,
                 }
             }
 
@@ -1112,6 +1245,259 @@ mod release_tests {
             assert_eq!(timeline.query_signalled_point().unwrap(), 0);
             drop(rendered);
             assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+        }
+        fn apply_parent(fixture: &mut Fixture) {
+            fixture.parent.commit();
+            fixture.roundtrip().unwrap();
+        }
+
+        fn replace_attachment(fixture: &mut Fixture, buffer: Option<WlBuffer>) {
+            with_states(&fixture.server_child, |states| {
+                states.cached_state.get::<SurfaceAttributes>().pending().buffer = Some(match buffer {
+                    Some(buffer) => BufferAssignment::NewBuffer(AttachedBuffer::pending(buffer)),
+                    None => BufferAssignment::Removed,
+                });
+            });
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+        }
+
+        fn new_dma(fixture: &mut Fixture) -> WlBuffer {
+            let qh = fixture.client.queue.handle();
+            let params = fixture.client_dmabuf.create_params(&qh, ());
+            let file = tempfile::tempfile().unwrap();
+            file.set_len(4).unwrap();
+            params.add(file.as_fd(), 0, 0, 4, 0, 0);
+            let _buffer = params.create_immed(
+                1,
+                1,
+                Fourcc::Xrgb8888 as u32,
+                wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_buffer_params_v1::Flags::empty(),
+                &qh,
+                (),
+            );
+            fixture.roundtrip().unwrap();
+            fixture.state.buffers.last().unwrap().clone()
+        }
+
+        fn new_non_dma(fixture: &mut Fixture, shm: bool) -> WlBuffer {
+            let qh = fixture.client.queue.handle();
+            let client_buffer = if shm {
+                let global: wayland_client::protocol::wl_shm::WlShm =
+                    fixture.registry.bind(fixture.client.global("wl_shm"), 1, &qh, ());
+                let file = tempfile::tempfile().unwrap();
+                file.set_len(4).unwrap();
+                let pool = global.create_pool(file.as_fd(), 4, &qh, ());
+                pool.create_buffer(
+                    0,
+                    1,
+                    1,
+                    4,
+                    wayland_client::protocol::wl_shm::Format::Xrgb8888,
+                    &qh,
+                    (),
+                )
+            } else {
+                let global: wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1 = fixture.registry.bind(
+                    fixture.client.global("wp_single_pixel_buffer_manager_v1"), 1, &qh, ());
+                global.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &qh, ())
+            };
+            fixture.roundtrip().unwrap();
+            fixture
+                .server_buffer
+                .client()
+                .unwrap()
+                .object_from_protocol_id(&fixture.display.handle(), client_buffer.id().protocol_id())
+                .unwrap()
+        }
+
+        fn render_child(fixture: &Fixture) {
+            crate::backend::renderer::utils::on_commit_buffer_handler_with_shm::<LifecycleState>(
+                &fixture.server_child,
+                |_| {},
+            );
+        }
+
+        fn assert_acquire(fixture: &Fixture, expected: Option<u64>) {
+            crate::backend::renderer::utils::with_renderer_surface_state(&fixture.server_child, |state| {
+                assert_eq!(state.buffer().unwrap().acquire_point().map(|p| p.point), expected);
+            })
+            .unwrap();
+        }
+
+        #[test]
+        fn no_attachment_commit_keeps_unconsumed_acquire() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, Some(3));
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+        }
+
+        #[test]
+        fn null_replacement_releases_cached_explicit() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            replace_attachment(&mut fixture, None);
+            apply_parent(&mut fixture);
+            assert_eq!(
+                timeline.query_signalled_point().unwrap(),
+                4,
+                "NULL replaced B1 but its release point remained current"
+            );
+        }
+
+        #[test]
+        fn null_replacement_waits_for_b1_retained_elsewhere() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            let retained = Buffer::with_implicit(fixture.server_buffer.clone());
+            fixture.commit_child(&timeline, true).unwrap();
+            replace_attachment(&mut fixture, None);
+            apply_parent(&mut fixture);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+            drop(retained);
+            assert_eq!(
+                timeline.query_signalled_point().unwrap(),
+                4,
+                "discarded B1 release was not deferred to its remaining reader"
+            );
+        }
+
+        #[test]
+        fn implicit_b2_after_addon_destroy_must_not_take_b1_acquire() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            let second = new_dma(&mut fixture);
+            replace_attachment(&mut fixture, Some(second));
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, None);
+        }
+
+        #[test]
+        fn implicit_b2_release_cannot_advance_retained_b1() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            let retained = Buffer::with_implicit(fixture.server_buffer.clone());
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            let second = new_dma(&mut fixture);
+            replace_attachment(&mut fixture, Some(second));
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            fixture.child.destroy();
+            fixture.roundtrip().unwrap();
+            assert_eq!(
+                timeline.query_signalled_point().unwrap(),
+                0,
+                "dropping B2 signalled B1's release while B1 still had a reader"
+            );
+            drop(retained);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+        }
+
+        #[test]
+        fn recreated_addon_no_attachment_keeps_unconsumed_acquire() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.recreate_role();
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, Some(3));
+        }
+
+        #[test]
+        fn recreated_addon_null_replacement_releases_cached_explicit() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.recreate_role();
+            replace_attachment(&mut fixture, None);
+            apply_parent(&mut fixture);
+            assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+        }
+
+        #[test]
+        fn non_dma_replacement_after_addon_destroy_retires_cached_explicit() {
+            for shm in [true, false] {
+                let Some((_device, timeline)) = timeline() else {
+                    return;
+                };
+                let mut fixture = Fixture::new();
+                let retained = Buffer::with_implicit(fixture.server_buffer.clone());
+                fixture.commit_child(&timeline, true).unwrap();
+                fixture.role.destroy();
+                fixture.roundtrip().unwrap();
+                let second = new_non_dma(&mut fixture, shm);
+                replace_attachment(&mut fixture, Some(second));
+                apply_parent(&mut fixture);
+                assert_eq!(timeline.query_signalled_point().unwrap(), 0);
+                drop(retained);
+                assert_eq!(timeline.query_signalled_point().unwrap(), 4);
+                render_child(&fixture);
+                assert_acquire(&fixture, None);
+            }
+        }
+
+        #[test]
+        fn active_addon_rejects_implicit_dma_replacement() {
+            let mut fixture = Fixture::new();
+            let second = new_dma(&mut fixture);
+            with_states(&fixture.server_child, |states| {
+                states.cached_state.get::<SurfaceAttributes>().pending().buffer =
+                    Some(BufferAssignment::NewBuffer(AttachedBuffer::pending(second)));
+            });
+            fixture.child.commit();
+            assert!(fixture.roundtrip().is_err());
+            let error = fixture.client.connection.protocol_error().unwrap();
+            assert_eq!(error.object_id, fixture.role.id().protocol_id());
+            assert_eq!(
+                error.code,
+                wp_linux_drm_syncobj_surface_v1::Error::NoAcquirePoint as u32
+            );
+        }
+
+        #[test]
+        fn destroyed_addon_no_attachment_keeps_unconsumed_acquire() {
+            let Some((_device, timeline)) = timeline() else {
+                return;
+            };
+            let mut fixture = Fixture::new();
+            fixture.commit_child(&timeline, true).unwrap();
+            fixture.role.destroy();
+            fixture.roundtrip().unwrap();
+            fixture.child.commit();
+            fixture.roundtrip().unwrap();
+            apply_parent(&mut fixture);
+            render_child(&fixture);
+            assert_acquire(&fixture, Some(3));
         }
     }
 }

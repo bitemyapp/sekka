@@ -179,6 +179,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aizome-dev"
+version = "0.1.0"
+dependencies = [
+ "aizome-ipc",
+ "serde_json",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "aizome-face"
 version = "0.1.0"
 dependencies = [
@@ -5815,8 +5824,6 @@ dependencies = [
 [[package]]
 name = "wayland-backend"
 version = "0.3.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",

@@ -8,7 +8,7 @@ use crate::{
 
 use super::{
     cache::MultiCache,
-    handlers::{is_effectively_sync, ChildOrder, ChildPositions, SurfaceUserData},
+    handlers::{is_effectively_sync, remove_child_metadata, ChildOrder, ChildPositions, SurfaceUserData},
     transaction::{Blocker, Schedule, TransactionQueue, Update},
     CompositorHandler, SurfaceAttributes, SurfaceData,
 };
@@ -124,14 +124,7 @@ impl PrivateSurfaceData {
         surface_data: &SurfaceUserData,
         surface: &WlSurface,
     ) {
-        // Don't hold the lock on `surface_data.inner`, while also locking the parent
-        let old_parent = surface_data.inner.lock().unwrap().parent.take();
-        if let Some(old_parent) = old_parent {
-            // We had a parent, lets unregister ourselves from it
-            let old_parent_mutex = &old_parent.data::<SurfaceUserData>().unwrap().inner;
-            let mut old_parent_guard = old_parent_mutex.lock().unwrap();
-            old_parent_guard.children.retain(|c| c.id() != surface.id());
-        }
+        Self::unset_parent(surface);
 
         let my_data_mutex = &surface_data.inner;
         let mut my_data = my_data_mutex.lock().unwrap();
@@ -434,9 +427,9 @@ impl PrivateSurfaceData {
         let old_parent = Self::lock_user_data(child).parent.take();
         // unregister from our parent
         if let Some(old_parent) = old_parent {
-            Self::lock_user_data(&old_parent)
-                .children
-                .retain(|c| c.id() != child.id());
+            let mut parent = Self::lock_user_data(&old_parent);
+            parent.children.retain(|c| c.id() != child.id());
+            remove_child_metadata(child, &parent.public_data);
         }
     }
 

@@ -4,8 +4,9 @@ resolver = "3"
 # Cargo.toml would break an "apps/*" glob, and every build, for everyone.
 members = ["crates/*", "apps/yukimi", "apps/kura", "apps/soroban", "apps/settei", "apps/koyomi", "apps/tenki", "apps/tokei", "apps/hako", "apps/tansu", "apps/myaku", "apps/nisshi", "apps/sumi", "apps/shashin", "apps/annai", "apps/fusen", "apps/koe", "apps/shiori", "apps/utsushi", "apps/hotaru", "apps/chanoma"]
 # Sukumo has its own workspace. Keep the Smithay fork's examples, benches
-# and development dependencies outside the Aizome build too.
-exclude = ["sukumo", "smithay"]
+# and development dependencies outside the Aizome build too, alongside
+# the backend fork's own tests.
+exclude = ["sukumo", "smithay", "wayland-backend"]
 
 [workspace.package]
 version = "0.1.0"
@@ -103,3 +104,6 @@ lto = "thin"
 moxcms = { git = "https://github.com/bitemyapp/moxcms", rev = "b63298023362c19b0ea5499c2c8d35802fc1adac" }
 zune-core = { git = "https://github.com/bitemyapp/zune-image", branch = "scaled-idct" }
 simdutf8 = { path = "../../apps/hotaru/vendor/simdutf8" }
+# Resource identity also includes its backend; preserve that identity across
+# weak handles without keeping a Wayland display alive.
+wayland-backend = { path = "wayland-backend" }

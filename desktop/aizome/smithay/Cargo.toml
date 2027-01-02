@@ -29,6 +29,10 @@ categories = ["gui"]
 license = "MIT"
 repository = "https://github.com/Smithay/smithay"
 
+# A standalone Smithay build uses the same backend identity API as Aizome.
+[patch.crates-io]
+wayland-backend = { path = "../wayland-backend" }
+
 [package.metadata.docs.rs]
 features = [
     "test_all_features",

@@ -258,10 +258,14 @@ impl RendererSurfaceState {
                 self.buffer_transform = attrs.buffer_transform.into();
 
                 if buffer.is_shm() {
+                    #[cfg(feature = "backend_drm")]
+                    {
+                        *syncobj_state = DrmSyncobjCachedState::default();
+                    }
                     new_shm = Some(buffer);
                 } else {
                     #[cfg(feature = "backend_drm")]
-                    let (acquire_point, release_point) = syncobj_state.take_points();
+                    let (acquire_point, release_point) = syncobj_state.take_points(&buffer);
                     self.buffer = SurfaceBuffer::Retained {
                         retry: None,
                         buffer: Buffer {
@@ -279,6 +283,10 @@ impl RendererSurfaceState {
                 self.textures.clear();
             }
             Some(BufferAssignment::Removed) => {
+                #[cfg(feature = "backend_drm")]
+                {
+                    *syncobj_state = DrmSyncobjCachedState::default();
+                }
                 self.reset();
                 return;
             }

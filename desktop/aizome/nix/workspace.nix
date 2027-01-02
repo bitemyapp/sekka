@@ -100,7 +100,9 @@ let
     }) (discovered ++ build);
 
   # Every first-party crate's manifest, the lockfile, the rustc wrapper
-  # and the vendored simdutf8 that [patch.crates-io] makes everyone's.
+  # and the real path patches that third-party crates compile against.
+  # Unlike first-party leaf crates, these cannot be empty stubs: e.g.
+  # wayland-server needs the backend's exports while dependencies build.
   manifests = lib.fileset.toSource {
     root = sekka;
     fileset = lib.fileset.unions (
@@ -108,6 +110,9 @@ let
         (sekka + "/desktop/aizome/Cargo.lock")
         (sekka + "/desktop/aizome/scripts/rustc-wrapper")
         (sekka + "/apps/hotaru/vendor/simdutf8")
+        (sekka + "/desktop/aizome/wayland-backend/Cargo.toml")
+        (sekka + "/desktop/aizome/wayland-backend/build.rs")
+        (sekka + "/desktop/aizome/wayland-backend/src")
       ]
       ++ map (dir: sekka + "/${dir}/Cargo.toml") (roots ++ crates)
     );

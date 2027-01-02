@@ -127,7 +127,7 @@ to close, respects save prompts, and starts the result even if the app
 was not already running. It changes this running instance; subsequent
 desktop launches use the installed version. Run it again after more edits.
 
-`aizome-dev` (in the package) builds a checkout the way the running
+`aizome-dev` (`crates/aizome-dev`, installed with Aizome) builds a checkout the way the running
 session was built and hands the result to the session:
 
 ```sh

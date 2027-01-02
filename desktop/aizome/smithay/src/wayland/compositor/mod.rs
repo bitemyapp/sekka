@@ -207,6 +207,13 @@ pub(crate) struct BufferUses<K, P>(smallvec::SmallVec<[BusyBuffer<K, P>; 1]>);
 struct BusyBuffer<K, P> {
     resource: K,
     readers: NonZeroUsize,
+    release_allowed: bool,
+    release_points: smallvec::SmallVec<[P; 1]>,
+}
+
+#[derive(Debug)]
+struct FinishedBufferUse<P> {
+    release_allowed: bool,
     release_points: smallvec::SmallVec<[P; 1]>,
 }
 
@@ -221,7 +228,47 @@ type DeferredReleasePoint = super::drm_syncobj::DrmSyncPoint;
 #[cfg(not(feature = "backend_drm"))]
 type DeferredReleasePoint = std::convert::Infallible;
 
-pub(crate) type RetainedBufferUses = BufferUses<wayland_server::backend::ObjectId, DeferredReleasePoint>;
+// Object IDs are local to a Wayland backend. Keep a weak backend identity
+// beside each ID so exported resources stay independent across Displays.
+#[derive(Debug)]
+pub(crate) struct RetainedBufferId {
+    object: wayland_server::backend::ObjectId,
+    backend: wayland_server::backend::WeakHandle,
+}
+
+#[derive(Debug)]
+struct RetainedBufferLookup<'a> {
+    object: wayland_server::backend::ObjectId,
+    backend: &'a wayland_server::backend::WeakHandle,
+}
+
+impl<'a> RetainedBufferLookup<'a> {
+    fn of(buffer: &'a wl_buffer::WlBuffer) -> Self {
+        Self {
+            object: buffer.id(),
+            backend: buffer.handle(),
+        }
+    }
+}
+
+impl From<RetainedBufferLookup<'_>> for RetainedBufferId {
+    fn from(lookup: RetainedBufferLookup<'_>) -> Self {
+        // Only a new busy interval owns another weak reference. Searches
+        // through existing entries keep the backend handle borrowed.
+        Self {
+            object: lookup.object,
+            backend: lookup.backend.clone(),
+        }
+    }
+}
+
+impl PartialEq<RetainedBufferLookup<'_>> for RetainedBufferId {
+    fn eq(&self, other: &RetainedBufferLookup<'_>) -> bool {
+        self.object == other.object && self.backend.same_backend(other.backend)
+    }
+}
+
+pub(crate) type RetainedBufferUses = BufferUses<RetainedBufferId, DeferredReleasePoint>;
 
 #[cfg(any(feature = "backend_drm", test))]
 pub(crate) trait MergeReleasePoint {
@@ -230,8 +277,11 @@ pub(crate) trait MergeReleasePoint {
     fn merge_same_timeline(&mut self, other: &Self) -> bool;
 }
 
-impl<K: PartialEq, P> BufferUses<K, P> {
-    fn commit(&mut self, id: K) {
+impl<K, P> BufferUses<K, P> {
+    fn commit<Q>(&mut self, id: Q)
+    where
+        K: PartialEq<Q> + From<Q>,
+    {
         match self.0.iter_mut().find(|busy| busy.resource == id) {
             Some(busy) => {
                 busy.readers = busy
@@ -240,14 +290,27 @@ impl<K: PartialEq, P> BufferUses<K, P> {
                     .expect("more readers than address space");
             }
             None => self.0.push(BusyBuffer {
-                resource: id,
+                resource: id.into(),
                 readers: NonZeroUsize::MIN,
+                release_allowed: true,
                 release_points: smallvec::SmallVec::new(),
             }),
         }
     }
 
-    fn finish(&mut self, id: K) -> Option<smallvec::SmallVec<[P; 1]>> {
+    pub(crate) fn silence<Q>(&mut self, id: Q)
+    where
+        K: PartialEq<Q>,
+    {
+        if let Some(busy) = self.0.iter_mut().find(|busy| busy.resource == id) {
+            busy.release_allowed = false;
+        }
+    }
+
+    fn finish<Q>(&mut self, id: Q) -> Option<FinishedBufferUse<P>>
+    where
+        K: PartialEq<Q>,
+    {
         let index = self
             .0
             .iter()
@@ -258,13 +321,20 @@ impl<K: PartialEq, P> BufferUses<K, P> {
                 self.0[index].readers = remaining;
                 None
             }
-            None => Some(self.0.swap_remove(index).release_points),
+            None => {
+                let busy = self.0.swap_remove(index);
+                Some(FinishedBufferUse {
+                    release_allowed: busy.release_allowed,
+                    release_points: busy.release_points,
+                })
+            }
         }
     }
 
     #[cfg(any(feature = "backend_drm", test))]
-    fn defer_release(&mut self, id: K, point: P) -> Result<(), P>
+    fn defer_release<Q>(&mut self, id: Q, point: P) -> Result<(), P>
     where
+        K: PartialEq<Q>,
         P: MergeReleasePoint,
     {
         match self.0.iter_mut().find(|busy| busy.resource == id) {
@@ -293,7 +363,10 @@ struct RetainedBufferUse(wl_buffer::WlBuffer);
 impl RetainedBufferUse {
     fn commit(buffer: wl_buffer::WlBuffer) -> Self {
         let reader = Self(buffer);
-        Self::uses(&reader.0).lock().unwrap().commit(reader.0.id());
+        Self::uses(&reader.0)
+            .lock()
+            .unwrap()
+            .commit(RetainedBufferLookup::of(&reader.0));
         reader
     }
 
@@ -305,13 +378,32 @@ impl RetainedBufferUse {
     }
 }
 
+pub(crate) fn with_buffer_release_silenced(buffer: &wl_buffer::WlBuffer, callback: impl FnOnce()) {
+    // The destruction callback can finish every existing use and commit
+    // another one while the resource still reports itself alive. Keep a
+    // silenced reader until the callback returns so that this busy interval
+    // cannot disappear and be rearmed in the meantime.
+    let sentinel = RetainedBufferUse(buffer.clone());
+    {
+        let mut uses = RetainedBufferUse::uses(buffer).lock().unwrap();
+        uses.commit(RetainedBufferLookup::of(buffer));
+        uses.silence(RetainedBufferLookup::of(buffer));
+    }
+    callback();
+    drop(sentinel);
+}
+
 impl Drop for RetainedBufferUse {
     fn drop(&mut self) {
         let mut uses = Self::uses(&self.0).lock().unwrap();
         // Serialize the event with new commits as well. Dead resources
         // may remain in cached transactions or renderer elements.
-        if let Some(_points) = uses.finish(self.0.id()) {
-            if self.0.is_alive() {
+        if let Some(FinishedBufferUse {
+            release_allowed,
+            release_points: _points,
+        }) = uses.finish(RetainedBufferLookup::of(&self.0))
+        {
+            if release_allowed && self.0.is_alive() {
                 self.0.release();
             }
             #[cfg(feature = "backend_drm")]
@@ -335,7 +427,7 @@ fn signal_release_point(point: super::drm_syncobj::DrmSyncPoint) {
 #[cfg(feature = "backend_drm")]
 pub(crate) fn defer_buffer_release(buffer: &wl_buffer::WlBuffer, point: super::drm_syncobj::DrmSyncPoint) {
     let mut uses = RetainedBufferUse::uses(buffer).lock().unwrap();
-    if let Err(point) = uses.defer_release(buffer.id(), point) {
+    if let Err(point) = uses.defer_release(RetainedBufferLookup::of(buffer), point) {
         signal_release_point(point);
     }
 }
@@ -370,7 +462,7 @@ mod buffer_usage_tests {
         uses.defer_release(1, 40).unwrap();
         assert!(uses.finish(1).is_none());
         uses.defer_release(1, 20).unwrap();
-        assert_eq!(uses.finish(1).unwrap().as_slice(), &[40]);
+        assert_eq!(uses.finish(1).unwrap().release_points.as_slice(), &[40]);
         assert!(uses.0.is_empty());
         assert_eq!(uses.defer_release(1, 60), Err(60));
     }
@@ -382,8 +474,8 @@ mod buffer_usage_tests {
         uses.commit(2);
         uses.defer_release(1, 10).unwrap();
         uses.defer_release(2, 30).unwrap();
-        assert_eq!(uses.finish(2).unwrap().as_slice(), &[30]);
-        assert_eq!(uses.finish(1).unwrap().as_slice(), &[10]);
+        assert_eq!(uses.finish(2).unwrap().release_points.as_slice(), &[30]);
+        assert_eq!(uses.finish(1).unwrap().release_points.as_slice(), &[10]);
         assert!(uses.0.is_empty());
     }
 
@@ -391,10 +483,10 @@ mod buffer_usage_tests {
     fn releasing_then_recommitting_starts_a_fresh_busy_interval() {
         let mut uses = BufferUses::<u32, u64>::default();
         uses.commit(1);
-        assert!(uses.finish(1).unwrap().is_empty());
+        assert!(uses.finish(1).unwrap().release_points.is_empty());
         uses.commit(1);
         uses.defer_release(1, 50).unwrap();
-        assert_eq!(uses.finish(1).unwrap().as_slice(), &[50]);
+        assert_eq!(uses.finish(1).unwrap().release_points.as_slice(), &[50]);
         assert!(uses.0.is_empty());
     }
 
@@ -417,7 +509,26 @@ mod buffer_usage_tests {
         }
         assert_eq!(uses.0[0].release_points.len(), 2);
         assert!(uses.finish(1).is_none());
-        assert_eq!(uses.finish(1).unwrap().as_slice(), &[(10, 9_999), (20, 29_997)]);
+        assert_eq!(
+            uses.finish(1).unwrap().release_points.as_slice(),
+            &[(10, 9_999), (20, 29_997)]
+        );
+        assert!(uses.0.is_empty());
+    }
+
+    #[test]
+    fn destroyed_export_retains_points_without_releasing_the_resource() {
+        let mut uses = BufferUses::<u32, u64>::default();
+        uses.commit(1);
+        uses.commit(1);
+        uses.commit(2);
+        uses.defer_release(1, 40).unwrap();
+        uses.silence(1);
+        assert!(uses.finish(1).is_none());
+        assert!(uses.finish(2).unwrap().release_allowed);
+        let finished = uses.finish(1).unwrap();
+        assert!(!finished.release_allowed);
+        assert_eq!(finished.release_points.as_slice(), &[40]);
         assert!(uses.0.is_empty());
     }
 }

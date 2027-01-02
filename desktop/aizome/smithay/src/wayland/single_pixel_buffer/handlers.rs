@@ -1,4 +1,4 @@
-use crate::wayland::buffer::BufferHandler;
+use crate::wayland::{buffer::BufferHandler, compositor};
 
 use super::{SinglePixelBufferState, SinglePixelBufferUserData};
 use wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::{
@@ -74,7 +74,7 @@ where
     ) {
         match request {
             wl_buffer::Request::Destroy => {
-                data.buffer_destroyed(buffer);
+                compositor::with_buffer_release_silenced(buffer, || data.buffer_destroyed(buffer));
             }
             _ => unreachable!(),
         }

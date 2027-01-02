@@ -2389,6 +2389,13 @@ with `SMITHAY_TEST_REQUIRE_SYNCOBJ=1` on a machine with syncobj timeline
 support. The generic component check permits these cases to skip when the
 sandbox has no suitable render node; the explicit flag makes that a failure.
 
+That standalone suite also tests real GLES uploads from truncated SHM
+storage, texture-cache eviction after SIGBUS, and successful partial-upload
+pixel preservation. Set `SMITHAY_TEST_REQUIRE_GLES=1` on a machine with an
+EGL device to require those cases. Without the flag, an unavailable device
+produces an explicit skip diagnostic. Run both strict switches together
+for buffer-ownership changes on a machine supporting GLES and syncobj.
+
 Run the complete protocol suite against both renderers with
 
 ```sh

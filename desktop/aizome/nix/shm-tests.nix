@@ -19,6 +19,18 @@
 }:
 let
   manifest = builtins.fromTOML (builtins.readFile ../Cargo.toml);
+  backend = builtins.fromTOML (builtins.readFile ../wayland-backend/Cargo.toml);
+  # The focused integration test uses no upstream dev-dependencies or the
+  # legacy raw-window-handle 0.5 client integration. Cargo resolves optional
+  # dependencies even when disabled; keep both outside the vendor closure.
+  backendManifest = (formats.toml { }).generate "wayland-backend-identity-Cargo.toml" (
+    builtins.removeAttrs backend [ "dev-dependencies" ]
+    // {
+      dependencies = builtins.removeAttrs backend.dependencies [ "raw-window-handle" ];
+      # Preserve the cfg name without resolving its unused dependency.
+      features = backend.features // { raw-window-handle = [ ]; };
+    }
+  );
   smithay = builtins.fromTOML (builtins.readFile ../smithay/Cargo.toml);
   smithaySpec = manifest.workspace.dependencies.smithay;
   selected =
@@ -92,9 +104,13 @@ rustPlatform.buildRustPackage {
     crates = [
       "desktop/aizome/crates/aizome-comp"
       "desktop/aizome/crates/aizome-comp-logic"
+      "desktop/aizome/crates/aizome-dev"
       "desktop/aizome/smithay"
     ];
-    extras = [ ../scripts/smithay-inputs.txt ];
+    extras = [
+      ../scripts/smithay-inputs.txt
+      ../wayland-backend/tests/backend_identity.rs
+    ];
   };
   sourceRoot = "aizome-source/desktop/aizome";
   cargoDeps = workspace.vendor;
@@ -136,7 +152,14 @@ rustPlatform.buildRustPackage {
     # Pixman case asserts the renderer actually selected by the compositor.
     ${cargo} test --offline --target ${target} --release \
       -p aizome-comp -p aizome-comp-logic --test protocols -- --skip _gles --test-threads=1
-    ${cargo} test --offline --target ${target} --release -p aizome-ipc --bin aizome-dev
+    ${cargo} test --offline --target ${target} --release -p aizome-dev
+
+    cp Cargo.lock wayland-backend/Cargo.lock
+    cp ${backendManifest} wayland-backend/Cargo.toml
+    ${cargo} test --offline --target ${target} --release --manifest-path wayland-backend/Cargo.toml \
+      --test backend_identity
+    ${cargo} test --offline --target ${target} --release --manifest-path wayland-backend/Cargo.toml \
+      --test backend_identity --features server_system
 
     # Smithay remains outside the compositor workspace. Its complete src/
     # unit tests run under the exact feature list Aizome takes from the fork.

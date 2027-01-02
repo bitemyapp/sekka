@@ -74,6 +74,12 @@ let
         # core's ABI fingerprint and aizome-dev's source watcher.
         ../smithay/LICENSE.txt
         ../smithay/README.md
+        # The local backend patch is also part of the core ABI.
+        ../wayland-backend/Cargo.toml
+        ../wayland-backend/build.rs
+        ../wayland-backend/src
+        ../wayland-backend/LICENSE.txt
+        ../wayland-backend/README.md
         (lib.fileset.maybeMissing ../apps)
         (lib.fileset.maybeMissing ../session)
       ]

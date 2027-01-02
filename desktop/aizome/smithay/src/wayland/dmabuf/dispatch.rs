@@ -41,7 +41,9 @@ where
     }
 
     fn destroyed(data: &mut D, _client: ClientId, buffer: &wl_buffer::WlBuffer, _udata: &Dmabuf) {
-        data.buffer_destroyed(buffer);
+        // The Rust Wayland backend keeps the resource alive through this
+        // callback. Its final reader can be dropped by the compositor hook.
+        compositor::with_buffer_release_silenced(buffer, || data.buffer_destroyed(buffer));
     }
 }
 
@@ -350,5 +352,364 @@ where
 
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod destroy_callback_tests {
+    use super::*;
+    use crate::{
+        backend::{allocator::Fourcc, renderer::utils::Buffer},
+        wayland::{
+            buffer::BufferHandler,
+            single_pixel_buffer::{SinglePixelBufferState, SinglePixelBufferUserData},
+        },
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        sync::Arc,
+        time::Duration,
+    };
+    use wayland_server::{backend::ClientData, Display};
+
+    struct TestClient;
+    impl ClientData for TestClient {}
+
+    struct TestState {
+        reader: Option<Buffer>,
+        other_reader: Option<Buffer>,
+        rearm: bool,
+        alive_in_callback: bool,
+        called: bool,
+    }
+
+    impl BufferHandler for TestState {
+        fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+            self.called = true;
+            self.alive_in_callback = buffer.is_alive();
+            drop(self.reader.take());
+            if self.rearm {
+                drop(Buffer::with_implicit(buffer.clone()));
+            }
+            drop(self.other_reader.take());
+        }
+    }
+
+    wayland_server::delegate_dispatch!(TestState: [wl_buffer::WlBuffer: Dmabuf] => DmabufState);
+    wayland_server::delegate_dispatch!(TestState: [wl_buffer::WlBuffer: SinglePixelBufferUserData] => SinglePixelBufferState);
+
+    #[derive(Clone, Copy, Debug)]
+    enum BufferKind {
+        Dmabuf,
+        SinglePixel,
+    }
+
+    fn buffers(
+        client: &Client,
+        dh: &DisplayHandle,
+        kind: BufferKind,
+    ) -> (wl_buffer::WlBuffer, wl_buffer::WlBuffer) {
+        match kind {
+            BufferKind::Dmabuf => {
+                // Only identities and ownership matter here. No renderer imports
+                // the descriptor, and the raw client inspects emitted events.
+                let mut builder = Dmabuf::builder(
+                    (1, 1),
+                    Fourcc::Xrgb8888,
+                    Modifier::Linear,
+                    super::super::DmabufFlags::empty(),
+                );
+                builder.add_plane(std::fs::File::open("/dev/null").unwrap().into(), 0, 0, 4);
+                let allocation = builder.build().unwrap();
+                let first = client
+                    .create_resource::<wl_buffer::WlBuffer, _, TestState>(dh, 1, allocation.clone())
+                    .unwrap();
+                let second = client
+                    .create_resource::<wl_buffer::WlBuffer, _, TestState>(dh, 1, allocation)
+                    .unwrap();
+                (first, second)
+            }
+            BufferKind::SinglePixel => {
+                let make_buffer = || {
+                    client
+                        .create_resource::<wl_buffer::WlBuffer, _, TestState>(
+                            dh,
+                            1,
+                            SinglePixelBufferUserData {
+                                r: 0,
+                                g: 0,
+                                b: 0,
+                                a: u32::MAX,
+                            },
+                        )
+                        .unwrap()
+                };
+                (make_buffer(), make_buffer())
+            }
+        }
+    }
+
+    fn exercise_destroy_callback(
+        kind: BufferKind,
+        rearm: bool,
+        make_reader: impl FnOnce(wl_buffer::WlBuffer) -> Buffer,
+    ) -> usize {
+        let mut display = Display::<TestState>::new().unwrap();
+        let mut dh = display.handle();
+        let (server, mut wire) = UnixStream::pair().unwrap();
+        wire.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let client = dh.insert_client(server, Arc::new(TestClient)).unwrap();
+        let (buffer, other) = buffers(&client, &dh, kind);
+        let object_id = buffer.id().protocol_id();
+        let mut state = TestState {
+            reader: Some(make_reader(buffer.clone())),
+            other_reader: Some(Buffer::with_implicit(other.clone())),
+            rearm,
+            alive_in_callback: false,
+            called: false,
+        };
+        // wl_buffer.destroy: object ID, then an eight-byte request with opcode 0.
+        wire.write_all(&object_id.to_ne_bytes()).unwrap();
+        wire.write_all(&(8u32 << 16).to_ne_bytes()).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        assert!(state.called);
+        if !cfg!(feature = "use_system_lib") {
+            assert!(
+                state.alive_in_callback,
+                "exercise the Rust backend's destruction window"
+            );
+        }
+        assert!(
+            !buffer.is_alive(),
+            "the backend removes the resource after its callback"
+        );
+        let mut events = Vec::new();
+        loop {
+            let mut bytes = [0; 32];
+            match wire.read(&mut bytes) {
+                Ok(0) => break,
+                Ok(n) => events.extend_from_slice(&bytes[..n]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        let mut releases = 0;
+        let mut other_releases = 0;
+        let mut offset = 0;
+        while offset < events.len() {
+            let sender = u32::from_ne_bytes(events[offset..offset + 4].try_into().unwrap());
+            let header = u32::from_ne_bytes(events[offset + 4..offset + 8].try_into().unwrap());
+            if sender == object_id && header as u16 == 0 {
+                releases += 1;
+            }
+            if sender == other.id().protocol_id() && header as u16 == 0 {
+                other_releases += 1;
+            }
+            offset += (header >> 16) as usize;
+        }
+        assert_eq!(other_releases, 1, "another export keeps its independent release");
+        releases
+    }
+
+    #[test]
+    fn final_reader_dropped_by_destroy_callback_emits_no_release() {
+        assert_eq!(
+            exercise_destroy_callback(BufferKind::Dmabuf, false, Buffer::with_implicit),
+            0
+        );
+    }
+
+    #[test]
+    fn reader_rearmed_inside_destroy_callback_emits_no_release() {
+        assert_eq!(
+            exercise_destroy_callback(BufferKind::Dmabuf, true, Buffer::with_implicit),
+            0
+        );
+    }
+
+    #[test]
+    fn single_pixel_drop_and_rearm_emit_no_release() {
+        let releases = [false, true]
+            .map(|rearm| exercise_destroy_callback(BufferKind::SinglePixel, rearm, Buffer::with_implicit));
+        assert_eq!(
+            releases,
+            [0, 0],
+            "silence both single-pixel destruction callbacks"
+        );
+    }
+
+    #[cfg(feature = "backend_drm")]
+    fn exercise_explicit_destroy_callback(rearm: bool) {
+        use crate::{
+            backend::drm::DrmDeviceFd,
+            utils::DeviceFd,
+            wayland::drm_syncobj::{test_point, DrmTimeline},
+        };
+        use drm::control::Device;
+        use std::{fs::OpenOptions, os::fd::OwnedFd};
+
+        let timeline = std::fs::read_dir("/dev/dri")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"))
+            .find_map(|entry| {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(entry.path())
+                    .ok()?;
+                let device = DrmDeviceFd::new(DeviceFd::from(OwnedFd::from(file)));
+                let handle = device.create_syncobj(false).ok()?;
+                let imported = device
+                    .syncobj_to_fd(handle, false)
+                    .and_then(|fd| DrmTimeline::new(&device, fd));
+                device.destroy_syncobj(handle).unwrap();
+                imported
+                    .ok()
+                    .filter(|timeline| timeline.query_signalled_point().is_ok())
+                    .map(|timeline| (device, timeline))
+            });
+        assert!(
+            timeline.is_some() || std::env::var("SMITHAY_TEST_REQUIRE_SYNCOBJ").as_deref() != Ok("1"),
+            "SMITHAY_TEST_REQUIRE_SYNCOBJ=1 requires a render node with syncobj timeline support"
+        );
+        let Some((_device, timeline)) = timeline else {
+            return;
+        };
+        let releases = exercise_destroy_callback(BufferKind::Dmabuf, rearm, |buffer| {
+            Buffer::with_explicit(buffer, test_point(&timeline, 1), test_point(&timeline, 2))
+        });
+        assert_eq!(releases, 0);
+        assert_eq!(timeline.query_signalled_point().unwrap(), 2);
+    }
+
+    #[cfg(feature = "backend_drm")]
+    #[test]
+    fn final_reader_dropped_by_destroy_callback_signals_explicit_release() {
+        exercise_explicit_destroy_callback(false);
+    }
+
+    #[cfg(feature = "backend_drm")]
+    #[test]
+    fn reader_rearmed_inside_destroy_callback_preserves_explicit_release() {
+        exercise_explicit_destroy_callback(true);
+    }
+    #[test]
+    fn exports_in_distinct_displays_have_independent_busy_intervals() {
+        fn endpoint() -> (Display<TestState>, Client, UnixStream) {
+            let display = Display::<TestState>::new().unwrap();
+            let mut dh = display.handle();
+            let (server, wire) = UnixStream::pair().unwrap();
+            wire.set_nonblocking(true).unwrap();
+            let client = dh.insert_client(server, Arc::new(TestClient)).unwrap();
+            (display, client, wire)
+        }
+
+        fn release_count(wire: &mut UnixStream) -> usize {
+            let mut events = Vec::new();
+            loop {
+                let mut bytes = [0; 64];
+                match wire.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(n) => events.extend_from_slice(&bytes[..n]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            let mut count = 0;
+            let mut offset = 0;
+            while offset < events.len() {
+                let header = u32::from_ne_bytes(events[offset + 4..offset + 8].try_into().unwrap());
+                assert_eq!(header as u16, 0, "only wl_buffer.release can be emitted");
+                count += 1;
+                offset += (header >> 16) as usize;
+            }
+            count
+        }
+
+        let mut observations = Vec::new();
+        for kind in [BufferKind::Dmabuf, BufferKind::SinglePixel] {
+            for share_object_data in [false, true] {
+                let (mut first_display, first_client, mut first_wire) = endpoint();
+                let (mut second_display, second_client, mut second_wire) = endpoint();
+                let (first, _) = buffers(&first_client, &first_display.handle(), kind);
+                let second = match (kind, share_object_data) {
+                    // Reusing ObjectData is valid, so its allocation address is
+                    // not a sufficient substitute for backend identity.
+                    (BufferKind::Dmabuf, true) => {
+                        let data = first
+                            .object_data()
+                            .unwrap()
+                            .clone()
+                            .downcast::<wayland_server::ResourceData<wl_buffer::WlBuffer, Dmabuf>>()
+                            .unwrap();
+                        second_client
+                            .create_resource_from_objdata::<wl_buffer::WlBuffer, TestState>(
+                                &second_display.handle(),
+                                1,
+                                data,
+                            )
+                            .unwrap()
+                    }
+                    (BufferKind::SinglePixel, true) => {
+                        let data = first.object_data().unwrap().clone()
+                            .downcast::<wayland_server::ResourceData<wl_buffer::WlBuffer, SinglePixelBufferUserData>>()
+                            .unwrap();
+                        second_client
+                            .create_resource_from_objdata::<wl_buffer::WlBuffer, TestState>(
+                                &second_display.handle(),
+                                1,
+                                data,
+                            )
+                            .unwrap()
+                    }
+                    (BufferKind::Dmabuf, false) => second_client
+                        .create_resource::<wl_buffer::WlBuffer, _, TestState>(
+                            &second_display.handle(),
+                            1,
+                            first.data::<Dmabuf>().unwrap().clone(),
+                        )
+                        .unwrap(),
+                    (BufferKind::SinglePixel, false) => {
+                        buffers(&second_client, &second_display.handle(), kind).0
+                    }
+                };
+                assert!(first.is_alive() && second.is_alive());
+                if !cfg!(feature = "use_system_lib") {
+                    assert_eq!(first.id(), second.id(), "exercise colliding Rust backend IDs");
+                }
+                let alias = wl_buffer::WlBuffer::from_id(&first_display.handle(), first.id()).unwrap();
+                let first_reader = Buffer::with_implicit(alias);
+                let second_reader = Buffer::with_implicit(second);
+                drop(first_reader);
+                first_display.flush_clients().unwrap();
+                second_display.flush_clients().unwrap();
+                let first_phase = [release_count(&mut first_wire), release_count(&mut second_wire)];
+                drop(second_reader);
+                first_display.flush_clients().unwrap();
+                second_display.flush_clients().unwrap();
+                let second_phase = [release_count(&mut first_wire), release_count(&mut second_wire)];
+                observations.push((
+                    kind,
+                    share_object_data,
+                    [first_phase[0], first_phase[1], second_phase[0], second_phase[1]],
+                ));
+            }
+        }
+        assert!(
+            observations.iter().all(|(_, _, events)| *events == [1, 0, 0, 1]),
+            "{observations:?}"
+        );
     }
 }
