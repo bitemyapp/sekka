@@ -196,6 +196,13 @@ impl State {
                 std::thread::sleep(std::time::Duration::from_secs(seconds.min(60) as u64));
                 Response::Ok
             }
+            Request::DebugHoldCopy { what } => {
+                if std::env::var_os("AIZOME_TEST_IPC").as_deref() != Some(std::ffi::OsStr::new("1")) {
+                    return Err("debug-hold-copy requires AIZOME_TEST_IPC=1".into());
+                }
+                let message = crate::protocols::image_copy_capture::debug_hold(self, what).to_string();
+                Response::Message { message }
+            }
             Request::Recovery { .. }
             | Request::RecoveryState
             | Request::RecoveryAction { .. }

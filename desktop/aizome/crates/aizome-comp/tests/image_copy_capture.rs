@@ -48,7 +48,7 @@ struct Heard {
     stopped: bool,
     transform: Option<wl_output::Transform>,
     damage: Vec<(i32, i32, i32, i32)>,
-    presented: bool,
+    presented: Option<Duration>,
     ready: bool,
     failed: Option<FailureReason>,
     toplevels: Vec<(Toplevel, String)>,
@@ -62,7 +62,7 @@ impl Heard {
     }
 
     fn forget_frame(&mut self) {
-        (self.transform, self.damage, self.presented, self.ready, self.failed) = (None, Vec::new(), false, false, None);
+        (self.transform, self.damage, self.presented, self.ready, self.failed) = (None, Vec::new(), None, false, None);
     }
 }
 
@@ -198,7 +198,7 @@ impl Capturer {
         }
         frame.destroy();
         assert_eq!(self.heard.transform, Some(wl_output::Transform::Normal));
-        assert!(self.heard.presented, "no presentation time");
+        assert!(self.heard.presented.is_some(), "no presentation time");
         let (pool, buffer, file, (w, h)) = self.target.take().expect("a capture sent");
         pool.destroy();
         buffer.destroy();
@@ -367,6 +367,88 @@ fn a_second_frame_replaces_the_first() {
     cap.finish(&frame, Duration::from_secs(5)).expect("a frame after");
 }
 
+/// A test's hold on a frame in flight (`debug-hold-copy`): a session's
+/// first frame is copied but not ready until released. One its client
+/// destroys meanwhile, as the portal once did when its stream paused, is
+/// never answered, and the session's next frame waits for a change: its
+/// first was shown already.
+#[test]
+fn a_held_first_frame_is_ready_once_released() {
+    use aizome_ipc::{CopyHold, Request, Response};
+    // Without AIZOME_TEST_IPC=1, debug-hold-copy is refused.
+    let normal = start("pixman");
+    assert!(matches!(normal.request(Request::DebugHoldCopy { what: CopyHold::Hold }), Response::Error { .. }));
+    drop(normal);
+
+    let c = Compositor::start(Options {
+        outputs: &["1280x800@1"],
+        renderer: Some("pixman"),
+        env: &[("AIZOME_TEST_IPC", "1")],
+        ..Default::default()
+    });
+    let (client, r) = window(&c, "org.test.capture");
+    let (x, y) = ((r.x + 150) as u32, (r.y + 100) as u32);
+    let hold = |what| match c.request(Request::DebugHoldCopy { what }) {
+        Response::Message { message } => message,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(hold(CopyHold::State), "off");
+    // Nothing held: a release only disarms.
+    assert_eq!(hold(CopyHold::Release), "off");
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let mut cap = Capturer::new(&c);
+    let session = cap.output_session();
+    let frame = cap.start(&session);
+    assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    let before_release = Instant::now();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(hold(CopyHold::Release), "off");
+    let pic = cap.finish(&frame, Duration::from_secs(5)).expect("the frame released");
+    let held_pts = cap.heard.presented.expect("held presentation time");
+    assert!(near(pic.px(x, y), rgb(BLUE)), "{:?}", pic.px(x, y));
+    assert_eq!(cap.heard.damage, vec![(0, 0, 1280, 800)]);
+    // Only the next session's first frame was held, and the held frame kept its
+    // pre-release capture timestamp rather than stamping at release time.
+    let frame = cap.start(&session);
+    client.send(Cmd::Color(ORANGE));
+    cap.finish(&frame, Duration::from_secs(5)).expect("a later frame, not held");
+    let next_pts = cap.heard.presented.expect("next presentation time");
+    assert!(
+        next_pts.saturating_sub(held_pts) >= before_release.elapsed().saturating_sub(Duration::from_millis(100)),
+        "held frame should preserve pre-release presentation time: held={held_pts:?}, next={next_pts:?}"
+    );
+
+    // Destroying a session while its first frame is held still delivers ready to
+    // the surviving frame.
+    let session = cap.output_session();
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let surviving = cap.start(&session);
+    assert!(cap.finish(&surviving, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    session.destroy();
+    let pic = cap.finish(&surviving, Duration::from_secs(5)).expect("surviving frame after session destroy");
+    assert!(near(pic.px(x, y), rgb(ORANGE)), "{:?}", pic.px(x, y));
+    assert_eq!(hold(CopyHold::State), "off");
+
+    let session = cap.output_session();
+    assert_eq!(hold(CopyHold::Hold), "armed");
+    let held = cap.start(&session);
+    assert!(cap.finish(&held, Duration::from_millis(400)).is_none(), "the held frame came");
+    assert_eq!(hold(CopyHold::State), "holding");
+    held.destroy();
+    cap.queue.roundtrip(&mut cap.heard).unwrap();
+    let frame = cap.start(&session);
+    // Destroying the held frame clears the hold without needing an explicit release.
+    assert_eq!(hold(CopyHold::State), "off");
+    assert_eq!(hold(CopyHold::Release), "off");
+    assert!(cap.finish(&frame, Duration::from_millis(400)).is_none(), "a frame without a change");
+    assert!(!cap.heard.answered.contains(&held.id()), "the destroyed frame was answered");
+    client.send(Cmd::Color(GREEN));
+    let pic = cap.finish(&frame, Duration::from_secs(5)).expect("a frame after the change");
+    assert!(near(pic.px(x, y), rgb(GREEN)), "{:?}", pic.px(x, y));
+}
+
 /// Under GLES on a render node: the device and the modifiers on offer,
 /// and frames rendered into a dmabuf on the GPU, upright, one per change.
 #[test]
@@ -530,7 +612,10 @@ impl Dispatch<Frame, ()> for Heard {
         match event {
             Event::Transform { transform: WEnum::Value(t) } => h.transform = Some(t),
             Event::Damage { x, y, width, height } => h.damage.push((x, y, width, height)),
-            Event::PresentationTime { .. } => h.presented = true,
+            Event::PresentationTime { tv_sec_hi, tv_sec_lo, tv_nsec } => {
+                let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                h.presented = Some(Duration::new(secs, tv_nsec));
+            }
             Event::Ready => h.ready = true,
             Event::Failed { reason: WEnum::Value(r) } => h.failed = Some(r),
             _ => {}

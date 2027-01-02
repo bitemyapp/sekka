@@ -342,7 +342,8 @@ Notes for client authors:
   XRGB8888 and ARGB8888 in every modifier the GPU renders to. A session's
   first frame comes at once with full damage, later ones once its source
   changes (an output drew something, a window's surfaces committed), with
-  damage; frames are upright (`transform` normal). A window's frames hold
+  damage; frames are upright (`transform` normal) and stamped
+  (`presentation_time`) with when Aizome copied them. A window's frames hold
   its surfaces and its popups, without its frame or what covers it, at its
   output's scale, sized to its geometry; the pointer is painted onto
   outputs only (`paint_cursors`). A resize sends new constraints (a frame
@@ -352,12 +353,30 @@ Notes for client authors:
   stream pauses and resumes as a consumer links: the newer frame takes
   over (and the older is never answered) instead of a `duplicate_frame`
   error ending its connection. The NixOS module's portal is patched not
-  to (`nix/xdg-desktop-portal-wlr-captures.patch`, and its `-0.8` series
-  for a Nixpkgs still on 0.8): it cancels a capture when its stream pauses
-  and captures into the same buffer on resuming, where 0.8 and 0.9.0 queue
-  that buffer unfilled with a timestamp of zero, after
-  which a reader syncing to the timestamps (GStreamer's `pipewiresrc`)
-  stalled after one frame. A session that has shown frames for a
+  to (`nix/xdg-desktop-portal-wlr-captures.patch`, against 0.9). When
+  its stream pauses it keeps the capture's buffer, where 0.9.0 queues that
+  buffer unfilled with a timestamp of zero, after which a reader syncing
+  to the timestamps (GStreamer's `pipewiresrc`) stalled after one frame.
+  A capture in flight then runs on, and its frame is queued as the stream
+  resumes, stamped then (a buffer not yet captured into is captured into
+  then, and one Aizome refused meanwhile waits for the stream's new
+  buffers); a frame whose `ready` comes only after the resume is stamped
+  as it goes out too. Cancelled at the pause, as 0.9.0 does, a frame Aizome had
+  already copied lost its `ready`, the portal captured again on the same session, and as
+  only a session's first frame comes at once, a window or screen that
+  doesn't change stayed blank until it did. Stamped when Aizome copied
+  it, such a reader would hold the next frame back for as long as the
+  pause lasted. A pause of 5 s or more (WirePlumber suspends a stream
+  idle that long, removing its buffers) still loses the kept frame. The
+  session check
+  (`nix/vm-test.nix`) makes that pause land while Aizome holds a
+  session's first frame (`aizomectl debug-hold-copy`, refused unless the
+  compositor runs with `AIZOME_TEST_IPC=1`, which the check sets), reads
+  live, and times a still window's change after a 3 s pause, with the
+  frame released while paused and after the resume. Where each of the
+  patch's commits stands upstream is in `docs/upstream/xdg-desktop-portal-wlr`
+  at the repository's root. A
+  session that has shown frames for a
   second is a share (reported then, from a timer: an IPC event at the
   first frame, while the portal and the app's PipeWire stream were still
   starting, left the stream stuck after one frame in the VM): IPC `shares`
@@ -655,8 +674,10 @@ nix develop .#aizome --command cargo test -p aizome-comp
   several changes and none without one, into wl_shm under pixman and GLES
   and into a dmabuf on the render node; a window's content alone, new
   constraints on a resize and a stop when it closes; a second frame
-  taking over from the first; shares reported (`shares`,
-  `shares-changed`) and stopped (`stop-share`).
+  taking over from the first; a first frame held (`debug-hold-copy`)
+  until released, and one destroyed while held never answered, the
+  session's next frame then waiting for a change; shares reported
+  (`shares`, `shares-changed`) and stopped (`stop-share`).
 - `tests/focus.rs`: a shell-like wayland-client (layer surfaces and their
   popups): exclusive and on-demand keyboard interactivity, grabbing menus
   getting the keys and giving them back, menus closing for an exclusive

@@ -15,8 +15,8 @@ Part of the [implicit state machine catalog](../implicit-state-machines.md), whi
 - **Transitions:** a load with the keys missing fills them from the environment (`lib.rs:325-330`); any save by any process, for any section, serialises every `Keyboard` field (`lib.rs:677-678`, `lib.rs:686-693`), which moves Inherited→Pinned
 - **Hazards:** unrelated saves (Deskbar, location, notifications) silently pin the session keyboard. Processes started with different environments can pin different values. `desktop/aizome/crates/aizome-config/tests/keyboard_defaults.rs:49` asserts only that loading creates no file, never that saving keeps the inheritance.
 - **Reify:** High — user-visible, with a suspected bug; needs explicit provenance (for example `Option` fields, or skipping values that equal the environment default)
-- **Suspected bug:** the user never opens keyboard settings but once collapses the Deskbar, and the shell saves (`desktop/aizome/crates/aizome-shell/src/shell.rs:1012`). The file now holds `layouts = ["us"]`. The admin later sets `services.xserver.xkb.layout = "de"`, which reaches `XKB_DEFAULT_LAYOUT` through `desktop/aizome/nix/module.nix:126`, but the session stays on US (confidence: medium)
-- **Related:** `desktop/aizome/nix/module.nix:126` (sets `XKB_DEFAULT_*`); `desktop/aizome/crates/aizome-shell/src/shell.rs:1004` (`save_section`)
+- **Suspected bug:** the user never opens keyboard settings but once collapses the Deskbar, and the shell saves (`desktop/aizome/crates/aizome-shell/src/shell.rs:1012`). The file now holds `layouts = ["us"]`. The admin later sets `services.xserver.xkb.layout = "de"`, which reaches `XKB_DEFAULT_LAYOUT` through `desktop/aizome/nix/module.nix:130`, but the session stays on US (confidence: medium)
+- **Related:** `desktop/aizome/nix/module.nix:130` (sets `XKB_DEFAULT_*`); `desktop/aizome/crates/aizome-shell/src/shell.rs:1004` (`save_section`)
 - **Reproduction:** Confirmed (integration): [summary](reproductions.md#syc-01)
 
 <a id="syc-02"></a>
