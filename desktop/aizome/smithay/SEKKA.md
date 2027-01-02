@@ -61,6 +61,10 @@ The local behavior changes are concentrated in these areas.
   discarded while an earlier renderer still reads the same buffer.
   Points on the same timeline coalesce to their maximum, keeping
   deferred storage bounded by distinct timelines rather than commits.
+  Retained reader counts use `aizome-typestate` as well: reading and
+  silenced states both carry nonzero counts. A destruction callback cannot
+  rearm legacy release, while its final reader still completes the points.
+  The stored machine fits the previous count and permission fields.
   Only a commit arms a release point. Pending points can be discarded,
   and surface cleanup survives destruction and recreation of the
   explicit-sync protocol object.

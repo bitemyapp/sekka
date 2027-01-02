@@ -1,11 +1,15 @@
 //! Implementations of the Wayland backends using the system `libwayland`
 
+#[cfg(any(test, feature = "client_system"))]
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "client_system"))]
 use wayland_sys::client::wl_proxy;
 use wayland_sys::common::{wl_argument, wl_array};
 
-use crate::protocol::{ArgumentType, Interface};
+use crate::protocol::ArgumentType;
+#[cfg(any(test, feature = "client_system"))]
+use crate::protocol::Interface;
 
 #[cfg(any(test, feature = "client_system"))]
 mod client_impl;

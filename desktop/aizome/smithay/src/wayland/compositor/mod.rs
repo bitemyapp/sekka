@@ -105,13 +105,13 @@
 //! on a surface. See [`give_role`] and [`get_role`] for details. This module manages the
 //! subsurface role, which is identified by the string `"subsurface"`.
 
+mod buffer_usage;
 mod cache;
 mod handlers;
 mod transaction;
 mod tree;
 
 use std::cell::RefCell;
-use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::{any::Any, sync::Mutex};
@@ -206,8 +206,7 @@ pub(crate) struct BufferUses<K, P>(smallvec::SmallVec<[BusyBuffer<K, P>; 1]>);
 #[derive(Debug)]
 struct BusyBuffer<K, P> {
     resource: K,
-    readers: NonZeroUsize,
-    release_allowed: bool,
+    usage: buffer_usage::BufferUsage,
     release_points: smallvec::SmallVec<[P; 1]>,
 }
 
@@ -283,16 +282,10 @@ impl<K, P> BufferUses<K, P> {
         K: PartialEq<Q> + From<Q>,
     {
         match self.0.iter_mut().find(|busy| busy.resource == id) {
-            Some(busy) => {
-                busy.readers = busy
-                    .readers
-                    .checked_add(1)
-                    .expect("more readers than address space");
-            }
+            Some(busy) => busy.usage.commit(),
             None => self.0.push(BusyBuffer {
                 resource: id.into(),
-                readers: NonZeroUsize::MIN,
-                release_allowed: true,
+                usage: buffer_usage::BufferUsage::committed(),
                 release_points: smallvec::SmallVec::new(),
             }),
         }
@@ -303,7 +296,7 @@ impl<K, P> BufferUses<K, P> {
         K: PartialEq<Q>,
     {
         if let Some(busy) = self.0.iter_mut().find(|busy| busy.resource == id) {
-            busy.release_allowed = false;
+            busy.usage.silence();
         }
     }
 
@@ -316,15 +309,12 @@ impl<K, P> BufferUses<K, P> {
             .iter()
             .position(|busy| busy.resource == id)
             .expect("finished an uncommitted buffer use");
-        match NonZeroUsize::new(self.0[index].readers.get() - 1) {
-            Some(remaining) => {
-                self.0[index].readers = remaining;
-                None
-            }
-            None => {
+        match self.0[index].usage.finish() {
+            None => None,
+            Some(release_allowed) => {
                 let busy = self.0.swap_remove(index);
                 Some(FinishedBufferUse {
-                    release_allowed: busy.release_allowed,
+                    release_allowed,
                     release_points: busy.release_points,
                 })
             }

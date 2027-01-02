@@ -79,6 +79,14 @@ use wayland_server::protocol::{wl_buffer, wl_shm, wl_surface::WlSurface};
 #[cfg(all(feature = "backend_gbm", feature = "backend_egl", feature = "renderer_gl"))]
 pub mod gbm;
 
+#[cfg(all(
+    test,
+    feature = "wayland_frontend",
+    feature = "backend_gbm",
+    feature = "renderer_gl"
+))]
+mod early_import_tests;
+
 /// Tracks available gpus from a given [`GraphicsApi`]
 #[derive(Debug)]
 pub struct GpuManager<A: GraphicsApi> {
@@ -494,6 +502,10 @@ impl<A: GraphicsApi> GpuManager<A> {
                 if let Some(data) = states.data_map.get::<RendererSurfaceStateUserData>() {
                     let mut data_ref = data.lock().unwrap();
                     let data = &mut *data_ref;
+                    if !data.is_mapped() || result.is_err() {
+                        // Unmapped ancestors and failed imports hide their children.
+                        return TraversalAction::SkipChildren;
+                    }
                     if data.textures.is_empty() {
                         // Import a new buffer if available
                         if let Some(buffer) = data.buffer() {
@@ -523,13 +535,11 @@ impl<A: GraphicsApi> GpuManager<A> {
                                 result = Err(err);
                             }
                         }
-                        // Now, was the import successful?
-                        if result.is_ok() {
-                            TraversalAction::DoChildren(())
-                        } else {
-                            // we are not displayed, so our children are neither
-                            TraversalAction::SkipChildren
-                        }
+                    }
+                    // A cached texture, including a copied SHM buffer, only
+                    // avoids this surface's import. Its children may be new.
+                    if result.is_ok() {
+                        TraversalAction::DoChildren(())
                     } else {
                         TraversalAction::SkipChildren
                     }

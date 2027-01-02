@@ -21,6 +21,8 @@ and its Rust and system implementations. Both compare the existing
 `std::sync::Weak` allocation with `Weak::ptr_eq`. No backend stays alive,
 and two handles continue to compare correctly after destruction. The API
 performs no allocation and adds no identity counter or object layout change.
+Client-only imports are also cfg-gated so the server-only regression build
+does not emit unused-import warnings.
 Smithay uses it beside `ObjectId`, whose equality alone is local to one
 backend; even sharing an `ObjectData` allocation cannot merge two exported
 resources from separate displays.
