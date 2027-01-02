@@ -1,6 +1,104 @@
 # SHM buffer release costs in Aizome
 
-## Attachment lifetimes
+## Validated commits
+
+This stage preserves early DMA import beneath copied-SHM parents, validates
+explicit points before preparing ownership, and models retained readers and
+destruction with aizome-typestate. Its frozen production source is
+[`3fd2b2eff582662c68783b5719e46248a3ec31ce`](https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce),
+including the test-diagnostic hygiene follow-up. The
+[content inventory and verified direct reconstruction chain](data/shm/sources.md)
+identify the payload after a squash merge without assuming main ancestry.
+
+The [72 observations](data/shm/validated-commits.tsv) ran on 2 January
+2027 UTC in all six balanced orders. The bin-only Main snapshot and PR #600
+artifacts and immutable main animation client passed the
+[reuse checksum check](data/shm/validated-commits-baseline-reuse.tsv).
+The current compositor and separate protocol driver were rebuilt from this
+exact source; all three measured compositor/core/logic sets were freshly
+copied with reflink disabled. Coordinated builds/tests were paused;
+[SMT siblings](data/shm/validated-commits-cpu.tsv) averaged 0.03% busy.
+All recorded source and artifact identities stayed unchanged after timing.
+The [run record](data/shm/validated-commits-run.txt),
+[compiler receipt](data/shm/validated-commits-compiler.txt) and
+[artifact identities](data/shm/validated-commits-identities.tsv) retain
+the commands and hashes.
+
+Figures are medians of six trials, with observed ranges in parentheses.
+Percentages use unrounded medians. CPU includes all threads; memory is PSS
+in MiB. SHM is the two processes' combined shared-memory PSS.
+
+### Fullscreen animation
+
+| Renderer | Build | Frames/s | Compositor µs/frame | Client µs/frame | Compositor MiB | Client MiB | SHM MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 59.2 | 850 (846–865) | 500 | 252.1 (252.1–252.2) | 17.8 | 19.8 |
+| GLES | PR #600 | 59.2 | 860 (847–866) | 496 | 251.6 (251.6–251.9) | 17.8 | 19.8 |
+| GLES | Validated commits | 59.2 | 846 (843–854) | 498 | 251.7 (251.6–251.7) | 17.9 | 19.8 |
+| Pixman | Main snapshot | 57.0 | 926 (922–936) | 1801 | 82.2 (82.1–82.3) | 27.7 | 39.6 |
+| Pixman | PR #600 | 57.0 | 923 (915–928) | 1799 | 81.7 (81.5–81.8) | 27.8 | 39.6 |
+| Pixman | Validated commits | 57.0 | 925 (921–936) | 1805 | 81.8 (81.7–81.9) | 27.8 | 39.6 |
+
+GLES compositor CPU medians were 0.5% below Main snapshot and 1.7% below
+PR #600. Pixman was 0.1% below Main snapshot and 0.3% above PR #600.
+Observed ranges overlapped both baselines on each renderer. All frame-rate
+medians rounded to 59.2 frames/s on GLES and 57.0 on Pixman. SHM stayed
+at one 19.8 MiB image on GLES and two on Pixman.
+
+### One buffer on 128 synchronized children
+
+| Renderer | Build | Releases | Compositor µs/child | Client µs/child | Compositor MiB | Client MiB | Total MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GLES | Main snapshot | 262,144 | 9.24 (9.18–9.26) | 0.82 | 217.9 (217.7–218.3) | 16.1 | 234.1 |
+| GLES | PR #600 | 262,144 | 9.54 (9.43–10.44) | 0.83 | 217.5 (217.3–218.0) | 16.2 | 233.7 |
+| GLES | Validated commits | 2,048 | 8.95 (8.85–9.01) | 0.59 | 219.9 (217.9–225.3) | 16.2 | 236.0 |
+| Pixman | Main snapshot | 0 | 2.37 (2.36–2.75) | 0.45 | 58.9 (58.8–59.0) | 16.1 | 75.1 |
+| Pixman | PR #600 | 0 | 2.33 (2.31–2.86) | 0.45 | 58.4 (58.3–58.6) | 16.1 | 74.5 |
+| Pixman | Validated commits | 0 | 2.19 (2.17–2.20) | 0.45 | 58.6 (58.5–58.7) | 16.1 | 74.7 |
+
+Median compositor CPU per child fell 3.1% against Main snapshot and 6.1%
+against PR #600 on GLES, and 7.8% and 6.1% respectively on Pixman. The
+highest current-stage observation was below both baselines' lowest on each
+renderer. Baseline Pixman ranges were wider: 2.36–2.75 µs/child on Main
+snapshot and 2.31–2.86 on PR #600. GLES emitted one release per batch of
+128 uses, against 128 on both baselines; Pixman still needed the buffer
+and emitted none. Each trial measured 262,144 child commits. Median rendered
+frames were 137 on GLES for all builds, and 41 / 40 / 38 on Pixman for
+Main snapshot / PR #600 / Validated commits. CPU includes parent commits,
+dispatch and redraws, so it cannot isolate release accounting alone.
+
+The largest median combined-PSS increase was GLES shared: 1.91 MiB over
+Main snapshot and 2.36 MiB over PR #600. Current-stage total PSS ranged
+from 234.12 to 241.30 MiB. Other configurations' combined medians differed
+from either baseline by at most 0.40 MiB. Processes are summed per trial
+before taking medians. These resident snapshots include library and device
+mappings. The matched mapping follow-ups below locate variation
+in their own capture sets; they do not identify this timing run's uncaptured
+mappings or prove a cause for its wider range. Peak memory, VRAM,
+position-request costs and explicit-sync GPU-buffer throughput need
+separate measurements.
+
+### Matched mapping follow-up
+
+The [18 exact-source captures](data/shm/validated-commits-mappings.md)
+used the preserved held Parent snapshots driver, distinct from the current
+timing driver. All 36 normal/frozen PSS pairs matched. The timed median gap
+did not repeat at that size: diagnostic combined PSS was 0.154 MiB above
+Main snapshot and 0.662 MiB above PR #600. Current round 2 had 3,584 KiB
+more Size/RSS/PSS/private dirty in `/dev/nvidiactl` than the other five
+current captures. Round 1 had higher anonymous/heap residency: 85,208 /
+52,644 KiB versus 82,600–83,012 / 50,036–50,444 in the remaining current
+captures. Anonymous and heap medians lay between the baselines. Both high
+captures are retained; no responsible operation or avoidable retention
+is established. These separate diagnostics do not identify the
+timing run's uncaptured mappings.
+
+The ownership stages below are retained prior measurements, including
+their unfavorable observations and mapping follow-ups.
+
+<a id="attachment-lifetimes"></a>
+
+## Attachment-lifetimes stage (prior measurement)
 
 This measured stage includes backend-aware weak identity, borrowed registry
 lookup, the lazy explicit-sync cache and dev-crate split. Its frozen source is
@@ -69,7 +167,7 @@ These snapshots include resident library and device mappings; peak memory,
 VRAM, position-request costs and explicit-sync GPU-buffer throughput need
 separate measurements.
 
-### Current-source matched mapping follow-up
+### Attachment-lifetimes matched mapping follow-up
 
 The [18 current-source captures](data/shm/attachment-lifetimes-mappings.md)
 retained identical normal and frozen PSS in all 36 process snapshots.
@@ -433,7 +531,9 @@ comparisons, unrelated Nix builds and VMs shared the host. For `b7d6ee67` the fo
 averaged 10.3% busy in the [original run](data/shm/cpu.tsv) and 13.8%
 in the [repeat](data/shm/copies-cpu.tsv). The [final run](data/shm/final-cpu.tsv)
 was quieter at 0.6%. The [Parent snapshots](data/shm/review-initial-cpu.tsv)
-and [Leaf traversal](data/shm/leaf-traversal-cpu.tsv) runs averaged 0.03% and 0.04%,
+and [Leaf traversal](data/shm/leaf-traversal-cpu.tsv) runs averaged 0.03% and 0.04%.
+[Attachment lifetimes](data/shm/attachment-lifetimes-cpu.tsv) and
+[Validated commits](data/shm/validated-commits-cpu.tsv) each averaged 0.03%,
 with coordinated builds and tests paused. These files give changes in the first eight CPU
 counters from `/proc/stat` across each run. Busy excludes idle and I/O
 wait.
@@ -473,10 +573,15 @@ outside this measurement.
 
 ## Reproducing
 
-The [Parent snapshots](data/shm/review-initial-run.txt) and
-[Leaf traversal](data/shm/leaf-traversal-run.txt) records give matching bin-only build
-commands, separate driver/client targets and artifact identities. The block
-below reproduces the earlier comparisons.
+The current [Validated commits run record](data/shm/validated-commits-run.txt)
+gives the exact bin-only production commands, separate driver/client targets,
+compiler receipt, verified baseline reuse and artifact identities. Its
+[source inventory and reconstruction chain](data/shm/sources.md) identify
+the payload after a squash merge. The
+[Attachment lifetimes](data/shm/attachment-lifetimes-run.txt),
+[Parent snapshots](data/shm/review-initial-run.txt) and
+[Leaf traversal](data/shm/leaf-traversal-run.txt) records retain the earlier
+commands. The block below reproduces only the historical 1 January comparisons.
 
 Use Bash in the root `nix develop .#aizome` shell with all four commits
 fetched. The block builds main (`ede121c1`) and PR #600 (`a8c13206`)

@@ -1,0 +1,10 @@
+Frozen Validated commits source: 3fd2b2eff582662c68783b5719e46248a3ec31ce
+Fresh repository; no historical commit objects or parent-history assumptions.
+validated-commits: declared content/mode/symlink inventory matched
+Validated commits: complete regular-file Aizome manifest passed
+attachment-lifetimes: declared content/mode/symlink inventory matched
+leaf-traversal: declared content/mode/symlink inventory matched
+main-snapshot: declared content/mode/symlink inventory matched
+pr600: declared content/mode/symlink inventory matched
+parent-snapshots: declared content/mode/symlink inventory matched
+No compiler, compositor, benchmark or Git commit invoked.

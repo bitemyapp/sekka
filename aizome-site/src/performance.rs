@@ -246,34 +246,34 @@ fn compositor() -> String {
 
 fn shm_buffers() -> String {
     let gles = [
-        other("Main snapshot", 9.27, "ede121c1; range 9.22–10.13 µs/child; 262,144 releases"),
-        other("PR #600", 9.51, "a8c13206; range 9.45–9.56 µs/child; 262,144 releases"),
-        ours("Attachment lifetimes", 8.90, "c9cb7030; range 8.86–9.03 µs/child; 2,048 releases"),
+        other("Main snapshot", 9.24, "ede121c1; range 9.18–9.26 µs/child; 262,144 releases"),
+        other("PR #600", 9.54, "a8c13206; range 9.43–10.44 µs/child; 262,144 releases"),
+        ours("Validated commits", 8.95, "3fd2b2ef; range 8.85–9.01 µs/child; 2,048 releases"),
     ];
     let pixman = [
-        other("Main snapshot", 2.36, "range 2.36–2.38 µs/child; buffer still in use at timing's end"),
-        other("PR #600", 2.32, "range 2.31–2.36 µs/child; buffer still in use at timing's end"),
-        ours("Attachment lifetimes", 2.20, "range 2.18–2.22 µs/child; buffer still in use at timing's end"),
+        other("Main snapshot", 2.37, "range 2.36–2.75 µs/child; buffer still in use at timing's end"),
+        other("PR #600", 2.33, "range 2.31–2.86 µs/child; buffer still in use at timing's end"),
+        ours("Validated commits", 2.19, "range 2.17–2.20 µs/child; buffer still in use at timing's end"),
     ];
     format!(
         r#"<p class="headline">A buffer shared by 128 surfaces sends one release per GLES batch.</p>
-<p>We compared the <strong>Attachment lifetimes</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
+<p>We compared the <strong>Validated commits</strong> stage of <a href="https://github.com/bitemyapp/sekka/pull/604">PR #604</a> against a Main snapshot and PR #600 on 2 January 2027 UTC. This stage includes attachment-specific early DMA import for copied-SHM parents and explicit-point validation before ownership is prepared. The linked source records preserve full PR-linked revisions, content manifests and verified reconstruction patches independently of topic ancestry. Each trial committed the same immutable 4 × 4 buffer to 128 synchronized child surfaces, 2,048 times. GLES sent 2,048 releases with this stage, against 262,144 on both baselines. Pixman still needed the buffer when timing ended, so none sent a release.</p>
 <div class="charts">{gles}{pixman}</div>
-<p>Median compositor CPU per child fell 4.0% against main and 6.4% against PR #600 on GLES, and 6.9% and 5.3% on Pixman. The highest current-stage observation was below either baseline's lowest on both renderers. This includes parent commits, dispatch and redraws: Pixman drew a median of 38 frames during the current stage's interval, against 41 and 40.5 on the baselines, so the measurement cannot isolate release accounting alone.</p>
-<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.6% below Main snapshot and 0.9% below PR #600; Pixman was 0.1% and 0.2% above respectively. Observed ranges overlapped. All frame-rate medians rounded to 59.2 frames/s on GLES and 57.0 on Pixman. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
+<p>Median compositor CPU per child fell 3.1% against Main snapshot and 6.1% against PR #600 on GLES, and 7.8% and 6.1% on Pixman. The highest current-stage observation was below either baseline's lowest on both renderers. This includes parent commits, dispatch and redraws: Pixman drew a median of 38 frames during the current stage's interval, against 41 and 40 on the baselines, so the measurement cannot isolate release accounting alone.</p>
+<p>Percentages use unrounded medians. In fullscreen SHM animation, GLES compositor CPU was 0.5% below Main snapshot and 1.7% below PR #600; Pixman was 0.1% below Main snapshot and 0.3% above PR #600. Observed ranges overlapped. All frame-rate medians rounded to 59.2 frames/s on GLES and 57.0 on Pixman. Shared pixel storage stayed at one 19.8 MiB image on GLES and two on Pixman.</p>
 <div class="table-wrap"><table class="numbers"><caption>Combined compositor and client PSS, MiB; medians of six trials, summing each trial's processes before taking the median. Resident library and device mappings are included.</caption><thead><tr><th scope="col">Build</th><th scope="col">GLES fullscreen</th><th scope="col">Pixman fullscreen</th><th scope="col">GLES shared</th><th scope="col">Pixman shared</th></tr></thead><tbody>
-<tr><th scope="row">Main snapshot</th><td>269.8</td><td>109.8</td><td>234.2</td><td>75.0</td></tr>
-<tr><th scope="row">PR #600</th><td>269.4</td><td>109.4</td><td>233.9</td><td>74.6</td></tr>
-<tr class="ours"><th scope="row">Attachment lifetimes</th><td>269.6</td><td>109.6</td><td>237.6</td><td>74.5</td></tr>
+<tr><th scope="row">Main snapshot</th><td>269.9</td><td>109.9</td><td>234.1</td><td>75.1</td></tr>
+<tr><th scope="row">PR #600</th><td>269.4</td><td>109.5</td><td>233.7</td><td>74.5</td></tr>
+<tr class="ours"><th scope="row">Validated commits</th><td>269.5</td><td>109.5</td><td>236.0</td><td>74.7</td></tr>
 </tbody></table></div>
-<p>The largest timing-run median PSS increase was GLES shared: 3.40 MiB over Main snapshot and 3.73 MiB over PR #600. An 18-capture current-source follow-up did not repeat that gap: combined PSS was 0.124 MiB below Main snapshot and 0.157 MiB above PR #600. Its high snapshot contained 3,584 KiB more resident private dirty pages in <code>/dev/nvidiactl</code> than its other current-source captures. This locates diagnostic variation without proving its originating operation or the timing run's uncaptured mappings. Both datasets remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
+<p>The largest timing-run median PSS increase was GLES shared: 1.91 MiB over Main snapshot and 2.36 MiB over PR #600, with current-stage combined PSS ranging from 234.12 to 241.30 MiB. A separate 18-capture follow-up used the preserved held Parent snapshots driver against these exact production images. Normal and frozen readings matched; its combined median gap was smaller, at +0.154/+0.662 MiB. One current capture had 3,584 KiB more Size/RSS/PSS/private dirty in <code>/dev/nvidiactl</code> than its other five; another had higher heap and anonymous residency. Heap and anonymous medians lay between the baselines. These observations do not identify a responsible operation, establish avoidable retention, or identify the timing run's uncaptured mappings. All measured stages and both high captures remain available. Peak memory, VRAM and explicit-sync GPU-buffer throughput need separate measurements. {doc} {earlier}</p>
 <p>This comparison used a Threadripper PRO 9985WX and NVIDIA RTX PRO 6000 Blackwell Max-Q, Linux 7.3.1, Rust 1.100.1 and Pixman 0.46.4. All 72 observations ran in six balanced orders on four fixed physical cores, with common clients and matching optimized bin-only builds. These whole-process clocks include uploads at commit; the 4K frame table above times the draw loop. {sources}</p>"#,
         gles = chart("shm-gles", "GLES compositor CPU per child commit (lower is better)", "µs", 2, &gles,
             "Medians of six trials. Each measured 262,144 child commits, including redraws and dispatch."),
         pixman = chart("shm-pixman", "Pixman compositor CPU per child commit (lower is better)", "µs", 2, &pixman,
-            "PR #600 varied from 2.31 to 2.36 µs/child. Rendered frame counts also differed."),
-        doc = doc("shm.md#attachment-lifetimes", "Full results, identities and reproduction commands."),
-        earlier = doc("shm.md#leaf-traversal-stage-prior-measurement", "Prior stages and matched mapping captures."),
+            "PR #600 varied from 2.31 to 2.86 µs/child; Main snapshot from 2.36 to 2.75. Rendered frame counts also differed."),
+        doc = doc("shm.md#validated-commits", "Full results, identities and reproduction commands."),
+        earlier = doc("shm.md#attachment-lifetimes", "Prior stages and matched mapping captures."),
         sources = doc("data/shm/sources.md", "Implementation-stage source identities and reconstruction records."),
     )
 }
@@ -546,7 +546,7 @@ pub fn page(_site: &Site) -> Result<Page> {
 <p>These are measurements of headless compositors and virtual machines rather than of light coming off a real screen. The SHM comparison used the second workstation described above. The {readme} explains how each one was taken, and the data and test harnesses sit next to it in the repository.</p>
 <details class="chart-table"><summary>Versions of everything measured</summary><div class="table-wrap"><table class="numbers versions"><thead><tr><th scope="col">Software</th><th scope="col">Version</th></tr></thead><tbody>
 <tr><th scope="row">Aizome (compositor, shell and apps, including Hotaru, Utsushi and Shiori)</th><td>0.1.0, Sekka d7ecbac (2 Nov); idle/update reruns 2711942e → 553dc6af (6–7 Nov)</td></tr>
-<tr><th scope="row">SHM Attachment lifetimes stage</th><td><a href="https://github.com/bitemyapp/sekka/pull/604/commits/c9cb7030073ef578fe8ebe5372202ba27ab19406">c9cb7030073ef578fe8ebe5372202ba27ab19406</a> (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
+<tr><th scope="row">SHM Validated commits stage</th><td><a href="https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce">3fd2b2eff582662c68783b5719e46248a3ec31ce</a> (2 Jan 2027 UTC); Linux 7.3.1, Rust 1.100.1, Pixman 0.46.4</td></tr>
 <tr><th scope="row">Shiori's renderer, hayro (Aizome's fork), and upstream hayro</th><td>a2e9e62b, 04a801de</td></tr>
 <tr><th scope="row">Sekka's Nixpkgs, November comparisons</th><td>26.11 (1c89083)</td></tr>
 <tr><th scope="row">Linux, systemd</th><td>7.3.0 (2 Nov), 7.3.1 (6–7 Nov); systemd 262</td></tr>

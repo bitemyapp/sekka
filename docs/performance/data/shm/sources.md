@@ -1,10 +1,11 @@
 # Source identities for measured SHM implementation stages
 
 These names identify source payloads, not review outcomes or moving branch
-heads. The Parent snapshots and Leaf traversal measurements are preserved
-prior stages of [PR #604](https://github.com/bitemyapp/sekka/pull/604).
-A later correctness change does not retroactively qualify either payload.
-This reconstruction record covers the five source payloads listed here;
+heads. The Parent snapshots, Leaf traversal and Attachment lifetimes
+measurements are preserved prior stages of
+[PR #604](https://github.com/bitemyapp/sekka/pull/604).
+A later correctness change does not retroactively qualify any prior payload.
+This reconstruction record covers the six measured source payloads listed here;
 the 1 January comparisons retain their original provenance in `shm.md`.
 
 | Implementation / snapshot | Historical revision and PR context | Measurements | Source inventory |
@@ -14,6 +15,7 @@ the 1 January comparisons retain their original provenance in `shm.md`.
 | Parent snapshots | [`ffce3aab6cd99201e7821f6818707335644a25df`](https://github.com/bitemyapp/sekka/pull/604/commits/ffce3aab6cd99201e7821f6818707335644a25df) | [72 observations](review-initial.tsv), `successor`; [mapping captures](review-initial-mappings.md), `initial` | [Tree inventory](sources/parent-snapshots-tree.txt.gz), [recorded Aizome manifest](sources/parent-snapshots-aizome.sha256) |
 | Leaf traversal | [`af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0`](https://github.com/bitemyapp/sekka/pull/604/commits/af4dd3b81ecbfc3311d2158cd24ae00d2aed24b0) | [72 observations](leaf-traversal.tsv), `successor` | [Tree inventory](sources/leaf-traversal-tree.txt.gz), [recorded Aizome manifest](sources/leaf-traversal-aizome.sha256) |
 | Attachment lifetimes | [`c9cb7030073ef578fe8ebe5372202ba27ab19406`](https://github.com/bitemyapp/sekka/pull/604/commits/c9cb7030073ef578fe8ebe5372202ba27ab19406) | [72 observations](attachment-lifetimes.tsv), `successor` | [Tree inventory](sources/attachment-lifetimes-tree.txt.gz), [recorded Aizome manifest](sources/attachment-lifetimes-aizome.sha256) |
+| Validated commits | [`3fd2b2eff582662c68783b5719e46248a3ec31ce`](https://github.com/bitemyapp/sekka/pull/604/commits/3fd2b2eff582662c68783b5719e46248a3ec31ce) | [72 observations](validated-commits.tsv), `successor`; [mapping captures](validated-commits-mappings.md), `validated` | [Tree inventory](sources/validated-commits-tree.txt.gz), [recorded Aizome manifest](sources/validated-commits-aizome.sha256) |
 
 The Leaf traversal evidence was first recorded in documentation revision
 [`e149a3a239fe2548827b3677321d8ec55de00a3d`](https://github.com/bitemyapp/sekka/pull/604/commits/e149a3a239fe2548827b3677321d8ec55de00a3d).
@@ -60,6 +62,7 @@ The SHA-256 digests of the **decompressed inventory contents** are:
 | Parent snapshots | `045abdd6519fac77f6c5e5b11fa377abfc36addeff929b8826ba2c33dcf71319` |
 | Leaf traversal | `824119c4551f867e846e5d99a5a92f648b6f8105972002fa15796cfca3c0faa1` |
 | Attachment lifetimes | `df5e9171c97e8bdba315b1829bd6c3e371d071d9d5a19cfaae10302c40fefd68` |
+| Validated commits | `9f49a244cbda222acfad492aa146cbe2ae1b356e94fe2bbca76a01807d7ad882` |
 
 [SHA256SUMS](sources/SHA256SUMS) also binds the exported files' actual bytes.
 Reproduce an inventory from an identified Git tree using:
@@ -143,3 +146,24 @@ and parent history. If the inventory differs, do not infer equivalence from
 ancestry or a stage label; identify and restore the recorded payload first.
 The public-page figures and evidence remain outside this runtime-source
 identity domain and are validated separately.
+
+## Validated-commits reconstruction anchor
+
+The Validated commits stage adds attachment-specific early DMA import for
+copied-SHM parents and validates explicit points before preparing ownership.
+Its source also models retained counts and rejected-commit silence in the
+typestate crate. The frozen revision above includes the subsequent test
+diagnostic hygiene. Its 280,526-byte Aizome manifest has SHA-256
+`02fa42f2ed8e4cfab40e7c66032b72349f3d65e4a231e4773d535e3261418032`.
+
+The reconstruction chain starts with the
+[direct bridge to Attachment lifetimes](sources/validated-to-lifetimes.patch.gz).
+Then use the Attachment lifetimes bridge and Leaf traversal patches above.
+The [complete replay record](sources/validated-reconstruction.log) verified
+all six measured/baseline inventories in a new repository without historical
+commit objects. The new Aizome regular-file manifest also passed. No compiler,
+compositor, benchmark or Git commit was invoked during that replay.
+
+After the squash merge, compare the published tree with the Validated
+commits inventory before replaying the chain. This proves equivalence in
+the declared source domain without assuming a main-branch ancestor.
