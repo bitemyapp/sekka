@@ -41,6 +41,10 @@ const BACKSTOP: Duration = Duration::from_secs(1);
 /// How long after a vblank the next ones are counted from it.
 const PREDICTED: Duration = Duration::from_secs(1);
 
+/// Keep small completed histories warm; release larger burst capacity after
+/// a quiet interval, with room for four times the preceding interval's demand.
+const FIFO_WARM_CAPACITY: usize = 256;
+
 /// The timers, and the clients a frame let through.
 #[derive(Default)]
 pub struct Pacing {
@@ -58,6 +62,16 @@ pub struct Pacing {
 }
 
 impl Pacing {
+    fn prune_fifo(&mut self) {
+        // Preserve this interval's demand so active clients do not regrow
+        // the vector every second. A later quiet tick can shed burst capacity.
+        let keep = self.fifo_waiters.len().max(FIFO_WARM_CAPACITY);
+        self.fifo_waiters.retain(|(surface, barrier)| surface.is_alive() && !barrier.is_signaled());
+        if self.fifo_waiters.capacity() > keep.saturating_mul(4) {
+            self.fifo_waiters.shrink_to(keep);
+        }
+    }
+
     pub(crate) fn forget_timer(&mut self, surface: &WlSurface) {
         // The next wake may be arbitrarily far in the future.
         if !self.timed_waiters.is_empty() {
@@ -207,8 +221,9 @@ impl State {
         // A barrier can still be waiting for its commit's timestamp, or
         // its output can have stopped drawing less than BACKSTOP ago.
         // Neither clears a barrier this tick, but both need another tick.
-        self.az.pacing.fifo_waiters.retain(|(surface, barrier)| surface.is_alive() && !barrier.is_signaled());
-        if !self.az.pacing.fifo_waiters.is_empty() {
+        self.az.pacing.prune_fifo();
+        // One quiet tick can release a large allocation left by finished waits.
+        if !self.az.pacing.fifo_waiters.is_empty() || self.az.pacing.fifo_waiters.capacity() > FIFO_WARM_CAPACITY * 4 {
             arm_backstop(self);
         }
     }
@@ -442,6 +457,108 @@ mod tests {
             let released = vblank_before(LAST, R, at);
             let shown = vblank_after(LAST, R, released);
             assert!(shown >= at && shown < at + R, "for {at:?}: released {released:?}, shown {shown:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fifo_capacity_tests {
+    use super::*;
+    use smithay::reexports::wayland_server::{DataInit, Dispatch, Display, DisplayHandle};
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    struct TestState;
+    struct TestClient;
+    impl smithay::reexports::wayland_server::backend::ClientData for TestClient {}
+    impl Dispatch<WlSurface, ()> for TestState {
+        fn request(
+            _: &mut Self,
+            _: &Client,
+            _: &WlSurface,
+            _: smithay::reexports::wayland_server::protocol::wl_surface::Request,
+            _: &(),
+            _: &DisplayHandle,
+            _: &mut DataInit<'_, Self>,
+        ) {
+        }
+    }
+
+    fn surface() -> (Display<TestState>, UnixStream, WlSurface) {
+        let display = Display::new().unwrap();
+        let mut dh = display.handle();
+        let (server, socket) = UnixStream::pair().unwrap();
+        let client = dh.insert_client(server, Arc::new(TestClient)).unwrap();
+        // Only a live Wayland identity is needed by the waiter tracker.
+        let surface = client.create_resource::<WlSurface, _, TestState>(&dh, 6, ()).unwrap();
+        (display, socket, surface)
+    }
+
+    #[test]
+    fn fifo_finished_history_releases_excess_capacity() {
+        let (_display, _socket, surface) = surface();
+        for count in [4096, 16384, 65536] {
+            let mut pacing = Pacing::default();
+            for _ in 0..count {
+                pacing.fifo_waiters.push((surface.downgrade(), Barrier::new(false)));
+            }
+            pacing.prune_fifo();
+            assert_eq!(pacing.fifo_waiters.len(), count, "live waits must survive");
+            for (_, barrier) in &pacing.fifo_waiters {
+                barrier.signal();
+            }
+            pacing.prune_fifo();
+            assert!(pacing.fifo_waiters.is_empty());
+            pacing.prune_fifo();
+            assert!(
+                pacing.fifo_waiters.capacity() <= 1024,
+                "{count} completed waits left capacity {}",
+                pacing.fifo_waiters.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn fifo_capacity_trim_keeps_older_live_waits() {
+        let (mut display, socket, surface) = surface();
+        let barriers: Vec<_> = (0..8192).map(|_| Barrier::new(false)).collect();
+        let mut pacing = Pacing::default();
+        for barrier in &barriers {
+            pacing.fifo_waiters.push((surface.downgrade(), barrier.clone()));
+        }
+        for barrier in barriers.iter().skip(1024) {
+            barrier.signal();
+        }
+        pacing.prune_fifo();
+        assert_eq!(pacing.fifo_waiters.len(), 1024);
+        for barrier in barriers.iter().take(1024) {
+            assert!(pacing.fifo_waiters.iter().any(|(_, b)| b == barrier), "an older live wait was lost");
+        }
+        pacing.prune_fifo();
+        assert!(pacing.fifo_waiters.capacity() <= 4096);
+        drop(socket);
+        display.dispatch_clients(&mut TestState).unwrap();
+        pacing.prune_fifo();
+        assert!(pacing.fifo_waiters.is_empty());
+        assert!(pacing.fifo_waiters.capacity() <= 1024);
+    }
+
+    #[test]
+    fn fifo_ordinary_240_hz_capacity_stays_warm() {
+        let (_display, _socket, surface) = surface();
+        for count in [240, 2400, 24000] {
+            let mut pacing = Pacing::default();
+            pacing.fifo_waiters.reserve(count);
+            let allocation = pacing.fifo_waiters.as_ptr();
+            for _ in 0..8 {
+                for _ in 0..count {
+                    pacing.fifo_waiters.push((surface.downgrade(), Barrier::new(true)));
+                }
+                pacing.prune_fifo();
+                assert!(pacing.fifo_waiters.is_empty());
+                assert!(pacing.fifo_waiters.capacity() >= count, "active aggregate demand lost its warm capacity");
+                assert_eq!(pacing.fifo_waiters.as_ptr(), allocation, "steady history reallocated");
+            }
         }
     }
 }

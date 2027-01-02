@@ -77,18 +77,24 @@ The local behavior changes are concentrated in these areas.
   work in #290, including long-lived owners and detached workers. Each
   issued request gets a nonzero, process-unique number. Issuers and tickets
   remain one word; checking and retirement are local, while issuing uses
-  one relaxed atomic advance. This fixes cross-issuer confusion without
-  adding work to Smithay's buffer path, which uses `machine!`.
+  a checked relaxed atomic increment that may retry under contention. This
+  fixes cross-issuer confusion without adding work to Smithay's buffer path,
+  which uses `machine!`.
 
 ## Porting from upstream
 
 - `BufferAssignment::NewBuffer` carries a non-cloneable attachment.
   An attach that was never committed does not earn a release. Multiple
   simultaneous reads of one SHM buffer earn a single release at the end.
+- Explicit synchronization requires a DMA-BUF attachment and both acquire
+  and release points on each commit that attaches a buffer. Invalid requests
+  receive the protocol error before their pending state can be applied.
 - `on_commit_buffer_handler_with_shm` offers a scoped `ShmUpload`.
   The sealed `CopyShm` trait permits an independent GLES copy.
   `GlesError::ShmUploadError` leaves the buffer retained for retry.
   Use `is_mapped()` to test for content. After a copy, `buffer()` is empty.
+  Copied SHM elements also report no Wayland underlying storage, so consumers
+  cannot use the released client buffer for a cursor plane or direct scanout.
   If the only drawing context is lost, new content needs a new commit.
 - `commit_synchronized` identifies callbacks covered by the root.
   Effective desynchronization submits previously synchronized commits.
@@ -112,6 +118,11 @@ The location and packaging follow Aidan Coyne's
 [XWayland work in #485](https://github.com/bitemyapp/sekka/pull/485).
 That work uses a different Smithay base. Keep one fork when combining
 the two, and preserve the release tests for both renderers.
+
+The typestate import retains the owned request API from #290 and includes
+the cross-issuer and exhaustion fixes described above. When combining later
+state-machine work, preserve those contracts and run its unit and documentation
+tests, including the checked compile-fail examples.
 
 Build through Aizome's workspace and lockfile. Add library build inputs to
 the [shared input manifest](../scripts/smithay-inputs.txt). The Nix source

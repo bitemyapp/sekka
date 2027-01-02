@@ -27,8 +27,9 @@ fn request_number(next: &AtomicU64) -> NonZeroU64 {
 /// generation.
 /// Request numbers are process-unique, so another issuer of the same kind
 /// cannot make this issuer's ticket current. Issuers and tickets remain
-/// one word with no allocation. Issuing uses a relaxed atomic advance;
-/// checking compares the number and retiring clears it locally.
+/// one 64-bit word with no allocation. Issuing uses a checked relaxed atomic
+/// increment, retrying under contention. Checking and retirement stay local.
+/// The target must support 64-bit atomic operations.
 ///
 /// ```
 /// use aizome_typestate::Generation;

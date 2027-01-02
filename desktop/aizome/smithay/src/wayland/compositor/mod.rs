@@ -111,6 +111,9 @@ mod handlers;
 mod transaction;
 mod tree;
 
+#[cfg(test)]
+mod buffer_lifecycle_tests;
+
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};

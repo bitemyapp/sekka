@@ -5,6 +5,7 @@ use wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buff
     self, WpSinglePixelBufferManagerV1,
 };
 use wayland_server::{
+    backend::ClientId,
     protocol::wl_buffer::{self, WlBuffer},
     DataInit, Dispatch, DisplayHandle, GlobalDispatch, New,
 };
@@ -64,9 +65,9 @@ where
     D: BufferHandler,
 {
     fn request(
-        data: &mut D,
+        _data: &mut D,
         _client: &wayland_server::Client,
-        buffer: &wl_buffer::WlBuffer,
+        _buffer: &wl_buffer::WlBuffer,
         request: wl_buffer::Request,
         _udata: &SinglePixelBufferUserData,
         _dh: &DisplayHandle,
@@ -74,9 +75,13 @@ where
     ) {
         match request {
             wl_buffer::Request::Destroy => {
-                compositor::with_buffer_release_silenced(buffer, || data.buffer_destroyed(buffer));
+                // Handled in the destroyed callback.
             }
             _ => unreachable!(),
         }
+    }
+
+    fn destroyed(data: &mut D, _client: ClientId, buffer: &WlBuffer, _udata: &SinglePixelBufferUserData) {
+        compositor::with_buffer_release_silenced(buffer, || data.buffer_destroyed(buffer));
     }
 }

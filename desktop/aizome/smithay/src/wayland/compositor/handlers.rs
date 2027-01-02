@@ -23,9 +23,9 @@ use crate::utils::{
 
 use super::{
     cache::Cacheable,
-    tree::{Location, PrivateSurfaceData},
-    AlreadyHasRole, BufferAssignment, CompositorHandler, CompositorState, Damage, Rectangle, RectangleKind,
-    RegionAttributes, SurfaceAttributes,
+    tree::{Location, PrivateSurfaceData, SetParentError},
+    BufferAssignment, CompositorHandler, CompositorState, Damage, Rectangle, RectangleKind, RegionAttributes,
+    SurfaceAttributes,
 };
 
 use tracing::trace;
@@ -466,10 +466,17 @@ where
                     )
                 }) {
                     Ok(role) => role,
-                    Err(AlreadyHasRole) => {
+                    Err(SetParentError::AlreadyHasRole) => {
                         subcompositor.post_error(
                             wl_subcompositor::Error::BadSurface,
                             "Surface already has a role or a wl_subsurface object.",
+                        );
+                        return;
+                    }
+                    Err(SetParentError::BadParent) => {
+                        subcompositor.post_error(
+                            wl_subcompositor::Error::BadParent,
+                            "A subsurface parent must not be itself or one of its descendants.",
                         );
                         return;
                     }
@@ -487,7 +494,7 @@ where
                 super::with_states(&parent, |states| {
                     let mut order = states.cached_state.get::<ChildOrder>();
                     let pending = order.pending();
-                    pending.children.push(Some(subsurface.downgrade()));
+                    pending.children.push(Some(ChildOrderEntry::new(&subsurface)));
                     pending.changed = true;
                 });
 
@@ -598,8 +605,30 @@ impl ChildPositions {
 
 // The parent's applied order controls visibility and stacking. The live
 // parent links are used separately to construct commit dependencies.
+#[derive(Clone)]
+pub(super) struct ChildOrderEntry {
+    pub(super) role: Weak<WlSubsurface>,
+    // Reuse the resource's existing allocation without owning its user data.
+    pub(super) data: std::sync::Weak<wayland_server::ResourceData<WlSubsurface, SubsurfaceUserData>>,
+}
+
+impl ChildOrderEntry {
+    fn new(role: &WlSubsurface) -> Self {
+        let data = role
+            .object_data()
+            .unwrap()
+            .clone()
+            .downcast::<wayland_server::ResourceData<WlSubsurface, SubsurfaceUserData>>()
+            .unwrap_or_else(|_| unreachable!("Smithay initializes subsurface resource data"));
+        Self {
+            role: role.downgrade(),
+            data: std::sync::Arc::downgrade(&data),
+        }
+    }
+}
+
 pub(super) struct ChildOrder {
-    pub(super) children: Vec<Option<Weak<WlSubsurface>>>,
+    pub(super) children: Vec<Option<ChildOrderEntry>>,
     changed: bool,
 }
 
@@ -632,8 +661,8 @@ impl Cacheable for ChildOrder {
             // A blocked parent snapshot can outlive role destruction. Do
             // not restore its historical weak entries when it finally applies.
             self.children.retain(|entry| {
-                entry.as_ref().is_none_or(|role| {
-                    role.upgrade().is_ok_and(|role| {
+                entry.as_ref().is_none_or(|entry| {
+                    entry.role.upgrade().is_ok_and(|role| {
                         PrivateSurfaceData::subsurface_parent(
                             role.data::<SubsurfaceUserData>().unwrap().surface(),
                             &role,
@@ -649,20 +678,25 @@ impl Cacheable for ChildOrder {
 
 // Unlink both association and visible metadata through the same teardown
 // path, even when a client destroys the surface before its role object.
-pub(super) fn remove_child_metadata(child: &WlSurface, states: &super::SurfaceData) {
-    let keep = |role: &Weak<WlSubsurface>| {
-        role.upgrade()
-            .is_ok_and(|role| role.data::<SubsurfaceUserData>().unwrap().surface() != child)
-    };
+pub(super) fn remove_child_metadata(
+    role_id: &wayland_server::backend::ObjectId,
+    states: &super::SurfaceData,
+) {
+    // Remove this exact generation. Other dead roles retire their own
+    // entries in their destruction callbacks; traversal checks backend
+    // liveness until then, and applying a delayed snapshot prunes dead roles.
+    let keep = |role: &Weak<WlSubsurface>| role.id() != *role_id;
     let mut order = states.cached_state.get::<ChildOrder>();
     let pending = order.pending();
     let previous = pending.children.len();
-    pending.children.retain(|entry| entry.as_ref().is_none_or(&keep));
+    pending
+        .children
+        .retain(|entry| entry.as_ref().is_none_or(|entry| keep(&entry.role)));
     pending.changed |= pending.children.len() != previous;
     order
         .current()
         .children
-        .retain(|entry| entry.as_ref().is_none_or(&keep));
+        .retain(|entry| entry.as_ref().is_none_or(|entry| keep(&entry.role)));
     if states.cached_state.has::<ChildPositions>() {
         let mut positions = states.cached_state.get::<ChildPositions>();
         positions.pending().0.retain(|role, _| keep(role));
@@ -684,7 +718,8 @@ impl ChildOrder {
         let index_of = |needle: &WlSurface| {
             self.children.iter().position(|entry| match entry {
                 None => needle == parent,
-                Some(role) => role
+                Some(entry) => entry
+                    .role
                     .upgrade()
                     .is_ok_and(|role| role.data::<SubsurfaceUserData>().unwrap().surface() == needle),
             })

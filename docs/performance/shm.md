@@ -898,6 +898,78 @@ outside this measurement.
 
 ## Reproducing
 
+### Fresh comparison
+
+Use a clean, committed checkout in the root `nix develop .#aizome` shell.
+These commands build a new comparison at `HEAD` against the pinned main
+and #600 sources. They create independent source, production, client and
+driver directories; no previous `/tmp` cache or outside bundle is required.
+Fetch the pinned commit objects first if absent. Choose idle physical cores
+on one L3 cache and pause other builds/tests while measuring. The example
+core list belongs to the recorded workstation.
+
+```bash
+set -euo pipefail
+repo=$(git rev-parse --show-toplevel)
+scratch=$(mktemp -d)
+cpus=24,27,29,31
+declare -A revisions=(
+  [main]=ede121c1cacdee1efe1e1bd3c3125ccce3535f60
+  [pr600]=a8c13206c55c293cf244c5cdee22a4c1e914e0e3
+  [current]=$(git -C "$repo" rev-parse HEAD)
+)
+for name in main pr600 current; do
+  tree="$scratch/$name"
+  mkdir -p "$tree" "$scratch/images/$name"
+  git -C "$repo" archive "${revisions[$name]}" | tar -x -C "$tree"
+  build=(cargo build --locked --release -j 24
+    --manifest-path "$tree/desktop/aizome/Cargo.toml"
+    --target-dir "$scratch/targets/$name-production"
+    -p aizome-comp --bin aizome)
+  "${build[@]}" > "$scratch/$name-build.log" 2>&1
+  release="$scratch/targets/$name-production/release"
+  for artifact in aizome libaizome_comp_core.so libaizome_comp_logic.so; do
+    cp --reflink=never "$release/$artifact" "$scratch/images/$name/"
+  done
+done
+client=(cargo build --locked --release -j 24
+  --manifest-path "$scratch/main/desktop/aizome/Cargo.toml"
+  --target-dir "$scratch/targets/main-client"
+  -p aizome-comp --example sidestep_client)
+"${client[@]}" > "$scratch/client-build.log" 2>&1
+mkdir -p "$scratch/images/main/examples"
+cp --reflink=never "$scratch/targets/main-client/release/examples/sidestep_client" "$scratch/images/main/examples/"
+export SHM_BENCH_TARGET="$scratch/targets/driver"
+cd "$scratch/current"
+driver=(cargo test --locked --release -j 24
+  --manifest-path desktop/aizome/Cargo.toml
+  --target-dir "$SHM_BENCH_TARGET"
+  -p aizome-comp --test protocols --no-run)
+"${driver[@]}" > "$scratch/driver-build.log" 2>&1
+find "$scratch/images" -type f -exec sha256sum {} + > "$scratch/artifacts-before.sha256"
+tests/performance/lock-measure bash -c '
+  set -euo pipefail
+  cp /proc/stat "$1/cpu-before.txt"
+  taskset --cpu-list "$2" tests/performance/shm/run.sh "$1/images/main" "$1/images/pr600" "$1/images/current" > "$1/results.tsv" 2> "$1/measure.log"
+  cp /proc/stat "$1/cpu-after.txt"
+' _ "$scratch" "$cpus"
+sha256sum --check "$scratch/artifacts-before.sha256"
+printf "New results: %s/results.tsv\n" "$scratch"
+```
+
+The source manifests supply the same release profile for all three builds.
+The Aizome shell supplies the compiler, linker flags, wrapper and libraries.
+Building only the production binary, then the common main client in another
+target, avoids dev-dependency feature unification. The driver is built before
+locking and stays separate from every measured image. The harness verifies
+the renderer and emits both workloads in all six balanced orders (72 rows).
+
+Keep the revisions, toolchain/build logs, artifact identities, CPU snapshots
+and raw observations with a new report. Hardware, driver residency and
+scheduling can change its results; preserve the original records below.
+
+### Recorded comparisons
+
 The current [Rejected attachments run record](data/shm/rejected-attachments-run.txt)
 gives the exact bin-only production commands, separate driver/client targets,
 compiler receipt, verified baseline reuse and artifact identities. Its

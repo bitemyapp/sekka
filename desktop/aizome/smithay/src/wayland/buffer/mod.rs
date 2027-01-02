@@ -16,7 +16,8 @@ use wayland_server::protocol::wl_buffer;
 /// [`delegate_dispatch`](wayland_server::delegate_dispatch) implementations to notify the compositor when a
 /// buffer is destroyed.
 pub trait BufferHandler {
-    /// Called when the client has destroyed the buffer.
+    /// Called when the buffer resource is destroyed, including client
+    /// disconnect and server-initiated destruction.
     ///
     /// At this point the buffer is no longer usable by Smithay.
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer);

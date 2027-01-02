@@ -94,6 +94,11 @@ impl std::fmt::Display for AlreadyHasRole {
 
 impl std::error::Error for AlreadyHasRole {}
 
+pub(super) enum SetParentError {
+    AlreadyHasRole,
+    BadParent,
+}
+
 pub enum Location {
     Before,
     After,
@@ -418,19 +423,19 @@ impl PrivateSurfaceData {
 
     /// Sets the parent of a surface
     ///
-    /// if this surface already has a role, does nothing and fails, otherwise
-    /// its role is now to be a subsurface
-    pub fn set_parent(
+    /// Fails without changing the child if the parent is invalid or the child
+    /// has a conflicting role or an existing subsurface interface.
+    pub(super) fn set_parent(
         child: &WlSurface,
         parent: &WlSurface,
         init_role: impl FnOnce() -> WlSubsurface,
-    ) -> Result<WlSubsurface, AlreadyHasRole> {
+    ) -> Result<WlSubsurface, SetParentError> {
         // debug_assert!(child.as_ref().is_alive());
         // debug_assert!(parent.as_ref().is_alive());
 
         // ensure the child is not the parent itself or its ancestor
         if child == parent || Self::is_ancestor(child, parent) {
-            return Err(AlreadyHasRole);
+            return Err(SetParentError::BadParent);
         }
 
         // change child's parent
@@ -439,12 +444,12 @@ impl PrivateSurfaceData {
             // if surface already has a role, it cannot become a subsurface
             if child_guard.public_data.role.is_some() && child_guard.public_data.role != Some(SUBSURFACE_ROLE)
             {
-                return Err(AlreadyHasRole);
+                return Err(SetParentError::AlreadyHasRole);
             }
             // An orphan still has its existing wl_subsurface interface;
             // another get_subsurface must wait for that interface's destroy.
             if child_guard.subsurface.is_some() {
-                return Err(AlreadyHasRole);
+                return Err(SetParentError::AlreadyHasRole);
             }
             child_guard.public_data.role = Some(SUBSURFACE_ROLE);
             let role = init_role();
@@ -464,11 +469,10 @@ impl PrivateSurfaceData {
     ///
     /// Does nothing if it has no parent
     pub fn unset_parent(child: &WlSurface) {
-        let old_parent = Self::lock_user_data(child)
-            .subsurface
-            .take()
-            .and_then(|association| association.parent);
-        Self::unlink_parent(child, old_parent);
+        let association = Self::lock_user_data(child).subsurface.take();
+        if let Some(association) = association {
+            Self::unlink_parent(child, association.parent, &association.role_id);
+        }
     }
 
     /// Remove only the association owned by this role, including an orphan.
@@ -481,18 +485,18 @@ impl PrivateSurfaceData {
         {
             return false;
         }
-        let parent = data.subsurface.take().unwrap().parent;
+        let association = data.subsurface.take().unwrap();
         drop(data);
-        Self::unlink_parent(child, parent);
+        Self::unlink_parent(child, association.parent, &association.role_id);
         true
     }
 
-    fn unlink_parent(child: &WlSurface, old_parent: Option<WlSurface>) {
+    fn unlink_parent(child: &WlSurface, old_parent: Option<WlSurface>, role_id: &ObjectId) {
         // unregister from our parent
         if let Some(old_parent) = old_parent {
             let mut parent = Self::lock_user_data(&old_parent);
             parent.children.retain(|c| c.id() != child.id());
-            remove_child_metadata(child, &parent.public_data);
+            remove_child_metadata(role_id, &parent.public_data);
         }
     }
 
@@ -585,7 +589,7 @@ impl PrivateSurfaceData {
         processor: &mut F2,
         post_filter: &mut F3,
         reverse: bool,
-        parent: Option<(&WlSurface, &WlSubsurface)>,
+        parent: Option<(&WlSurface, &ObjectId)>,
     ) -> bool
     where
         F1: FnMut(&WlSurface, &SurfaceData, &T) -> TraversalAction<T>,
@@ -595,7 +599,7 @@ impl PrivateSurfaceData {
         let data_guard = &mut *Self::lock_user_data(surface);
         if parent.is_some_and(|(parent, role)| {
             !data_guard.subsurface.as_ref().is_some_and(|association| {
-                association.parent.as_ref() == Some(parent) && association.role_id == role.id()
+                association.parent.as_ref() == Some(parent) && &association.role_id == role
             })
         }) {
             return true;
@@ -618,12 +622,16 @@ impl PrivateSurfaceData {
                     } else {
                         index
                     }];
-                    if let Some(role) = entry {
-                        let Ok(role) = role.upgrade() else { continue };
-                        let child = role
-                            .data::<super::handlers::SubsurfaceUserData>()
-                            .unwrap()
-                            .surface();
+                    if let Some(entry) = entry {
+                        // Backend destruction can precede its deferred callback.
+                        if !entry.role.is_alive() {
+                            continue;
+                        }
+                        let Some(data) = entry.data.upgrade() else {
+                            continue;
+                        };
+                        let child = data.udata.surface();
+                        let role_id = entry.role.id();
                         if !Self::map(
                             child,
                             &t,
@@ -631,7 +639,7 @@ impl PrivateSurfaceData {
                             processor,
                             post_filter,
                             reverse,
-                            Some((surface, &role)),
+                            Some((surface, &role_id)),
                         ) {
                             return false;
                         }

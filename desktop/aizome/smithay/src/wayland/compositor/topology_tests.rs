@@ -218,7 +218,7 @@ fn assert_only_anchor(parent: &WlSurface, anchor: &WlSurface) {
                 "teardown must not retain historical order entries"
             );
             assert_eq!(snapshot.iter().filter(|entry| entry.is_none()).count(), 1);
-            let role = snapshot.iter().flatten().next().unwrap().upgrade().unwrap();
+            let role = snapshot.iter().flatten().next().unwrap().role.upgrade().unwrap();
             assert_eq!(role.data::<SubsurfaceUserData>().unwrap().surface(), anchor);
         }
         let mut positions = states.cached_state.get::<ChildPositions>();
@@ -228,6 +228,91 @@ fn assert_only_anchor(parent: &WlSurface, anchor: &WlSurface) {
         );
         assert!(positions.current().0.is_empty());
     });
+}
+
+fn assert_subsurface_error(mut f: Fixture, expected: wl_subcompositor::Error) {
+    f.connection.display().sync(&f.queue.handle(), ());
+    f.connection.flush().unwrap();
+    f.display.dispatch_clients(&mut f.state).unwrap();
+    f.display.flush_clients().unwrap();
+    assert!(f.queue.blocking_dispatch(&mut f.events).is_err());
+    let error = f.connection.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_subcompositor");
+    assert_eq!(error.code, expected as u32);
+}
+
+#[test]
+fn subsurface_self_parent_reports_bad_parent() {
+    let mut f = Fixture::new();
+    let (child, _) = f.surface();
+    let _invalid = f.role(&child, &child);
+    assert_subsurface_error(f, wl_subcompositor::Error::BadParent);
+}
+#[test]
+fn subsurface_ancestor_cycle_reports_bad_parent() {
+    for depth in [1, 3] {
+        let mut f = Fixture::new();
+        let (root, _) = f.surface();
+        let mut descendant = root.clone();
+        for _ in 0..depth {
+            let (child, _) = f.surface();
+            let _role = f.role(&child, &descendant);
+            descendant = child;
+        }
+        f.roundtrip();
+        let _invalid = f.role(&root, &descendant);
+        assert_subsurface_error(f, wl_subcompositor::Error::BadParent);
+    }
+}
+#[test]
+fn subsurface_existing_interface_reports_bad_surface() {
+    let mut f = Fixture::new();
+    let (parent, _) = f.surface();
+    let (child, _) = f.surface();
+    let _role = f.role(&child, &parent);
+    f.roundtrip();
+    let _invalid = f.role(&child, &parent);
+    assert_subsurface_error(f, wl_subcompositor::Error::BadSurface);
+}
+#[test]
+fn subsurface_invalid_parent_keeps_precedence_over_role_conflicts() {
+    // The protocol does not specify precedence for multiply invalid input.
+    // Preserve the existing parent-before-role validation order.
+    for existing_interface in [false, true] {
+        let mut f = Fixture::new();
+        let (parent, _) = f.surface();
+        let (child, server_child) = f.surface();
+        if existing_interface {
+            let _role = f.role(&child, &parent);
+            f.roundtrip();
+        } else {
+            api::give_role(&server_child, "test-other-role").unwrap();
+        }
+        let _invalid = f.role(&child, &child);
+        assert_subsurface_error(f, wl_subcompositor::Error::BadParent);
+    }
+}
+#[test]
+fn subsurface_conflicting_role_reports_bad_surface() {
+    let mut f = Fixture::new();
+    let (parent, _) = f.surface();
+    let (child, server_child) = f.surface();
+    api::give_role(&server_child, "test-other-role").unwrap();
+    let _invalid = f.role(&child, &parent);
+    assert_subsurface_error(f, wl_subcompositor::Error::BadSurface);
+}
+#[test]
+fn subsurface_valid_nested_tree_is_accepted() {
+    let mut f = Fixture::new();
+    let (root, server_root) = f.surface();
+    let (child, server_child) = f.surface();
+    let (grandchild, server_grandchild) = f.surface();
+    let _child = f.role(&child, &root);
+    let _grandchild = f.role(&grandchild, &child);
+    f.roundtrip();
+    assert_eq!(api::get_parent(&server_child), Some(server_root));
+    assert_eq!(api::get_parent(&server_grandchild), Some(server_child));
+    assert!(f.connection.protocol_error().is_none());
 }
 
 fn churn_children(surface_first: bool, applied: bool) {
@@ -784,4 +869,236 @@ fn delayed_old_role_snapshots_cannot_reposition_or_restack_a_new_role() {
         |_, _, _| true,
     );
     assert_eq!(visible, vec![server_parent, server_child]);
+}
+
+#[test]
+fn destroyed_child_snapshot_cannot_show_a_replacement() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (old, _) = f.surface();
+    let old_role = f.role(&old, &parent);
+    let barrier = api::Barrier::new(false);
+    api::add_blocker(&server_parent, barrier.clone());
+    parent.commit();
+    f.roundtrip();
+    old_role.destroy();
+    old.destroy();
+    f.roundtrip();
+    let (replacement, server_replacement) = f.surface();
+    let _new_role = f.role(&replacement, &parent);
+    f.roundtrip();
+    barrier.signal();
+    server_parent
+        .client()
+        .unwrap()
+        .get_data::<ClientState>()
+        .unwrap()
+        .0
+        .blocker_cleared(&mut f.state, &f.display.handle());
+    let mut visible = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(visible, vec![server_parent.clone()]);
+    parent.commit();
+    f.roundtrip();
+    let mut visible = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(visible, vec![server_replacement, server_parent]);
+}
+
+#[test]
+fn destroyed_role_is_absent_during_same_dispatch_parent_commit_hook() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook_observed = observed.clone();
+    api::add_post_commit_hook::<State, _>(&server_parent, move |_, _, surface| {
+        let mut seen = hook_observed.lock().unwrap();
+        api::with_surface_tree_downward(
+            surface,
+            (),
+            |_, _, _| api::TraversalAction::DoChildren(()),
+            |surface, _, _| seen.push(surface.id()),
+            |_, _, _| true,
+        );
+    });
+    role.destroy();
+    parent.commit();
+    f.roundtrip();
+    assert!(
+        !observed.lock().unwrap().contains(&server_child.id()),
+        "a destroyed role is invisible before deferred destruction callbacks finish"
+    );
+}
+
+#[test]
+fn server_destroyed_role_is_absent_before_destructor_dispatch() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let _role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let role = PrivateSurfaceData::with_states(&server_parent, |states| {
+        states
+            .cached_state
+            .get::<ChildOrder>()
+            .current()
+            .children
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .role
+            .upgrade()
+            .unwrap()
+    });
+    f.display
+        .handle()
+        .backend_handle()
+        .destroy_object::<State>(&role.id())
+        .unwrap();
+    let mut seen = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| seen.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert!(
+        !seen.contains(&server_child),
+        "backend role destruction takes effect before deferred destructor dispatch"
+    );
+}
+
+#[test]
+fn other_deferred_dead_roles_retire_their_own_metadata() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (left, server_left) = f.surface();
+    let (right, server_right) = f.surface();
+    let _left_role = f.role(&left, &parent);
+    let right_role = f.role(&right, &parent);
+    parent.commit();
+    f.roundtrip();
+    let role = PrivateSurfaceData::with_states(&server_parent, |states| {
+        states
+            .cached_state
+            .get::<ChildOrder>()
+            .current()
+            .children
+            .iter()
+            .flatten()
+            .find(|entry| {
+                entry
+                    .role
+                    .upgrade()
+                    .unwrap()
+                    .data::<SubsurfaceUserData>()
+                    .unwrap()
+                    .surface()
+                    == &server_left
+            })
+            .unwrap()
+            .role
+            .upgrade()
+            .unwrap()
+    });
+    f.display
+        .handle()
+        .backend_handle()
+        .destroy_object::<State>(&role.id())
+        .unwrap();
+    right_role.destroy();
+    parent.commit();
+    f.roundtrip();
+    assert_eq!(api::get_parent(&server_left), None);
+    assert_eq!(api::get_parent(&server_right), None);
+    assert!(PrivateSurfaceData::get_children(&server_parent).is_empty());
+    PrivateSurfaceData::with_states(&server_parent, |states| {
+        let mut order = states.cached_state.get::<ChildOrder>();
+        assert_eq!(order.pending().children.len(), 1);
+        assert_eq!(order.current().children.len(), 1);
+    });
+    let _left_new = f.role(&left, &parent);
+    let _right_new = f.role(&right, &parent);
+    parent.commit();
+    f.roundtrip();
+    let mut seen = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| seen.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(seen, vec![server_right, server_left, server_parent]);
+}
+
+#[test]
+fn delayed_order_does_not_keep_destroyed_role_user_data_alive() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, _) = f.surface();
+    let role = f.role(&child, &parent);
+    parent.commit();
+    f.roundtrip();
+    let data = PrivateSurfaceData::with_states(&server_parent, |states| {
+        states
+            .cached_state
+            .get::<ChildOrder>()
+            .current()
+            .children
+            .iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .data
+            .clone()
+    });
+    assert!(data.upgrade().is_some());
+    let barrier = api::Barrier::new(false);
+    api::add_blocker(&server_parent, barrier.clone());
+    role.place_below(&parent);
+    parent.commit();
+    f.roundtrip();
+    role.destroy();
+    f.roundtrip();
+    assert!(
+        data.upgrade().is_none(),
+        "cached order only weakly references the existing role allocation"
+    );
+    barrier.signal();
+    server_parent
+        .client()
+        .unwrap()
+        .get_data::<ClientState>()
+        .unwrap()
+        .0
+        .blocker_cleared(&mut f.state, &f.display.handle());
+    let mut seen = Vec::new();
+    api::with_surface_tree_downward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| seen.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(seen, vec![server_parent]);
 }
