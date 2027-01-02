@@ -190,18 +190,39 @@ Notes for client authors:
   surfaces and lock surfaces). `tests/scales.rs` checks an open window
   follows its output from 1× to 2×, 1.5× and back.
 - wl_shm takes every format the renderer reads (ABGR8888 and XBGR8888
-  besides ARGB and XRGB). Under GLES a shm buffer is released as soon as
-  its commit has been uploaded into a texture, not at the next commit, so
-  a client can draw into one buffer again at once (smithay adds a second
-  release when the next commit replaces it); under pixman, which draws
-  from the client's memory, it is kept until then. A sync subsurface's
-  buffer goes back once, with the parent commit that applies it: GTK
-  takes a release as the buffer to draw into next and frees it on another,
-  so a second release there crashed GTK apps (Firefox's panels and
-  tooltips are such subsurfaces). A buffer its commit didn't copy (with
-  several GPUs, or a subsurface's under a toplevel that has no buffer
-  yet) is kept as under pixman: a client may draw into a released buffer
-  at once, so on every backend the copy comes first.
+  besides ARGB and XRGB). Under single-GPU GLES a committed shm buffer is
+  uploaded into a texture on commit so redraws don't pay the copy cost;
+  under pixman (and multi-GPU udev) pixels are read when drawn. For every
+  surface role — windows, sync subsurfaces, popups, layer surfaces,
+  cursors, drag icons, and commits before a role is assigned — an uploaded
+  commit gets one `wl_buffer.release`, right after the upload, so a client
+  can draw its next frame into the same buffer. A buffer that wasn't
+  uploaded is kept until it is replaced, detached (`attach(None)`), or its
+  surface is destroyed; attached several times in a row, it gets one
+  release for them all. Smithay's own release on replacement would be a
+  second one for an uploaded commit, so `ShmReleases` holds it back for
+  each attachment, even when surfaces share a buffer. Each buffer's
+  active holds are indexed by surface ID. When a surface drops its
+  attachment, its hold moves to a separate list. The next copy of that
+  buffer can drop one such hold to send its release without inspecting
+  any other surface. Reattaching a still-current buffer clears its
+  previous hold while Smithay still owns it. Smithay can then release
+  the new use when it ends, even if the parent is unmapped or a GPU
+  change switched the renderer to pixman.
+  If the next reattachment is uploaded, Aizome sends any outstanding
+  release along with the new one.
+  Attachments are also recorded when the client requests a commit, with
+  a serial cached alongside Smithay's surface state. Destroying a surface
+  returns buffers whose commits still await a parent or timestamp, even
+  if an earlier use of the same buffer was already released after upload.
+  Releases still owed by Smithay's renderer or surface cleanup are left
+  to it.
+  A buffer destroyed before a synchronized parent applies its commit can
+  still be uploaded, but never gets a hold. During dispatch only the most
+  recently destroyed buffer's holds wait for Wayland to remove its ID.
+  Duplicate releases crashed GTK 3 apps that drop a Cairo reference on
+  each release (Firefox tooltips/panels in #355, Remmina custom RDP
+  cursors in #599).
 - Drag and drop: wl_data_device_manager 3 (source and offer actions),
   and the drag icon moves with its wl_surface.offset (or attach x, y)
   relative to the pointer; it shows above everything, in screenshots
@@ -585,8 +606,17 @@ the desktop.
 
 ## Tests
 
+Run from the repository root. The protocol tests check that the requested
+renderer started. On a host without a usable GLES render node, append
+`-- --skip _gles` to the first command to run the CPU-compatible tests.
+The second command measures the parent commit and round trip for 16 to
+512 synchronized children sharing a single 4×4 buffer. It checks the
+release count after every commit and prints the median of nine samples.
+
 ```sh
-nix develop .#aizome --command cargo test -p aizome-comp
+nix develop .#aizome --command cargo test --locked --manifest-path desktop/aizome/Cargo.toml -p aizome-comp
+nix develop .#aizome --command cargo test --locked --release --manifest-path desktop/aizome/Cargo.toml \
+  -p aizome-comp --test protocols -- shared_buffer_commit_times_gles --ignored --nocapture
 ```
 
 - Unit tests: the model (placement, focus order, stacks, Desks), tab
@@ -636,9 +666,15 @@ nix develop .#aizome --command cargo test -p aizome-comp
 - `tests/input_method.rs`: an input method counting its serial as IBus
   does types into a text input that checks serials as foot does, across a
   display turned off and on.
-- `tests/protocols.rs`: wl_shm formats, shm buffers released once after
-  upload (GLES) or kept (pixman), a sync subsurface's too, one nothing
-  has read yet kept, drag and drop with an icon and actions.
+- `tests/protocols.rs`: wl_shm formats, one release per shm commit
+  through replacement and unmap/destruction across windows, sync
+  subsurfaces (including unread ones under a bufferless toplevel, reuses
+  uploaded again after one under a bufferless parent subsurface, and a
+  single buffer shared across multiple surfaces),
+  queued buffer reuses canceled by destroying a synchronized child or a
+  toplevel waiting for a commit timestamp,
+  cursors (including one image attached repeatedly), and drag icons under
+  GLES and pixman, and drag and drop with an icon and actions.
 - `tests/chromium.rs`: a window opened the way Chromium and Electron
   open theirs (an xdg-toplevel-icon set and destroyed before its buffer,
   either decoration mode, activation with their own token), and the icon

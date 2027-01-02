@@ -340,6 +340,7 @@ pub struct Aizome {
     /// whose `wl_subsurface` is destroyed while its `wl_surface` stays alive
     /// still gets `wl_surface.leave`.
     pub popup_surfaces: HashMap<ObjectId, Vec<WlSurface>>,
+    pub(crate) shm_releases: crate::shell::ShmReleases,
     /// Outputs came, went or changed: the logic hears it before the next
     /// frame.
     pub outputs_dirty: bool,
@@ -447,6 +448,7 @@ impl State {
             unsafe {
                 display.get_mut().dispatch_clients(state).unwrap();
             }
+            state.az.shm_releases.finish_dispatch();
             Ok(PostAction::Continue)
         })
         .expect("dispatch Wayland clients");
@@ -605,6 +607,7 @@ impl State {
             window_outputs_dirty: false,
             dirty_output_windows: HashSet::new(),
             popup_surfaces: HashMap::new(),
+            shm_releases: Default::default(),
             outputs_dirty: false,
             recovery: Default::default(),
             labels: {

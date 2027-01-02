@@ -413,26 +413,22 @@ impl Udev {
         }
     }
 
-    /// With GLES on one GPU, imports a surface tree in the primary GPU's
-    /// context, where every frame and capture is drawn, so that wl_shm
-    /// pixels are copied into its textures now, and says whether `fresh`
-    /// were. (smithay's early import does nothing for wl_shm: it leaves the
-    /// copy to the draw, which may come after the client has the buffer
-    /// back.)
-    pub fn import_shm_copies(
+    /// With GLES on one GPU, uploads a surface tree's `wl_shm` pixels into
+    /// the primary GPU's textures ahead of redraw, and returns the
+    /// `(surface, Buffer)` pairs of `fresh` it copied. (Smithay's
+    /// `early_import` only pre-imports dmabufs, leaving `wl_shm` for the draw.)
+    pub fn import_shm(
         &mut self,
         surface: &WlSurface,
-        fresh: &[smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer],
-    ) -> bool {
-        if self.devices.len() > 1 {
-            return false;
+        fresh: &[WlSurface],
+    ) -> Vec<(WlSurface, smithay::backend::renderer::utils::Buffer)> {
+        if self.devices.len() <= 1
+            && let Renderers::Gles(g) = &mut self.renderers
+            && let Ok(mut r) = g.single_renderer(&self.primary_gpu)
+        {
+            return super::import_surface_tree_now(&mut r, surface, fresh);
         }
-        match &mut self.renderers {
-            Renderers::Gles(g) => {
-                g.single_renderer(&self.primary_gpu).is_ok_and(|mut r| super::import_fresh(&mut r, surface, fresh))
-            }
-            Renderers::Pixman(_) => false,
-        }
+        Vec::new()
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
