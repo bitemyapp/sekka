@@ -16,7 +16,7 @@
 //!   drawn), and a timer wakes for the vblank before that time. A surface
 //!   no output shows gets its commit at the time itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use smithay::desktop::layer_map_for_output;
@@ -232,11 +232,30 @@ impl State {
     /// itself, unblock even a surface that no longer belongs to any
     /// visible tree. Only a new timestamp adds a surface to this set.
     fn timed_due(&mut self) {
-        let now = self.az.now();
+        self.timed_due_at(self.az.now());
+    }
+
+    fn timed_due_at(&mut self, now: Duration) {
+        let mut waiting = std::mem::take(&mut self.az.pacing.timed_waiters);
+        if waiting.is_empty() {
+            return;
+        }
+        // Cursor, drag, lock and not-yet-mapped surfaces follow their
+        // frame-callback outputs, without a stored primary scanout output.
+        // Snapshot those outputs once; a waiter outside every tree still
+        // expires at its timestamp, without waking an unrelated display.
+        let mut outputs = HashMap::new();
+        each_surface(&self.az, &mut |surface, _, shown| {
+            let weak = surface.downgrade();
+            if waiting.contains(&weak)
+                && let Some(output) = drawn_by(&self.az, &shown)
+            {
+                outputs.insert(weak, output);
+            }
+        });
         let mut clients = Vec::new();
         let mut frames: Vec<Output> = Vec::new();
         let mut wake: Option<Duration> = None;
-        let mut waiting = std::mem::take(&mut self.az.pacing.timed_waiters);
         waiting.retain(|weak| {
             let Ok(surface) = weak.upgrade() else { return false };
             with_states(&surface, |states| {
@@ -248,12 +267,12 @@ impl State {
                 let Some(deadline) = timers.next_deadline() else { return false };
                 let at = monotonic(deadline);
                 let mut next = at;
-                if let Some(o) = surface_primary_scanout_output(&surface, states).filter(|o| drawing(&self.az, o)) {
-                    let release = release_time(&self.az, &o, at);
+                if let Some(o) = outputs.get(weak) {
+                    let release = release_time(&self.az, o, at);
                     if release > now {
                         next = release;
-                    } else if !frames.contains(&o) {
-                        frames.push(o);
+                    } else if !frames.contains(o) {
+                        frames.push(o.clone());
                     }
                 }
                 wake = Some(wake.map_or(next, |earlier| earlier.min(next)));
@@ -270,6 +289,10 @@ impl State {
         unblock(self, clients);
     }
 }
+
+#[cfg(test)]
+#[path = "pacing_tests.rs"]
+mod scheduling_tests;
 
 /// Calls `f` with every client surface and whose frames it goes with.
 fn each_surface(az: &Aizome, f: &mut dyn FnMut(&WlSurface, &SurfaceData, Shown)) {

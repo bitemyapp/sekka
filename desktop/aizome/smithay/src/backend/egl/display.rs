@@ -836,6 +836,15 @@ impl EGLDisplay {
     /// This will allow clients to utilize EGL to create hardware-accelerated
     /// surfaces. The server will need to be able to handle EGL-[`WlBuffer`]s.
     ///
+    /// EGL owns these buffers' request dispatch, so Smithay does not call
+    /// [`BufferHandler::buffer_destroyed`](crate::wayland::buffer::BufferHandler::buffer_destroyed)
+    /// for them. A native buffer destruction listener that enters Rust must
+    /// wrap its teardown in
+    /// [`with_buffer_release_silenced`](crate::wayland::compositor::with_buffer_release_silenced)
+    /// before dropping or recommitting retained attachments. Earlier native
+    /// listeners may run while the backend still reports the resource alive;
+    /// this binding does not arrange their callback order.
+    ///
     /// ## Errors
     ///
     /// This might return [`EglExtensionNotSupported`](Error::EglExtensionNotSupported)

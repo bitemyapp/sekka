@@ -1,16 +1,13 @@
-//! xdg-toplevel-icon-v1, in place of smithay 0.7's. Smithay's never
-//! forgets an icon's buffers: removing a buffer's destruction hook drops
-//! some other hook (its comparison is the wrong way round), so a buffer
-//! destroyed after its icon, as the protocol allows and as Chromium and
-//! Electron do (`set_icon`, destroy the icon, then destroy the buffer),
-//! still raises `no_buffer` on the dead icon, and the client is
-//! disconnected before its first frame.
+//! xdg-toplevel-icon-v1 for Aizome's desktop-entry icon policy. This
+//! replaced Smithay 0.7.0's handler: its inverted SHM destruction-hook
+//! comparison disconnected Chromium and Electron when they destroyed
+//! their icon before its buffers. The in-tree Smithay fork now removes
+//! the matching hook; the custom handler remains in use.
 //!
-//! Here an icon remembers its buffers only to check them when it is set: a
-//! buffer destroyed while its icon was still alive is the client's error
-//! (`no_buffer`); one destroyed after `set_icon` or after the icon is fine.
-//! Aizome shows the icon of the app's desktop entry, so nothing else is
-//! kept.
+//! Here an icon remembers its buffers only to check them when it is set:
+//! a buffer already destroyed then raises `no_buffer`. After `set_icon`
+//! the icon is immutable and its buffers are discarded. Aizome shows the
+//! icon of the app's desktop entry, so no client icon data is kept.
 
 use std::sync::Mutex;
 

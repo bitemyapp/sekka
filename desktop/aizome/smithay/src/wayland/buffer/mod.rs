@@ -15,6 +15,15 @@ use wayland_server::protocol::wl_buffer;
 /// Buffer abstractions (such as [`shm`](crate::wayland::shm)) should require this trait in their
 /// [`delegate_dispatch`](wayland_server::delegate_dispatch) implementations to notify the compositor when a
 /// buffer is destroyed.
+///
+/// Buffers owned by EGL or another foreign implementation do not dispatch this
+/// callback through Smithay. A foreign owner that enters Rust from a native
+/// destruction callback must wrap its teardown in
+/// [`with_buffer_release_silenced`](crate::wayland::compositor::with_buffer_release_silenced)
+/// before dropping or recommitting retained attachments. An earlier native
+/// listener can run before the backend marks the foreign resource dead, so
+/// [`Resource::is_alive`](wayland_server::Resource::is_alive) alone is insufficient
+/// in that callback.
 pub trait BufferHandler {
     /// Called when the buffer resource is destroyed, including client
     /// disconnect and server-initiated destruction.

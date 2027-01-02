@@ -1,7 +1,7 @@
 //! Protocols smithay doesn't provide (wlr-screencopy, ext-image-copy-capture
 //! with its capture sources, wlr foreign toplevel management, wlr output
-//! management, wlr gamma control), one it gets wrong (xdg-toplevel-icon)
-//! and one whose record it gets wrong (xdg-toplevel-tag).
+//! management, wlr gamma control), one kept for Aizome's desktop-entry icon
+//! policy (xdg-toplevel-icon), and one whose record it gets wrong (xdg-toplevel-tag).
 
 pub mod capture;
 pub mod foreign_toplevel;

@@ -87,6 +87,15 @@ The local behavior changes are concentrated in these areas.
 - `BufferAssignment::NewBuffer` carries a non-cloneable attachment.
   An attach that was never committed does not earn a release. Multiple
   simultaneous reads of one SHM buffer earn a single release at the end.
+- Foreign buffer owners that enter Rust from native resource destruction
+  callbacks must wrap their teardown in `with_buffer_release_silenced` before
+  dropping or recommitting attachments. This public safe helper keeps a
+  silenced busy interval across reentrant teardown. EGL does not dispatch
+  `BufferHandler::buffer_destroyed`; the system backend's foreign liveness
+  listener may run after an earlier native listener. Native owner destructors
+  run after that listener and already see the resource dead. This contract
+  does not promise automatic liveness detection inside arbitrary earlier
+  foreign listeners.
 - Explicit synchronization requires a DMA-BUF attachment and both acquire
   and release points on each commit that attaches a buffer. Invalid requests
   receive the protocol error before their pending state can be applied.
@@ -132,11 +141,17 @@ logic library built from a different fork cannot load into the session.
 
 ## Testing the fork
 
-`nix build .#checks.x86_64-linux.aizome-shm` runs the GPU-free component
-gate: every Pixman protocol case (including `ownership::`), the checkout
-watcher and the fork's library unit tests under Aizome's feature set.
-Kernel syncobj cases may skip when no suitable render node exists in the
-sandbox. This does not replace the local device gates below.
+`nix build .#checks.x86_64-linux.aizome-shm` runs the component gate
+without a render node: every Pixman protocol case (including `ownership::`),
+the core's scheduling and FIFO units, the checkout watcher and the fork's
+library unit tests under Aizome's feature set. Native buffer destruction
+controls also run with the system Wayland backend. The gate selects Mesa's
+software EGL driver and requires the three
+guarded GLES SHM import regressions: partial-damage texture reuse, a fault
+while creating a texture and a fault while reusing one. These cases fail
+rather than skip if EGL/GLES is unavailable. Kernel syncobj cases may skip
+in the sandbox, and GBM-backed early-import and compositor GLES integration
+still require the local device gates below.
 
 Run the [Aizome protocol tests](../../../DEVELOPERS.md) against both
 renderers. A machine without a render node can still run all Pixman

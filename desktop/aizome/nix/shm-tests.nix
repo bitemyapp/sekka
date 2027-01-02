@@ -1,6 +1,7 @@
 # A component gate, separate from the shipped compositor: protocol tests
 # add Cargo features through their dev-dependencies and therefore cannot
-# share the installed core/logic ABI. Pixman runs without a render node.
+# share the installed core/logic ABI. Pixman and Mesa's software GLES
+# importer run without a render node; GBM integration also runs on the host.
 {
   lib,
   stdenv,
@@ -8,6 +9,7 @@
   pkg-config,
   formats,
   libglvnd,
+  mesa,
   libxkbcommon,
   wayland,
   fontconfig,
@@ -148,10 +150,16 @@ rustPlatform.buildRustPackage {
         fontconfig
       ]
     }
+    # Select Mesa explicitly: sandboxed builders have no render node or
+    # host driver configuration. EGLDevice exposes its software renderer.
+    export LIBGL_ALWAYS_SOFTWARE=1
+    export LIBGL_DRIVERS_PATH=${mesa}/lib/dri
+    export __EGL_VENDOR_LIBRARY_FILENAMES=${mesa}/share/glvnd/egl_vendor.d/50_mesa.json
     # Run every protocol module and exclude GPU-only cases explicitly. Each
     # Pixman case asserts the renderer actually selected by the compositor.
     ${cargo} test --offline --target ${target} --release \
       -p aizome-comp -p aizome-comp-logic --test protocols -- --skip _gles --test-threads=1
+    ${cargo} test --offline --target ${target} --release -p aizome-comp-core --lib
     ${cargo} test --offline --target ${target} --release -p aizome-dev
 
     cp Cargo.lock wayland-backend/Cargo.lock
@@ -167,6 +175,18 @@ rustPlatform.buildRustPackage {
     cp ${unitManifest} smithay/Cargo.toml
     ${cargo} test --offline --target ${target} --release --manifest-path smithay/Cargo.toml \
       --lib --no-default-features --features ${lib.escapeShellArg features}
+    # Fail rather than skip if software GLES is unavailable. GBM-backed
+    # early-import and compositor cases require a render node and remain
+    # covered by the strict host run documented in smithay/SEKKA.md.
+    SMITHAY_TEST_REQUIRE_GLES=1 ${cargo} test --offline --target ${target} --release \
+      --manifest-path smithay/Cargo.toml --lib --no-default-features \
+      --features ${lib.escapeShellArg features} backend::renderer::gles::shm_import_tests \
+      -- --nocapture --test-threads=1
+    # Foreign C resource destruction uses the system backend's listener
+    # ordering. Exercise that boundary in the sandbox as well.
+    ${cargo} test --offline --target ${target} --release --manifest-path smithay/Cargo.toml \
+      --lib --no-default-features --features ${lib.escapeShellArg "${features},use_system_lib"} \
+      native_buffer_lifecycle_tests -- --test-threads=1
     runHook postCheck
   '';
   installPhase = ''

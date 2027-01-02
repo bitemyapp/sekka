@@ -114,6 +114,9 @@ mod tree;
 #[cfg(test)]
 mod buffer_lifecycle_tests;
 
+#[cfg(all(test, feature = "use_system_lib"))]
+mod native_buffer_lifecycle_tests;
+
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -371,7 +374,30 @@ impl RetainedBufferUse {
     }
 }
 
-pub(crate) fn with_buffer_release_silenced(buffer: &wl_buffer::WlBuffer, callback: impl FnOnce()) {
+/// Run a buffer destruction callback without sending its legacy release event.
+///
+/// Foreign buffer owners must wrap native destruction callbacks that can enter
+/// Rust and drop or recommit retained attachments. The system Wayland backend
+/// tracks a foreign resource's liveness with a destroy listener installed when
+/// Rust first receives it. A native listener registered earlier can still see
+/// [`Resource::is_alive`] return `true` during destruction.
+///
+/// Call this before any such teardown. It silences the retained busy interval
+/// and keeps it present until `callback` returns, including across reentrant
+/// drops and commits. Explicit release points still complete at the final
+/// reader. This does not destroy the resource or change its reported liveness.
+/// Use it only when resource destruction is in progress; silencing a live
+/// buffer can withhold the release event its client expects.
+///
+/// ```
+/// use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
+/// use smithay::wayland::compositor::with_buffer_release_silenced;
+///
+/// fn native_destroy_callback(buffer: &WlBuffer, teardown: impl FnOnce()) {
+///     with_buffer_release_silenced(buffer, teardown);
+/// }
+/// ```
+pub fn with_buffer_release_silenced(buffer: &wl_buffer::WlBuffer, callback: impl FnOnce()) {
     // The destruction callback can finish every existing use and commit
     // another one while the resource still reports itself alive. Keep a
     // silenced reader until the callback returns so that this busy interval
