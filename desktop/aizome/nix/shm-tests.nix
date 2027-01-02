@@ -39,7 +39,10 @@ let
     (smithaySpec.features or [ ]) ++ lib.optional (smithaySpec.default-features or true) "default";
   enabled = map (item: item.key) (
     builtins.genericClosure {
-      startSet = map (key: { inherit key; }) selected;
+      # The native destruction controls also activate the system backend.
+      # Retain its dependency/feature edges without enabling it for the
+      # ordinary Rust-backend invocation below.
+      startSet = map (key: { inherit key; }) (selected ++ [ "use_system_lib" ]);
       operator = item: map (key: { inherit key; }) (smithay.features.${item.key} or [ ]);
     }
   );
