@@ -111,6 +111,7 @@ rustPlatform.buildRustPackage {
     ];
     extras = [
       ../scripts/smithay-inputs.txt
+      ../session/aizome.service
       ../wayland-backend/tests/backend_identity.rs
     ];
   };
