@@ -19,7 +19,8 @@ use std::{
     sync::{atomic::Ordering, Arc, Mutex, MutexGuard},
 };
 use wayland_server::{
-    protocol::{wl_output::Transform, wl_surface::WlSurface},
+    backend::ObjectId,
+    protocol::{wl_output::Transform, wl_subsurface::WlSubsurface, wl_surface::WlSurface},
     DisplayHandle, Resource,
 };
 
@@ -40,21 +41,31 @@ type DestructionHook = dyn Fn(&mut dyn Any, &WlSurface) + Send + Sync;
 /// Association links construct commit dependencies. Applied child order,
 /// including placement above or below the parent, is cached separately.
 pub struct PrivateSurfaceData {
-    parent: Option<WlSurface>,
+    subsurface: Option<SubsurfaceAssociation>,
     children: Vec<WlSurface>,
     public_data: SurfaceData,
     synchronized: VecDeque<Update>,
     blockers: Vec<Box<dyn Blocker + Send>>,
     current_txid: Serial,
+    wakes_queue_on_destroy: bool,
     pre_commit_hooks: Vec<Hook<CommitHook>>,
     post_commit_hooks: Vec<Hook<CommitHook>>,
     destruction_hooks: Vec<Hook<DestructionHook>>,
 }
 
+// A parent may die before its child's role object. Retain its generational
+// identity until its destructor; an orphan still has a wl_subsurface object.
+// No role lookup or backend weak handle is needed for identity comparisons.
+#[derive(Debug)]
+struct SubsurfaceAssociation {
+    role_id: ObjectId,
+    parent: Option<WlSurface>,
+}
+
 impl fmt::Debug for PrivateSurfaceData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrivateSurfaceData")
-            .field("parent", &self.parent)
+            .field("subsurface", &self.subsurface)
             .field("children", &self.children)
             .field("public_data", &self.public_data)
             .field("synchronized", &self.synchronized.len())
@@ -102,7 +113,7 @@ pub enum TraversalAction<T> {
 impl PrivateSurfaceData {
     pub fn new() -> Mutex<PrivateSurfaceData> {
         Mutex::new(PrivateSurfaceData {
-            parent: None,
+            subsurface: None,
             children: vec![],
             public_data: SurfaceData {
                 role: Default::default(),
@@ -112,6 +123,7 @@ impl PrivateSurfaceData {
             synchronized: Default::default(),
             blockers: Vec::new(),
             current_txid: Serial(0),
+            wakes_queue_on_destroy: false,
             pre_commit_hooks: Vec::new(),
             post_commit_hooks: Vec::new(),
             destruction_hooks: Vec::new(),
@@ -132,7 +144,9 @@ impl PrivateSurfaceData {
         // updates outside the lock, retaining each update's constraints.
         let orphans = std::mem::take(&mut my_data.children);
         for child in &orphans {
-            Self::lock_user_data(child).parent = None;
+            if let Some(association) = Self::lock_user_data(child).subsurface.as_mut() {
+                association.parent = None;
+            }
         }
         let mut guard = my_data.public_data.cached_state.get::<SurfaceAttributes>();
         guard.current().buffer = None;
@@ -188,18 +202,11 @@ impl PrivateSurfaceData {
         f(&guard.public_data)
     }
 
-    // Apply a snapshot and inspect its live parent while holding the
-    // same surface lock. A client may have moved it while blocked.
-    pub(super) fn apply_state(
-        surface: &WlSurface,
-        id: Serial,
-        dh: &DisplayHandle,
-        covered_by: impl FnOnce(&WlSurface) -> bool,
-    ) -> bool {
+    // Apply each snapshot before classifying the resulting applied tree.
+    pub(super) fn apply_state(surface: &WlSurface, id: Serial, dh: &DisplayHandle) {
         let data = Self::lock_user_data(surface);
         data.public_data.cached_state.apply_state(id, dh);
         ChildPositions::apply(surface, &data.public_data);
-        data.parent.as_ref().is_some_and(covered_by)
     }
 
     pub fn add_blocker(surface: &WlSurface, blocker: impl Blocker + Send + 'static) {
@@ -281,6 +288,26 @@ impl PrivateSurfaceData {
         let is_sync = is_effectively_sync(surface);
         let children = PrivateSurfaceData::get_children(surface);
         let mut my_data = Self::lock_user_data(surface);
+        // A committed constraint can outlive the resource's protocol
+        // destructor request, including when the server destroys it directly.
+        // Capture its client while the surface is alive; the system backend
+        // cannot resolve it from the dead resource during cleanup. Surfaces
+        // without blockers pay no hook allocation, and repeated blocked
+        // commits share this one wakeup.
+        if !my_data.blockers.is_empty() && !my_data.wakes_queue_on_destroy {
+            if let Some(client) = surface.client() {
+                let hook: Hook<DestructionHook> = Hook::new(Arc::new(move |state, surface| {
+                    if let Some(handle) = surface.handle().upgrade() {
+                        let state = state.downcast_mut::<C>().unwrap();
+                        state
+                            .client_compositor_state(&client)
+                            .blocker_cleared(state, &handle.into());
+                    }
+                }));
+                my_data.destruction_hooks.push(hook);
+                my_data.wakes_queue_on_destroy = true;
+            }
+        }
         // commit our state
         let current_txid = my_data.current_txid;
         my_data.public_data.cached_state.commit(Some(current_txid), dh);
@@ -372,7 +399,11 @@ impl PrivateSurfaceData {
     /// Checks if the first surface is an ancestor of the second
     pub fn is_ancestor(a: &WlSurface, b: &WlSurface) -> bool {
         let b_guard = Self::lock_user_data(b);
-        if let Some(ref parent) = b_guard.parent {
+        if let Some(parent) = b_guard
+            .subsurface
+            .as_ref()
+            .and_then(|association| association.parent.as_ref())
+        {
             if parent.id() == a.id() {
                 true
             } else {
@@ -389,7 +420,11 @@ impl PrivateSurfaceData {
     ///
     /// if this surface already has a role, does nothing and fails, otherwise
     /// its role is now to be a subsurface
-    pub fn set_parent(child: &WlSurface, parent: &WlSurface) -> Result<(), AlreadyHasRole> {
+    pub fn set_parent(
+        child: &WlSurface,
+        parent: &WlSurface,
+        init_role: impl FnOnce() -> WlSubsurface,
+    ) -> Result<WlSubsurface, AlreadyHasRole> {
         // debug_assert!(child.as_ref().is_alive());
         // debug_assert!(parent.as_ref().is_alive());
 
@@ -399,32 +434,60 @@ impl PrivateSurfaceData {
         }
 
         // change child's parent
-        {
+        let role = {
             let mut child_guard = Self::lock_user_data(child);
             // if surface already has a role, it cannot become a subsurface
             if child_guard.public_data.role.is_some() && child_guard.public_data.role != Some(SUBSURFACE_ROLE)
             {
                 return Err(AlreadyHasRole);
             }
-            // ensure the child doesn't have a parent already set by a previous
-            // wl_subcompositor.get_subsurface request
-            if child_guard.parent.is_some() {
+            // An orphan still has its existing wl_subsurface interface;
+            // another get_subsurface must wait for that interface's destroy.
+            if child_guard.subsurface.is_some() {
                 return Err(AlreadyHasRole);
             }
             child_guard.public_data.role = Some(SUBSURFACE_ROLE);
-            child_guard.parent = Some(parent.clone());
-        }
+            let role = init_role();
+            child_guard.subsurface = Some(SubsurfaceAssociation {
+                role_id: role.id(),
+                parent: Some(parent.clone()),
+            });
+            role
+        };
         // register child to new parent
         Self::lock_user_data(parent).children.push(child.clone());
 
-        Ok(())
+        Ok(role)
     }
 
     /// Remove a pre-existing parent of this child
     ///
     /// Does nothing if it has no parent
     pub fn unset_parent(child: &WlSurface) {
-        let old_parent = Self::lock_user_data(child).parent.take();
+        let old_parent = Self::lock_user_data(child)
+            .subsurface
+            .take()
+            .and_then(|association| association.parent);
+        Self::unlink_parent(child, old_parent);
+    }
+
+    /// Remove only the association owned by this role, including an orphan.
+    pub(super) fn unset_subsurface(child: &WlSurface, role: &WlSubsurface) -> bool {
+        let mut data = Self::lock_user_data(child);
+        if !data
+            .subsurface
+            .as_ref()
+            .is_some_and(|association| association.role_id == role.id())
+        {
+            return false;
+        }
+        let parent = data.subsurface.take().unwrap().parent;
+        drop(data);
+        Self::unlink_parent(child, parent);
+        true
+    }
+
+    fn unlink_parent(child: &WlSurface, old_parent: Option<WlSurface>) {
         // unregister from our parent
         if let Some(old_parent) = old_parent {
             let mut parent = Self::lock_user_data(&old_parent);
@@ -435,7 +498,26 @@ impl PrivateSurfaceData {
 
     /// Retrieve the parent surface (if any) of this surface
     pub fn get_parent(child: &WlSurface) -> Option<WlSurface> {
-        Self::lock_user_data(child).parent.clone()
+        Self::lock_user_data(child)
+            .subsurface
+            .as_ref()
+            .and_then(|association| association.parent.clone())
+    }
+
+    pub(super) fn owns_subsurface(child: &WlSurface, role: &WlSubsurface) -> bool {
+        Self::lock_user_data(child)
+            .subsurface
+            .as_ref()
+            .is_some_and(|association| association.role_id == role.id())
+    }
+
+    /// An interface may outlive its parent, or belong to a historical snapshot.
+    pub(super) fn subsurface_parent(child: &WlSurface, role: &WlSubsurface) -> Option<WlSurface> {
+        Self::lock_user_data(child)
+            .subsurface
+            .as_ref()
+            .filter(|association| association.role_id == role.id())
+            .and_then(|association| association.parent.clone())
     }
 
     /// Retrieve the children surface (if any) of this surface
@@ -503,7 +585,7 @@ impl PrivateSurfaceData {
         processor: &mut F2,
         post_filter: &mut F3,
         reverse: bool,
-        parent: Option<&WlSurface>,
+        parent: Option<(&WlSurface, &WlSubsurface)>,
     ) -> bool
     where
         F1: FnMut(&WlSurface, &SurfaceData, &T) -> TraversalAction<T>,
@@ -511,7 +593,11 @@ impl PrivateSurfaceData {
         F3: FnMut(&WlSurface, &SurfaceData, &T) -> bool,
     {
         let data_guard = &mut *Self::lock_user_data(surface);
-        if parent.is_some_and(|parent| data_guard.parent.as_ref() != Some(parent)) {
+        if parent.is_some_and(|(parent, role)| {
+            !data_guard.subsurface.as_ref().is_some_and(|association| {
+                association.parent.as_ref() == Some(parent) && association.role_id == role.id()
+            })
+        }) {
             return true;
         }
         // call the filter on ourselves
@@ -538,7 +624,15 @@ impl PrivateSurfaceData {
                             .data::<super::handlers::SubsurfaceUserData>()
                             .unwrap()
                             .surface();
-                        if !Self::map(child, &t, filter, processor, post_filter, reverse, Some(surface)) {
+                        if !Self::map(
+                            child,
+                            &t,
+                            filter,
+                            processor,
+                            post_filter,
+                            reverse,
+                            Some((surface, &role)),
+                        ) {
                             return false;
                         }
                     } else {

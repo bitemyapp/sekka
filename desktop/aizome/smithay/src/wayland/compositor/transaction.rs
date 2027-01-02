@@ -13,7 +13,10 @@ use wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource, W
 
 use crate::utils::{IsAlive, Serial};
 
-use super::{tree::PrivateSurfaceData, CompositorHandler};
+use super::{
+    tree::{PrivateSurfaceData, TraversalAction},
+    CompositorHandler,
+};
 
 /// A readiness constraint on a committed update.
 ///
@@ -101,7 +104,14 @@ pub(crate) struct Transaction {
 #[derive(Debug)]
 struct Descendant {
     id: Serial,
-    covered: bool,
+    coverage: Coverage,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    Unvisited,
+    Independent,
+    Covered,
 }
 
 impl fmt::Debug for Box<dyn Blocker + Send> {
@@ -124,7 +134,7 @@ impl Transaction {
         for (child, update) in children.drain(..) {
             let descendant = descendants.entry(child).or_insert(Descendant {
                 id: update.id,
-                covered: false,
+                coverage: Coverage::Unvisited,
             });
             if descendant.id < update.id {
                 descendant.id = update.id;
@@ -136,27 +146,37 @@ impl Transaction {
     pub(crate) fn apply<C: CompositorHandler + 'static>(mut self, dh: &DisplayHandle, state: &mut C) {
         // The root was fixed at submission. A later set_sync/set_desync
         // cannot change which commit makes the whole tree visible.
-        let mut has_detached = false;
         // All cached values, parent positions and membership must be
         // visible before any hook or compositor callback can observe them.
-        for index in 0..self.descendants.len() {
-            let (surface, descendant) = self.descendants.get_index(index).unwrap();
-            let Some(child) = live(surface) else { continue };
-            // A delayed commit can outlive the child's role or parent.
-            // Only defer rendering if the submitted tree still covers it.
-            let covered = PrivateSurfaceData::apply_state(&child, descendant.id, dh, |parent| {
-                self.root.0 == *parent || self.descendants.contains_key(&parent.downgrade())
-            });
-            self.descendants.get_index_mut(index).unwrap().1.covered = covered;
-            has_detached |= !covered;
+        for (surface, descendant) in &self.descendants {
+            if let Some(child) = live(surface) {
+                PrivateSurfaceData::apply_state(&child, descendant.id, dh);
+            }
         }
         if let Some(root) = live(&self.root.0) {
-            PrivateSurfaceData::apply_state(&root, self.root.1, dh, |_| false);
+            PrivateSurfaceData::apply_state(&root, self.root.1, dh);
+            if !self.descendants.is_empty() {
+                self.cover_tree(&root);
+            }
         }
+        // A detached selected surface will receive an independent callback.
+        // Its applied subtree covers selected descendants in the same way.
+        for index in 0..self.descendants.len() {
+            let (surface, descendant) = self.descendants.get_index(index).unwrap();
+            if descendant.coverage == Coverage::Unvisited {
+                if let Some(child) = live(surface) {
+                    self.cover_tree(&child);
+                }
+            }
+        }
+        let has_detached = self
+            .descendants
+            .values()
+            .any(|descendant| descendant.coverage == Coverage::Independent);
         for (surface, descendant) in &self.descendants {
             let Some(child) = live(surface) else { continue };
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &child);
-            if descendant.covered {
+            if descendant.coverage == Coverage::Covered {
                 state.commit_synchronized(&child);
             }
         }
@@ -164,7 +184,7 @@ impl Transaction {
         // allocating another collection. The common covered tree skips this pass.
         if has_detached {
             for (surface, descendant) in &self.descendants {
-                if !descendant.covered {
+                if descendant.coverage == Coverage::Independent {
                     if let Some(child) = live(surface) {
                         state.commit(&child);
                     }
@@ -176,6 +196,32 @@ impl Transaction {
             PrivateSurfaceData::invoke_post_commit_hooks::<C>(state, dh, &root);
             state.commit(&root);
         }
+    }
+
+    fn cover_tree(&mut self, source: &WlSurface) {
+        PrivateSurfaceData::map_tree(
+            source,
+            &(),
+            |surface, _, _| {
+                if let Some(descendant) = self.descendants.get_mut(&surface.downgrade()) {
+                    let visited = descendant.coverage != Coverage::Unvisited;
+                    descendant.coverage = match (descendant.coverage, surface == source) {
+                        (Coverage::Unvisited, true) => Coverage::Independent,
+                        (_, false) => Coverage::Covered,
+                        (previous, true) => previous,
+                    };
+                    if visited {
+                        // A later ancestor can cover this source without
+                        // walking its already classified subtree again.
+                        return TraversalAction::SkipChildren;
+                    }
+                }
+                TraversalAction::DoChildren(())
+            },
+            |_, _, _| {},
+            |_, _, _| true,
+            false,
+        );
     }
 }
 
@@ -195,10 +241,6 @@ pub(crate) struct TransactionQueue {
 }
 
 impl TransactionQueue {
-    pub(super) fn is_empty(&self) -> bool {
-        self.roots.is_empty()
-    }
-
     pub(super) fn submit(
         &mut self,
         surface: &WlSurface,
@@ -264,15 +306,12 @@ impl TransactionQueue {
         }
     }
 
-    fn is_blocked(&self, surface: &Weak<WlSurface>, root: &Update) -> bool {
-        let mut updates = std::iter::once((surface, root)).chain(self.children.iter().map(|(s, u)| (s, u)));
-        updates.any(|(s, update)| {
-            // Timers and fences on a destroyed surface may never fire.
-            // Its surviving dependencies still have their own constraints.
-            !update.blockers.is_empty()
-                && live(s).is_some()
-                && update.blockers.iter().any(|b| b.state() == BlockerState::Pending)
-        })
+    fn is_blocked(surface: &Weak<WlSurface>, update: &Update) -> bool {
+        // Timers and fences on a destroyed surface may never fire.
+        // Its surviving dependencies still have their own constraints.
+        !update.blockers.is_empty()
+            && live(surface).is_some()
+            && update.blockers.iter().any(|b| b.state() == BlockerState::Pending)
     }
 
     // An independent update can only start a transaction at the
@@ -284,8 +323,12 @@ impl TransactionQueue {
 
     fn consider(&mut self, key: Key, root: Update, candidate: bool, ready: &mut Vec<Transaction>) -> bool {
         let before = self.pending.len();
-        self.collect_children(&root, candidate);
-        if !candidate || self.is_blocked(&key.0, &root) {
+        let root_blocked = candidate && Self::is_blocked(&key.0, &root);
+        // Claim newly committed children even when the root is blocked so
+        // a later desync cannot take them. Already indexed dependencies need
+        // no hash-map moves until the root's own constraint is satisfied.
+        self.collect_children(&root, candidate && !root_blocked);
+        if !candidate || root_blocked || self.children.iter().any(|(s, u)| Self::is_blocked(s, u)) {
             self.pending
                 .extend(self.children.drain(..).map(|(s, u)| ((s, u.id.0), u)));
             self.roots.push_back(key.clone());

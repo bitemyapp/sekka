@@ -331,27 +331,7 @@ where
                 });
             }
             wl_surface::Request::Destroy => {
-                // Once the destructor has detached this surface, other
-                // members of a delayed transaction can proceed without
-                // waiting for its blockers. Capture the client here while
-                // the object id still resolves.
-                let queued = state
-                    .client_compositor_state(client)
-                    .queue
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|q| !q.is_empty());
-                if queued {
-                    let client = client.clone();
-                    super::add_destruction_hook::<D, _>(surface, move |state, surface| {
-                        if let Some(handle) = surface.handle().upgrade() {
-                            state
-                                .client_compositor_state(&client)
-                                .blocker_cleared(state, &handle.into());
-                        }
-                    });
-                }
+                // Our destructor already handles it.
             }
             _ => unreachable!(),
         }
@@ -477,18 +457,23 @@ where
     ) {
         match request {
             wl_subcompositor::Request::GetSubsurface { id, surface, parent } => {
-                if let Err(AlreadyHasRole) = PrivateSurfaceData::set_parent(&surface, &parent) {
-                    subcompositor
-                        .post_error(wl_subcompositor::Error::BadSurface, "Surface already has a role.");
-                    return;
-                }
-
-                let subsurface = data_init.init(
-                    id,
-                    SubsurfaceUserData {
-                        surface: surface.clone(),
-                    },
-                );
+                let subsurface = match PrivateSurfaceData::set_parent(&surface, &parent, || {
+                    data_init.init(
+                        id,
+                        SubsurfaceUserData {
+                            surface: surface.clone(),
+                        },
+                    )
+                }) {
+                    Ok(role) => role,
+                    Err(AlreadyHasRole) => {
+                        subcompositor.post_error(
+                            wl_subcompositor::Error::BadSurface,
+                            "Surface already has a role or a wl_subsurface object.",
+                        );
+                        return;
+                    }
+                };
 
                 super::with_states(&surface, |states| {
                     states.data_map.insert_if_missing_threadsafe(SubsurfaceState::new);
@@ -535,6 +520,10 @@ impl SubsurfaceUserData {
 /// Position belongs to the parent's applied commit. Committing this type's
 /// pending value through the child's ordinary cache does not change it;
 /// `wl_subsurface.set_position` records the update on the parent instead.
+/// Compositors read [`CachedState::current`](super::cache::CachedState::current)
+/// for the applied location. Applying the parent's position snapshot writes
+/// that current value directly; writing pending state is not an API for
+/// setting a client's subsurface position.
 #[derive(Debug)]
 pub struct SubsurfaceCachedState {
     /// Location of the top-left corner of this subsurface
@@ -593,7 +582,7 @@ impl ChildPositions {
             let child = role.data::<SubsurfaceUserData>().unwrap().surface();
             // During a destruction callback the backend may still resolve
             // the old role, but its parent link has already been removed.
-            if PrivateSurfaceData::get_parent(child).as_ref() != Some(parent) {
+            if PrivateSurfaceData::subsurface_parent(child, &role).as_ref() != Some(parent) {
                 continue;
             }
             PrivateSurfaceData::with_states(child, |state| {
@@ -645,8 +634,11 @@ impl Cacheable for ChildOrder {
             self.children.retain(|entry| {
                 entry.as_ref().is_none_or(|role| {
                     role.upgrade().is_ok_and(|role| {
-                        PrivateSurfaceData::get_parent(role.data::<SubsurfaceUserData>().unwrap().surface())
-                            .is_some()
+                        PrivateSurfaceData::subsurface_parent(
+                            role.data::<SubsurfaceUserData>().unwrap().surface(),
+                            &role,
+                        )
+                        .is_some()
                     })
                 })
             });
@@ -758,6 +750,11 @@ where
         dh: &DisplayHandle,
         _data_init: &mut DataInit<'_, D>,
     ) {
+        // A historical interface cannot change a newer association. An
+        // orphan still owns its interface and retains normal request rules.
+        if !PrivateSurfaceData::owns_subsurface(&data.surface, subsurface) {
+            return;
+        }
         match request {
             wl_subsurface::Request::SetPosition { x, y } => {
                 let client_scale = state.client_compositor_state(client).client_scale();
@@ -824,10 +821,12 @@ where
     fn destroyed(
         state: &mut D,
         _client_id: wayland_server::backend::ClientId,
-        _object: &WlSubsurface,
+        object: &WlSubsurface,
         data: &SubsurfaceUserData,
     ) {
-        PrivateSurfaceData::unset_parent(&data.surface);
+        if !PrivateSurfaceData::unset_subsurface(&data.surface, object) {
+            return;
+        }
         PrivateSurfaceData::with_states(&data.surface, |state| {
             state
                 .data_map

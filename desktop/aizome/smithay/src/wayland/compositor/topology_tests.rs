@@ -416,3 +416,372 @@ fn detached_descendant_keeps_independent_notification_after_all_states_apply() {
         ]
     );
 }
+
+#[test]
+fn blocked_root_keeps_its_child_claim_after_desync() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let role = f.role(&child, &parent);
+    child.set_buffer_scale(3);
+    child.commit();
+    let barrier = api::Barrier::new(false);
+    api::add_blocker(&server_parent, barrier.clone());
+    parent.commit();
+    f.roundtrip();
+
+    // Retrying an unchanged root constraint may avoid re-indexing its
+    // dependencies, but the initial submission must still own this update.
+    role.set_desync();
+    f.roundtrip();
+    assert!(f.state.notifications.is_empty());
+    PrivateSurfaceData::with_states(&server_child, |states| {
+        assert_eq!(
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer_scale,
+            1
+        );
+    });
+
+    f.state.expected = vec![
+        (server_parent.clone(), 1, (0, 0).into(), 2),
+        (server_child.clone(), 3, (0, 0).into(), 1),
+    ];
+    barrier.signal();
+    server_parent
+        .client()
+        .unwrap()
+        .get_data::<ClientState>()
+        .unwrap()
+        .0
+        .blocker_cleared(&mut f.state, &f.display.handle());
+    assert_eq!(
+        f.state.notifications,
+        vec![
+            ("hook", server_child.clone()),
+            ("synchronized", server_child),
+            ("hook", server_parent.clone()),
+            ("commit", server_parent),
+        ]
+    );
+}
+
+#[test]
+fn recreated_role_outside_applied_tree_gets_independent_notification() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let old_role = f.role(&child, &parent);
+    let (leaf, server_leaf) = f.surface();
+    let _leaf_role = f.role(&leaf, &child);
+    leaf.set_buffer_scale(3);
+    leaf.commit();
+    child.set_buffer_scale(2);
+    child.commit();
+    let barrier = api::Barrier::new(false);
+    api::add_blocker(&server_parent, barrier.clone());
+    parent.commit();
+    f.roundtrip();
+    old_role.destroy();
+    let _replacement = f.role(&child, &parent);
+    f.roundtrip();
+    f.state.expected = vec![
+        (server_parent.clone(), 1, (0, 0).into(), 1),
+        (server_child.clone(), 2, (0, 0).into(), 2),
+        (server_leaf.clone(), 3, (0, 0).into(), 1),
+    ];
+    barrier.signal();
+    server_parent
+        .client()
+        .unwrap()
+        .get_data::<ClientState>()
+        .unwrap()
+        .0
+        .blocker_cleared(&mut f.state, &f.display.handle());
+    assert_eq!(
+        f.state.notifications,
+        vec![
+            ("hook", server_child.clone()),
+            ("hook", server_leaf.clone()),
+            ("synchronized", server_leaf),
+            ("commit", server_child),
+            ("hook", server_parent.clone()),
+            ("commit", server_parent),
+        ]
+    );
+}
+
+fn dead_transaction_member_retries_survivor(parent_dies: bool, live_blocked: bool, server_destroy: bool) {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let role = f.role(&child, &parent);
+    f.roundtrip();
+    let dead = if parent_dies {
+        &server_parent
+    } else {
+        &server_child
+    };
+    let survivor = if parent_dies {
+        &server_child
+    } else {
+        &server_parent
+    };
+    let destruction_observation = Arc::new(std::sync::Mutex::new(None));
+    let observed = destruction_observation.clone();
+    api::add_destruction_hook::<State, _>(dead, move |_, surface| {
+        *observed.lock().unwrap() = Some((
+            surface.is_alive(),
+            crate::utils::IsAlive::alive(surface),
+            surface.client().is_some(),
+        ));
+    });
+    let dead_barrier = api::Barrier::new(false);
+    let live_barrier = api::Barrier::new(false);
+    api::add_blocker(dead, dead_barrier);
+    if live_blocked {
+        api::add_blocker(survivor, live_barrier.clone());
+    }
+    parent.set_buffer_scale(2);
+    child.set_buffer_scale(3);
+    child.commit();
+    parent.commit();
+    f.roundtrip();
+    assert!(f.state.notifications.is_empty());
+    if !parent_dies {
+        // Destroy the child role first, as required by wl_surface.destroy.
+        role.destroy();
+        f.roundtrip();
+        assert!(f.state.notifications.is_empty());
+    }
+    if server_destroy {
+        f.display
+            .handle()
+            .backend_handle()
+            .destroy_object::<State>(&dead.id())
+            .unwrap();
+    } else if parent_dies {
+        parent.destroy();
+    } else {
+        child.destroy();
+    }
+    f.roundtrip();
+    let observation = destruction_observation.lock().unwrap().unwrap();
+    assert_eq!(
+        observation.0,
+        !cfg!(feature = "use_system_lib") && !server_destroy
+    );
+    assert_eq!(observation.2, !cfg!(feature = "use_system_lib"));
+    assert!(
+        !observation.1,
+        "Smithay marks the surface dead before destruction hooks"
+    );
+    if live_blocked {
+        assert!(
+            f.state.notifications.is_empty(),
+            "a dead member must not bypass a live blocker"
+        );
+        live_barrier.signal();
+        survivor
+            .client()
+            .unwrap()
+            .get_data::<ClientState>()
+            .unwrap()
+            .0
+            .blocker_cleared(&mut f.state, &f.display.handle());
+    }
+    let expected_scale = if parent_dies { 3 } else { 2 };
+    PrivateSurfaceData::with_states(survivor, |states| {
+        assert_eq!(
+            states
+                .cached_state
+                .get::<SurfaceAttributes>()
+                .current()
+                .buffer_scale,
+            expected_scale,
+            "surface death must retry the surviving transaction member"
+        );
+    });
+    assert_eq!(
+        f.state.notifications,
+        vec![("hook", survivor.clone()), ("commit", survivor.clone())]
+    );
+    assert!(!crate::utils::IsAlive::alive(dead));
+}
+
+#[test]
+fn client_destroyed_child_retries_parent_transaction() {
+    dead_transaction_member_retries_survivor(false, false, false);
+    dead_transaction_member_retries_survivor(false, true, false);
+}
+#[test]
+fn client_destroyed_parent_retries_child_transaction() {
+    dead_transaction_member_retries_survivor(true, false, false);
+    dead_transaction_member_retries_survivor(true, true, false);
+}
+#[test]
+fn server_destroyed_child_retries_parent_transaction() {
+    dead_transaction_member_retries_survivor(false, true, true);
+    dead_transaction_member_retries_survivor(false, false, true);
+}
+#[test]
+fn server_destroyed_parent_retries_child_transaction() {
+    dead_transaction_member_retries_survivor(true, true, true);
+    dead_transaction_member_retries_survivor(true, false, true);
+}
+
+#[test]
+fn orphan_cannot_get_another_role_until_its_existing_interface_is_destroyed() {
+    let mut f = Fixture::new();
+    let (old_parent, _) = f.surface();
+    let (new_parent, _) = f.surface();
+    let (child, _) = f.surface();
+    let _old_role = f.role(&child, &old_parent);
+    old_parent.destroy();
+    f.roundtrip();
+    let _invalid_role = f.role(&child, &new_parent);
+    f.connection.display().sync(&f.queue.handle(), ());
+    f.connection.flush().unwrap();
+    f.display.dispatch_clients(&mut f.state).unwrap();
+    f.display.flush_clients().unwrap();
+    assert!(f.queue.blocking_dispatch(&mut f.events).is_err());
+    let error = f.connection.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_subcompositor");
+    assert_eq!(error.code, wl_subcompositor::Error::BadSurface as u32);
+}
+
+#[test]
+fn orphan_interface_still_rejects_self_stacking() {
+    let mut f = Fixture::new();
+    let (parent, _) = f.surface();
+    let (child, _) = f.surface();
+    let role = f.role(&child, &parent);
+    parent.destroy();
+    f.roundtrip();
+    role.place_below(&child);
+    f.connection.display().sync(&f.queue.handle(), ());
+    f.connection.flush().unwrap();
+    f.display.dispatch_clients(&mut f.state).unwrap();
+    f.display.flush_clients().unwrap();
+    assert!(f.queue.blocking_dispatch(&mut f.events).is_err());
+    let error = f.connection.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_subsurface");
+    assert_eq!(error.code, wl_subsurface::Error::BadSurface as u32);
+}
+
+#[test]
+fn orphan_interface_destroy_allows_a_new_binding() {
+    let mut f = Fixture::new();
+    let (old_parent, _) = f.surface();
+    let (new_parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let old_role = f.role(&child, &old_parent);
+    old_parent.destroy();
+    f.roundtrip();
+    f.state.notifications.clear();
+    old_role.set_position(90, 100);
+    old_role.set_desync();
+    old_role.set_sync();
+    child.set_buffer_scale(2);
+    child.commit();
+    f.roundtrip();
+    assert_eq!(api::get_parent(&server_child), None);
+    assert!(!is_effectively_sync(&server_child));
+    assert_eq!(
+        f.state.notifications,
+        vec![("hook", server_child.clone()), ("commit", server_child.clone())]
+    );
+    old_role.destroy();
+    f.roundtrip();
+    let new_role = f.role(&child, &new_parent);
+    new_role.set_position(30, 40);
+    child.set_buffer_scale(3);
+    f.state.notifications.clear();
+    child.commit();
+    f.roundtrip();
+    assert!(f.state.notifications.is_empty());
+    assert_eq!(api::get_parent(&server_child), Some(server_parent.clone()));
+    assert!(is_effectively_sync(&server_child));
+    f.state.expected = vec![(server_child.clone(), 3, (30, 40).into(), 1)];
+    new_parent.commit();
+    f.roundtrip();
+    assert!(f
+        .state
+        .notifications
+        .contains(&("synchronized", server_child.clone())));
+    let mut visible = Vec::new();
+    api::with_surface_tree_upward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(visible, vec![server_parent, server_child]);
+}
+
+#[test]
+fn delayed_old_role_snapshots_cannot_reposition_or_restack_a_new_role() {
+    let mut f = Fixture::new();
+    let (parent, server_parent) = f.surface();
+    let (child, server_child) = f.surface();
+    let old_role = f.role(&child, &parent);
+    old_role.set_position(90, 100);
+    old_role.place_below(&parent);
+    let barrier = api::Barrier::new(false);
+    api::add_blocker(&server_parent, barrier.clone());
+    parent.commit();
+    f.roundtrip();
+    old_role.destroy();
+    f.roundtrip();
+    let new_role = f.role(&child, &parent);
+    new_role.set_position(30, 40);
+    f.roundtrip();
+    barrier.signal();
+    server_parent
+        .client()
+        .unwrap()
+        .get_data::<ClientState>()
+        .unwrap()
+        .0
+        .blocker_cleared(&mut f.state, &f.display.handle());
+    assert_eq!(api::get_parent(&server_child), Some(server_parent.clone()));
+    PrivateSurfaceData::with_states(&server_child, |states| {
+        assert_eq!(
+            states
+                .cached_state
+                .get::<SubsurfaceCachedState>()
+                .current()
+                .location,
+            (0, 0).into()
+        );
+    });
+    let mut visible = Vec::new();
+    api::with_surface_tree_upward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(
+        visible,
+        vec![server_parent.clone()],
+        "the old role cannot make the new association visible"
+    );
+    f.state.expected = vec![(server_child.clone(), 1, (30, 40).into(), 1)];
+    parent.commit();
+    f.roundtrip();
+    let mut visible = Vec::new();
+    api::with_surface_tree_upward(
+        &server_parent,
+        (),
+        |_, _, _| api::TraversalAction::DoChildren(()),
+        |surface, _, _| visible.push(surface.clone()),
+        |_, _, _| true,
+    );
+    assert_eq!(visible, vec![server_parent, server_child]);
+}

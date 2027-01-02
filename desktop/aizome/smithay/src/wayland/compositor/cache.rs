@@ -87,12 +87,19 @@ impl<T> CachedState<T> {
         self.cache.clear();
     }
 
-    /// Access the current state for `T`
+    /// Access the current state for `T`.
+    ///
+    /// For [`SubsurfaceCachedState`](super::SubsurfaceCachedState), this is
+    /// the applied position owned by the parent's commit.
     pub fn current(&mut self) -> &mut T {
         &mut self.current
     }
 
-    /// Access the pending state for `T`
+    /// Access the pending state for `T`.
+    ///
+    /// Writing [`SubsurfaceCachedState`](super::SubsurfaceCachedState) here
+    /// does not set the client's position. Parent-owned position snapshots
+    /// update current state directly when the parent's commit applies.
     pub fn pending(&mut self) -> &mut T {
         &mut self.pending
     }

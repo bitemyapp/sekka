@@ -598,7 +598,7 @@ macro_rules! delegate_drm_syncobj {
 
 #[cfg(test)]
 mod release_tests {
-    use std::{fs::OpenOptions, os::unix::net::UnixStream};
+    use std::{fs::OpenOptions, io::Write, os::unix::net::UnixStream};
 
     use drm::control::Device;
     use wayland_server::{backend::ClientData, protocol::wl_buffer::WlBuffer, Display};
@@ -643,6 +643,14 @@ mod release_tests {
             timeline.is_some() || std::env::var("SMITHAY_TEST_REQUIRE_SYNCOBJ").as_deref() != Ok("1"),
             "SMITHAY_TEST_REQUIRE_SYNCOBJ=1 requires a render node with syncobj timeline support"
         );
+        if timeline.is_none() {
+            // No tracing subscriber is installed by libtest. Write directly
+            // so device-free component runs visibly report their limits.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SKIP syncobj test: no render node with timeline support"
+            );
+        }
         timeline
     }
 
@@ -696,7 +704,6 @@ mod release_tests {
     #[test]
     fn discarded_later_point_waits_for_a_retained_renderer() {
         let Some((_device, timeline)) = timeline() else {
-            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
             return;
         };
         let (_display, _client, buffer) = resource();
@@ -718,7 +725,6 @@ mod release_tests {
     #[test]
     fn repeated_explicit_uses_defer_every_point_until_idle() {
         let Some((_device, timeline)) = timeline() else {
-            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
             return;
         };
         let (_display, _client, buffer) = resource();
@@ -766,7 +772,6 @@ mod release_tests {
     #[test]
     fn discarded_unread_commit_signals_without_waiting_for_acquire() {
         let Some((_device, timeline)) = timeline() else {
-            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
             return;
         };
         let (_display, _client, buffer) = resource();
@@ -786,7 +791,6 @@ mod release_tests {
     #[test]
     fn transferring_points_releases_the_cached_resource_identity() {
         let Some((_device, timeline)) = timeline() else {
-            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
             return;
         };
         let (mut display, _client, buffer) = resource();
@@ -817,7 +821,6 @@ mod release_tests {
 
     fn assert_uncommitted_release_point_is_discarded(prepared: bool) {
         let Some((_device, timeline)) = timeline() else {
-            tracing::warn!("Skipped real syncobj release test: no render node with timeline support");
             return;
         };
         let (_display, _client, buffer) = resource();
@@ -1393,9 +1396,6 @@ mod release_tests {
 
         fn assert_rejected_points_are_discarded(kind: RejectedBuffer, destroy_surface: bool) {
             let Some((device, _)) = timeline() else {
-                tracing::warn!(
-                    "Skipped rejected explicit-sync protocol test: no render node with timeline support"
-                );
                 return;
             };
             let mut fixture = Fixture::with_device(Some(device.clone()));
@@ -1523,9 +1523,6 @@ mod release_tests {
         #[test]
         fn valid_protocol_points_survive_attachment_free_commit_and_null_replacement() {
             let Some((device, _)) = timeline() else {
-                tracing::warn!(
-                    "Skipped valid explicit-sync protocol control: no render node with timeline support"
-                );
                 return;
             };
             let mut fixture = Fixture::with_device(Some(device.clone()));

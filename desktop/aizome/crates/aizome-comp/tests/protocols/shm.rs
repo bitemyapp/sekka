@@ -1802,3 +1802,153 @@ fn unread_subsurface_buffer_kept_gles() {
 fn unread_subsurface_buffer_kept_pixman() {
     unread_subsurface_buffer_kept("pixman");
 }
+
+/// A submitted parent's update survives the death of its timed child.
+/// No later surface commit is allowed to wake the transaction queue.
+fn destroyed_timed_child_retries_parent(renderer: &str, live_parent_timer: bool) {
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let w = c.window("org.example.probe").unwrap();
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let role = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child_timer = timing.get_timer(&child, &a.qh, ());
+    let parent_timer = timing.get_timer(&a.surface, &a.qh, ());
+    let image = a.buffer(300, 200, 0x22aa44);
+    delay_commit(&child_timer, Duration::from_secs(60));
+    child.commit();
+    let sent = Instant::now();
+    let delay = Duration::from_secs(2);
+    if live_parent_timer {
+        delay_commit(&parent_timer, delay);
+    }
+    a.surface.attach(Some(&image), 0, 0);
+    a.surface.damage_buffer(0, 0, 300, 200);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(releases(&image), 0, "child timer keeps parent queued");
+    let img = c.screenshot();
+    assert_px(&img, w.geometry.x + 150, w.geometry.y + 100, rgb(0x2266cc), "queued parent image");
+    // This is the valid wl_surface destruction order. Destroying a timer
+    // does not cancel the timestamp on an already committed update.
+    role.destroy();
+    child_timer.destroy();
+    child.destroy();
+    a.roundtrip();
+    if live_parent_timer {
+        assert!(sent.elapsed() < delay, "control must inspect the live timer before expiry");
+        let img = c.screenshot();
+        assert_px(&img, w.geometry.x + 150, w.geometry.y + 100, rgb(0x2266cc), "live parent timer remains pending");
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        c.settle();
+        a.roundtrip();
+        let img = c.screenshot();
+        let px = img.px(w.geometry.x + 150, w.geometry.y + 100);
+        if px == rgb(0x22aa44) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "parent froze after timed child destruction");
+    }
+    if live_parent_timer {
+        assert!(sent.elapsed() >= delay - Duration::from_millis(20));
+    }
+    assert_eq!(releases(&image), current);
+    parent_timer.destroy();
+}
+
+/// A timed root has already captured its child's two updates. Its death
+/// must apply the surviving child, including the queued buffer detach.
+fn destroyed_timed_parent_retries_child(renderer: &str, live_child_timer: bool, fifo_parent: bool) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, "org.example.probe");
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let parent_role = sc.get_subsurface(&parent, &a.surface, &a.qh, ());
+    parent_role.set_desync();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let child_role = sc.get_subsurface(&child, &parent, &a.qh, ());
+    let timing: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent_timer = timing.get_timer(&parent, &a.qh, ());
+    let child_timer = timing.get_timer(&child, &a.qh, ());
+    let fifos: wp_fifo_manager_v1::WpFifoManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let fifo = fifos.get_fifo(&parent, &a.qh, ());
+    if fifo_parent {
+        // The independent parent can wait on FIFO. Its first timestamp
+        // keeps the barrier from becoming active before its second
+        // commit captures the child's updates.
+        delay_commit(&parent_timer, Duration::from_secs(60));
+        fifo.set_barrier();
+        parent.commit();
+    }
+    let image = a.buffer(60, 40, 0x22aa44);
+    let sent = Instant::now();
+    let delay = Duration::from_secs(2);
+    if live_child_timer {
+        delay_commit(&child_timer, delay);
+    }
+    child.attach(Some(&image), 0, 0);
+    child.commit();
+    child.attach(None, 0, 0);
+    child.commit();
+    if fifo_parent {
+        fifo.wait_barrier();
+    } else {
+        delay_commit(&parent_timer, Duration::from_secs(60));
+    }
+    parent.commit();
+    a.roundtrip();
+    assert_eq!(releases(&image), 0, "parent captured both child commits");
+    parent_role.destroy();
+    fifo.destroy();
+    parent_timer.destroy();
+    parent.destroy();
+    a.roundtrip();
+    if live_child_timer {
+        assert!(sent.elapsed() < delay, "control must inspect the live timer before expiry");
+        assert_eq!(releases(&image), 0, "live child timer remains pending");
+    }
+    a.wait("child queued behind destroyed timed parent", |_| releases(&image) == 1);
+    if live_child_timer {
+        assert!(sent.elapsed() >= delay - Duration::from_millis(20));
+    }
+    child_timer.destroy();
+    child_role.destroy();
+    child.destroy();
+    a.roundtrip();
+    assert_eq!(releases(&image), 1);
+}
+
+#[test]
+fn destroyed_timed_child_retries_parent_gles() {
+    destroyed_timed_child_retries_parent("gles", false);
+    destroyed_timed_child_retries_parent("gles", true);
+}
+#[test]
+fn destroyed_timed_child_retries_parent_pixman() {
+    destroyed_timed_child_retries_parent("pixman", false);
+    destroyed_timed_child_retries_parent("pixman", true);
+}
+#[test]
+fn destroyed_timed_parent_retries_child_gles() {
+    destroyed_timed_parent_retries_child("gles", false, false);
+    destroyed_timed_parent_retries_child("gles", true, false);
+}
+#[test]
+fn destroyed_timed_parent_retries_child_pixman() {
+    destroyed_timed_parent_retries_child("pixman", false, false);
+    destroyed_timed_parent_retries_child("pixman", true, false);
+}
+
+#[test]
+fn destroyed_fifo_parent_retries_child_gles() {
+    destroyed_timed_parent_retries_child("gles", false, true);
+    destroyed_timed_parent_retries_child("gles", true, true);
+}
+#[test]
+fn destroyed_fifo_parent_retries_child_pixman() {
+    destroyed_timed_parent_retries_child("pixman", false, true);
+    destroyed_timed_parent_retries_child("pixman", true, true);
+}

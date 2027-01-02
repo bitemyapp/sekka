@@ -40,7 +40,10 @@ The local behavior changes are concentrated in these areas.
   addressable until application. After reparenting, two roots may need
   different prefixes of the same child's commits. Each can apply as
   soon as its own constraints allow. A child that moved out of the
-  submitting tree needs its own rendering callback.
+  submitting applied tree needs its own rendering callback. Coverage is
+  classified after all states apply, using applied membership rather than
+  live parent associations. Detached callbacks cover their own applied
+  descendants without duplicate notifications or repeated subtree walks.
 - [Renderer surface state](src/backend/renderer/utils/wayland.rs)
   distinguishes unmapped, retained and copied content. The single
   drawing context gets a scoped upload request. Only a successful
@@ -52,7 +55,9 @@ The local behavior changes are concentrated in these areas.
   position and stacking wait for the parent's applied commit. Order is
   copied only when membership or stacking changes. Snapshots use weak
   role handles, so destroying a role takes effect immediately and a
-  delayed parent cannot restore an old association.
+  delayed parent cannot restore an old association. The child retains its
+  role identity when its parent dies. The interface must be destroyed
+  before another subsurface interface can be created.
 - Committed DMA-BUF attachments also retain release ownership through
   cached updates and renderer references. Counts are local to the
   allocation and distinguish exported Wayland resources. The common
@@ -97,6 +102,9 @@ The local behavior changes are concentrated in these areas.
   `BlockerState::Cancelled`. Discarding the dependencies of a cancelled
   parent could strand an independent child or bypass a shared fence.
   None of the built-in blockers or Aizome's timers requires cancellation.
+  A surface that commits blockers arranges a client-queue wake on destruction,
+  including server-initiated teardown. Live dependencies retain their own
+  constraints. Surfaces that never commit blockers need no wake hook.
 
 ## Integrating changes
 

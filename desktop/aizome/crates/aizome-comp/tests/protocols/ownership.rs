@@ -14,6 +14,163 @@ const CHILD_POSITION: (i32, i32) = (100, 80);
 const CHILD_CENTER: (i32, i32) = (CHILD_SIZE.0 / 2, CHILD_SIZE.1 / 2);
 const DMA_SIZE: i32 = 64;
 
+fn orphan_recreation_requires_destroying_the_existing_interface(renderer: &str) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, APP_ID);
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let _old_role = sc.get_subsurface(&child, &parent, &a.qh, ());
+    parent.destroy();
+    a.roundtrip();
+    let _invalid_role = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    // Core XML forbids a second interface even after the old parent dies.
+    assert!(a.queue.roundtrip(&mut a.state).is_err(), "an orphan still has an existing wl_subsurface object");
+    let error = a.conn.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_subcompositor");
+    assert_eq!(error.code, wl_subcompositor::Error::BadSurface as u32);
+    assert!(matches!(c.request(Request::Version), Response::Version { .. }));
+}
+
+#[test]
+fn orphan_recreation_requires_role_destruction_gles() {
+    orphan_recreation_requires_destroying_the_existing_interface("gles");
+}
+
+#[test]
+fn orphan_recreation_requires_role_destruction_pixman() {
+    orphan_recreation_requires_destroying_the_existing_interface("pixman");
+}
+
+fn orphan_interface_still_rejects_self_stacking(renderer: &str) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, APP_ID);
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let role = sc.get_subsurface(&child, &parent, &a.qh, ());
+    parent.destroy();
+    a.roundtrip();
+    role.place_above(&child);
+    assert!(a.queue.roundtrip(&mut a.state).is_err());
+    let error = a.conn.protocol_error().unwrap();
+    assert_eq!(error.object_interface, "wl_subsurface");
+    assert_eq!(error.code, wl_subsurface::Error::BadSurface as u32);
+    assert!(matches!(c.request(Request::Version), Response::Version { .. }));
+}
+
+#[test]
+fn orphan_interface_still_rejects_self_stacking_gles() {
+    orphan_interface_still_rejects_self_stacking("gles");
+}
+
+#[test]
+fn orphan_interface_still_rejects_self_stacking_pixman() {
+    orphan_interface_still_rejects_self_stacking("pixman");
+}
+
+fn orphan_destroy_permits_recreation(renderer: &str) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, APP_ID);
+    let g = c.window(APP_ID).unwrap().geometry;
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let parent = a.compositor.create_surface(&a.qh, ());
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_role = sc.get_subsurface(&child, &parent, &a.qh, ());
+    parent.destroy();
+    a.roundtrip();
+    old_role.set_position(10, 20);
+    old_role.set_sync();
+    old_role.set_desync();
+    a.roundtrip();
+    old_role.destroy();
+    let role = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    role.set_position(CHILD_POSITION.0, CHILD_POSITION.1);
+    let image = a.buffer(CHILD_SIZE.0, CHILD_SIZE.1, CHILD);
+    commit_buffer(&child, &image, CHILD_SIZE);
+    a.roundtrip();
+    let sample = || {
+        c.settle();
+        c.screenshot().px(g.x + CHILD_POSITION.0 + CHILD_CENTER.0, g.y + CHILD_POSITION.1 + CHILD_CENTER.1)
+    };
+    assert_eq!(sample(), rgb(BACKGROUND), "the new role starts synchronized and waits for parent membership");
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(sample(), rgb(CHILD), "the new role applies its own position and content");
+    role.place_below(&a.surface);
+    a.surface.commit();
+    a.roundtrip();
+    assert_eq!(sample(), rgb(BACKGROUND), "the new role owns stacking");
+    role.place_above(&a.surface);
+    role.set_desync();
+    a.surface.commit();
+    a.roundtrip();
+    let replacement = a.buffer(CHILD_SIZE.0, CHILD_SIZE.1, SIBLING);
+    commit_buffer(&child, &replacement, CHILD_SIZE);
+    a.roundtrip();
+    assert_eq!(sample(), rgb(SIBLING), "the new role owns desynchronized commits");
+}
+
+#[test]
+fn orphan_destroy_permits_recreation_gles() {
+    orphan_destroy_permits_recreation("gles");
+}
+
+#[test]
+fn orphan_destroy_permits_recreation_pixman() {
+    orphan_destroy_permits_recreation("pixman");
+}
+
+fn delayed_old_role_snapshot_cannot_alias_recreation(renderer: &str) {
+    let (c, _) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, APP_ID);
+    let g = c.window(APP_ID).unwrap().geometry;
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_role = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    old_role.set_position(10, 20);
+    old_role.place_below(&a.surface);
+    let manager: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = manager.get_timer(&a.surface, &a.qh, ());
+    delay_commit(&timer, Duration::from_secs(2));
+    a.surface.commit();
+    a.roundtrip();
+    old_role.destroy();
+    let role = sc.get_subsurface(&child, &a.surface, &a.qh, ());
+    role.set_desync();
+    role.set_position(CHILD_POSITION.0, CHILD_POSITION.1);
+    let image = a.buffer(CHILD_SIZE.0, CHILD_SIZE.1, CHILD);
+    commit_buffer(&child, &image, CHILD_SIZE);
+    a.roundtrip();
+    std::thread::sleep(Duration::from_millis(2200));
+    a.roundtrip();
+    c.settle();
+    let img = c.screenshot();
+    for (x, y) in [(0, 0), (10, 20), CHILD_POSITION] {
+        assert_px(
+            &img,
+            g.x + x + CHILD_CENTER.0,
+            g.y + y + CHILD_CENTER.1,
+            rgb(BACKGROUND),
+            "the historical role cannot expose the new association",
+        );
+    }
+    a.surface.commit();
+    a.roundtrip();
+    wait_for_pixel(&c, g.x + CHILD_POSITION.0 + CHILD_CENTER.0, g.y + CHILD_POSITION.1 + CHILD_CENTER.1, CHILD);
+    timer.destroy();
+}
+
+#[test]
+fn delayed_old_role_snapshot_cannot_alias_recreation_gles() {
+    delayed_old_role_snapshot_cannot_alias_recreation("gles");
+}
+
+#[test]
+fn delayed_old_role_snapshot_cannot_alias_recreation_pixman() {
+    delayed_old_role_snapshot_cannot_alias_recreation("pixman");
+}
+
 fn releases(buffer: &wl_buffer::WlBuffer) -> usize {
     buffer.data::<AtomicUsize>().unwrap().load(Ordering::Relaxed)
 }
@@ -722,3 +879,139 @@ fn destroyed_dmabuf_has_no_release_event_after_surface_teardown_gles() {
         "teardown cannot send release to a dead wl_buffer"
     );
 }
+
+/// Applying an old parent snapshot cannot let a recreated role suppress
+/// the child's buffer update when that role is outside the applied tree.
+#[derive(Clone, Copy)]
+enum ReplacementLifetime {
+    Keep,
+    DestroyAfterApply,
+    DestroyBeforeApply,
+    Absent,
+}
+
+fn recreated_role_progresses_without_parent_commit(
+    renderer: &str,
+    removed: bool,
+    middle: bool,
+    replacement: ReplacementLifetime,
+) {
+    const NEXT_BACKGROUND: u32 = 0x604030;
+    let (c, current) = start_with_renderer(renderer);
+    let mut a = Client::new(&c, APP_ID);
+    let g = c.window(APP_ID).unwrap().geometry;
+    let sc: wl_subcompositor::WlSubcompositor = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let middle_surface = if middle {
+        let surface = a.compositor.create_surface(&a.qh, ());
+        let role = sc.get_subsurface(&surface, &a.surface, &a.qh, ());
+        let image = a.buffer(120, 90, BACKGROUND);
+        commit_buffer(&surface, &image, (120, 90));
+        Some((surface, role))
+    } else {
+        None
+    };
+    let parent = middle_surface.as_ref().map_or(&a.surface, |(surface, _)| surface);
+    let child = a.compositor.create_surface(&a.qh, ());
+    let old_role = sc.get_subsurface(&child, parent, &a.qh, ());
+    let first = a.buffer(CHILD_SIZE.0, CHILD_SIZE.1, CHILD);
+    commit_buffer(&child, &first, CHILD_SIZE);
+    if middle {
+        parent.commit();
+    }
+    a.surface.commit();
+    a.roundtrip();
+    wait_for_pixel(&c, g.x + CHILD_CENTER.0, g.y + CHILD_CENTER.1, CHILD);
+    a.roundtrip();
+    assert_eq!(releases(&first), current, "renderer control before the delayed transaction");
+    let next = a.buffer(CHILD_SIZE.0, CHILD_SIZE.1, SIBLING);
+    if removed {
+        child.attach(None, 0, 0);
+        child.commit();
+    } else {
+        commit_buffer(&child, &next, CHILD_SIZE);
+    }
+    if let Some((parent, _)) = &middle_surface {
+        parent.commit();
+    }
+    let manager: wp_commit_timing_manager_v1::WpCommitTimingManagerV1 = a.globals.bind(&a.qh, 1..=1, ()).unwrap();
+    let timer = manager.get_timer(&a.surface, &a.qh, ());
+    let marker = a.buffer(300, 200, NEXT_BACKGROUND);
+    delay_commit(&timer, Duration::from_secs(2));
+    commit_buffer(&a.surface, &marker, (300, 200));
+    old_role.destroy();
+    let parent = middle_surface.as_ref().map_or(&a.surface, |(surface, _)| surface);
+    let new_role = if matches!(replacement, ReplacementLifetime::Absent) {
+        None
+    } else {
+        Some(sc.get_subsurface(&child, parent, &a.qh, ()))
+    };
+    if matches!(replacement, ReplacementLifetime::DestroyBeforeApply) {
+        new_role.as_ref().unwrap().destroy();
+    }
+    a.roundtrip();
+    wait_for_pixel(&c, g.x + 250, g.y + 150, NEXT_BACKGROUND);
+    assert_px(
+        &c.screenshot(),
+        g.x + CHILD_CENTER.0,
+        g.y + CHILD_CENTER.1,
+        rgb(if middle { BACKGROUND } else { NEXT_BACKGROUND }),
+        "the replacement role is not submitted",
+    );
+    if matches!(replacement, ReplacementLifetime::DestroyAfterApply) {
+        new_role.as_ref().unwrap().destroy();
+        a.roundtrip();
+    }
+    // Replacing or removing first ends all legitimate reads of it. Pixman
+    // may continue reading next, but cannot keep the superseded first.
+    wait_for_release(&mut a, &first, 1);
+    if !removed && renderer == "gles" {
+        wait_for_release(&mut a, &next, 1);
+    }
+    timer.destroy();
+}
+
+macro_rules! coverage_case {
+    ($name:ident, $renderer:literal, $removed:literal, $middle:literal, $replacement:ident) => {
+        #[test]
+        fn $name() {
+            recreated_role_progresses_without_parent_commit(
+                $renderer,
+                $removed,
+                $middle,
+                ReplacementLifetime::$replacement,
+            );
+        }
+    };
+}
+coverage_case!(coverage_gles_buffer_direct_keep, "gles", false, false, Keep);
+coverage_case!(coverage_gles_buffer_direct_destroy_after_apply, "gles", false, false, DestroyAfterApply);
+coverage_case!(coverage_gles_buffer_direct_destroy_before_apply, "gles", false, false, DestroyBeforeApply);
+coverage_case!(coverage_gles_buffer_direct_absent, "gles", false, false, Absent);
+coverage_case!(coverage_gles_buffer_middle_keep, "gles", false, true, Keep);
+coverage_case!(coverage_gles_buffer_middle_destroy_after_apply, "gles", false, true, DestroyAfterApply);
+coverage_case!(coverage_gles_buffer_middle_destroy_before_apply, "gles", false, true, DestroyBeforeApply);
+coverage_case!(coverage_gles_buffer_middle_absent, "gles", false, true, Absent);
+coverage_case!(coverage_gles_removed_direct_keep, "gles", true, false, Keep);
+coverage_case!(coverage_gles_removed_direct_destroy_after_apply, "gles", true, false, DestroyAfterApply);
+coverage_case!(coverage_gles_removed_direct_destroy_before_apply, "gles", true, false, DestroyBeforeApply);
+coverage_case!(coverage_gles_removed_direct_absent, "gles", true, false, Absent);
+coverage_case!(coverage_gles_removed_middle_keep, "gles", true, true, Keep);
+coverage_case!(coverage_gles_removed_middle_destroy_after_apply, "gles", true, true, DestroyAfterApply);
+coverage_case!(coverage_gles_removed_middle_destroy_before_apply, "gles", true, true, DestroyBeforeApply);
+coverage_case!(coverage_gles_removed_middle_absent, "gles", true, true, Absent);
+coverage_case!(coverage_pixman_buffer_direct_keep, "pixman", false, false, Keep);
+coverage_case!(coverage_pixman_buffer_direct_destroy_after_apply, "pixman", false, false, DestroyAfterApply);
+coverage_case!(coverage_pixman_buffer_direct_destroy_before_apply, "pixman", false, false, DestroyBeforeApply);
+coverage_case!(coverage_pixman_buffer_direct_absent, "pixman", false, false, Absent);
+coverage_case!(coverage_pixman_buffer_middle_keep, "pixman", false, true, Keep);
+coverage_case!(coverage_pixman_buffer_middle_destroy_after_apply, "pixman", false, true, DestroyAfterApply);
+coverage_case!(coverage_pixman_buffer_middle_destroy_before_apply, "pixman", false, true, DestroyBeforeApply);
+coverage_case!(coverage_pixman_buffer_middle_absent, "pixman", false, true, Absent);
+coverage_case!(coverage_pixman_removed_direct_keep, "pixman", true, false, Keep);
+coverage_case!(coverage_pixman_removed_direct_destroy_after_apply, "pixman", true, false, DestroyAfterApply);
+coverage_case!(coverage_pixman_removed_direct_destroy_before_apply, "pixman", true, false, DestroyBeforeApply);
+coverage_case!(coverage_pixman_removed_direct_absent, "pixman", true, false, Absent);
+coverage_case!(coverage_pixman_removed_middle_keep, "pixman", true, true, Keep);
+coverage_case!(coverage_pixman_removed_middle_destroy_after_apply, "pixman", true, true, DestroyAfterApply);
+coverage_case!(coverage_pixman_removed_middle_destroy_before_apply, "pixman", true, true, DestroyBeforeApply);
+coverage_case!(coverage_pixman_removed_middle_absent, "pixman", true, true, Absent);
