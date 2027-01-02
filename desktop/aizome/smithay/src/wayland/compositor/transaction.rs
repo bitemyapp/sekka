@@ -5,10 +5,11 @@
 use std::{
     collections::{hash_map::Entry, HashMap, VecDeque},
     fmt,
+    hash::{Hash, Hasher},
     sync::{atomic::AtomicBool, Arc},
 };
 
-use indexmap::IndexMap;
+use indexmap::{Equivalent, IndexMap};
 use wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle, Resource, Weak};
 
 use crate::utils::{IsAlive, Serial};
@@ -120,6 +121,22 @@ impl fmt::Debug for Box<dyn Blocker + Send> {
     }
 }
 
+// Resources and their weak handles hash and compare by the same ObjectId.
+// Borrow the resource for coverage lookups without cloning its backend handle.
+struct SurfaceKey<'a>(&'a WlSurface);
+
+impl Hash for SurfaceKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl Equivalent<Weak<WlSurface>> for SurfaceKey<'_> {
+    fn equivalent(&self, key: &Weak<WlSurface>) -> bool {
+        key.eq(self.0)
+    }
+}
+
 // The Rust Wayland backend still resolves the object id during its
 // destruction callbacks. Smithay has already marked that surface dead.
 fn live(surface: &Weak<WlSurface>) -> Option<WlSurface> {
@@ -203,7 +220,7 @@ impl Transaction {
             source,
             &(),
             |surface, _, _| {
-                if let Some(descendant) = self.descendants.get_mut(&surface.downgrade()) {
+                if let Some(descendant) = self.descendants.get_mut(&SurfaceKey(surface)) {
                     let visited = descendant.coverage != Coverage::Unvisited;
                     descendant.coverage = match (descendant.coverage, surface == source) {
                         (Coverage::Unvisited, true) => Coverage::Independent,
