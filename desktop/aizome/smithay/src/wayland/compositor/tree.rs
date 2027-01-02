@@ -524,7 +524,10 @@ impl PrivateSurfaceData {
         // call the filter on ourselves
         match filter(surface, &data_guard.public_data, initial) {
             TraversalAction::DoChildren(t) => {
-                if !data_guard.public_data.cached_state.has::<ChildOrder>() {
+                // Detached children disappear immediately, so an empty
+                // association list also means no applied child can remain.
+                // Keep this common leaf path free of cache lookups.
+                if data_guard.children.is_empty() {
                     processor(surface, &data_guard.public_data, initial);
                     return post_filter(surface, &data_guard.public_data, initial);
                 }
