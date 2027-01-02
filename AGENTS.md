@@ -10,7 +10,7 @@ For carried Nixpkgs overlays, self-retiring backports, and VM startup checks, fo
 
 When fixing a review finding or recurring failure class, prefer structural prophylaxis over one-off manual fixes: add an automated check, static lint, or shared helper that fails (goes red) against the broken state before applying the fix, then verify it turns green.
 
-Some defaults are trade-offs the owner chose on purpose, and read as defects in a review. They are marked "Decided on purpose" where they are set and listed under that heading in the component's notes (Chanoma's: [desktop/aizome/docs/chanoma.md](desktop/aizome/docs/chanoma.md#decided-on-purpose)). Do not reverse one as a fix. Raise it with the user instead.
+Some defaults are trade-offs the owner chose on purpose, and read as defects in a review. They are marked "Decided on purpose" where they are set and listed under that heading in the component's notes (Chanoma's: [desktop/aizome/docs/chanoma.md](desktop/aizome/docs/chanoma.md#decided-on-purpose); Koe's: [desktop/aizome/docs/koe.md](desktop/aizome/docs/koe.md#decided-on-purpose)). Do not reverse one as a fix. Raise it with the user instead.
 
 Use local first-party source through the root flake. Preserve separate Cargo workspaces, narrow package source filters, existing Nix option compatibility, and GUI/helper privilege boundaries. Do not run disk mutation or installer fixtures against host devices. Use disposable test VMs.
 

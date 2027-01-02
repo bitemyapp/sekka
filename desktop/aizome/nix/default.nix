@@ -237,6 +237,13 @@ let
       # Koe set up from its window, and its service on, off and at the
       # next start (vm-koe-test.nix).
       koe = import ./vm-koe-test.nix { inherit pkgs self; };
+      # Koe's Vulkan shaders as shipped: none that NVIDIA's driver would give
+      # gigabytes of scratch memory (koe-shaders-test.py).
+      koe-shaders = pkgs.runCommand "koe-shaders" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        python3 ${./koe-shaders-test.py} ${
+          self.packages.${pkgs.stdenv.hostPlatform.system}.aizome
+        }/bin/aizome-koe | tee $out
+      '';
     });
 
     devShells = forAll (pkgs: {

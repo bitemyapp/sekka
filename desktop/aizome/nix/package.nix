@@ -204,8 +204,13 @@ let
     GGML_FMA = "OFF";
     GGML_F16C = "OFF";
 
+    # whisper.cpp's Vulkan shaders, without what makes NVIDIA's driver take
+    # gigabytes of scratch memory for Koe. A whisper-rs the patch doesn't fit
+    # stops the build here; koe-shaders reads the shaders that ship.
     postPatch = ''
       patchShebangs scripts
+      patch -p1 -d "$NIX_BUILD_TOP/$(stripHash "$cargoDeps")"/whisper-rs-sys-* \
+        < ${./whisper-rs-sys-nvidia-scratch.patch}
     '';
 
     buildPhase = ''

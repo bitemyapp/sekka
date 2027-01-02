@@ -2207,7 +2207,10 @@ stubs. That copy changes with `Cargo.lock`, the manifests, the toolchain and
 the package's inputs and flags, never with Rust source. The package unpacks
 the saved directory before its build, and Cargo finds the third-party
 crates fresh and compiles the first-party ones. The crates are vendored once,
-from the lockfile alone (`workspace.vendor`).
+from the lockfile alone (`workspace.vendor`). Both derivations patch one
+of them, whisper-rs-sys, in `postPatch` (`nix/package.nix`; docs/koe.md,
+"Memory on NVIDIA cards"): a vendored crate is patched there, so both
+builds see the same source.
 
 The two derivations share every attribute that reaches Cargo: the commands,
 profiles, features, wrappers, inputs and environment. Two things differ by
